@@ -10,3 +10,10 @@ reportlab>=4.0
 pydantic>=2.0
 starlette>=0.35
 pyarrow>=14.0
+# Database — PostgreSQL metadata, jobs, share links (Phase 3)
+SQLAlchemy>=2.0
+psycopg2-binary>=2.9
+# Background queue — Celery + Redis broker (Phase 4)
+celery>=5.3
+# S3-compatible object storage (Phase 3), boto3 is the SDK many providers speak
+boto3>=1.34

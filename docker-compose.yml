@@ -1,0 +1,116 @@
+# Local development environment for the upgraded DataLens architecture.
+#
+# Services:
+#   db        PostgreSQL — persistent metadata (users, datasets, jobs, share links)
+#   redis     Redis — Celery broker / result backend
+#   api       FastAPI API gateway (stateless, serves the built frontend too)
+#   worker    Celery worker — executes analysis jobs off the API process
+#
+# The worker runs with a low, configurable concurrency (default 2) so local
+# development does not overload a 16 GB laptop. Cloud deployments override the
+# concurrency and scale workers independently of the API.
+#
+# Start:  docker compose up --build
+# Stop:   docker compose down
+# Logs:   docker compose logs -f
+#
+# Environment variables are read from .env (or the host environment). See
+# .env.example for the full list and defaults.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DATALENS_DB_USER:-datalens}
+      POSTGRES_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
+      POSTGRES_DB: ${DATALENS_DB_NAME:-datalens}
+    ports:
+      - "${DATALENS_DB_PORT:-5432}:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATALENS_DB_USER:-datalens} -d ${DATALENS_DB_NAME:-datalens}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "${DATALENS_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATALENS_DB_HOST: db
+      DATALENS_DB_PORT: "5432"
+      DATALENS_DB_USER: ${DATALENS_DB_USER:-datalens}
+      DATALENS_DB_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
+      DATALENS_DB_NAME: ${DATALENS_DB_NAME:-datalens}
+      DATALENS_REDIS_URL: redis://redis:6379/0
+      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
+      DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
+      DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
+      DATALENS_RUN_MODE: api
+    ports:
+      - "${DATALENS_API_PORT:-8000}:8000"
+    volumes:
+      # The built frontend dist is mounted in so the API can serve it without
+      # rebuilding the API image when the frontend changes in dev.
+      - ./frontend/dist:/app/static:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATALENS_DB_HOST: db
+      DATALENS_DB_PORT: "5432"
+      DATALENS_DB_USER: ${DATALENS_DB_USER:-datalens}
+      DATALENS_DB_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
+      DATALENS_DB_NAME: ${DATALENS_DB_NAME:-datalens}
+      DATALENS_REDIS_URL: redis://redis:6379/0
+      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
+      DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
+      DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
+      DATALENS_RUN_MODE: worker
+      # Local development keeps concurrency low. Cloud deployments override this.
+      CELERY_WORKER_CONCURRENCY: "${CELERY_WORKER_CONCURRENCY:-2}"
+      CELERY_TASK_TIME_LIMIT: "${CELERY_TASK_TIME_LIMIT:-3600}"
+      CELERY_TASK_SOFT_TIME_LIMIT: "${CELERY_TASK_SOFT_TIME_LIMIT:-3000}"
+    command: ["celery", "-A", "app.worker", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"]
+    volumes:
+      - ./frontend/dist:/app/static:ro
+
+volumes:
+  db_data:
