@@ -76,12 +76,6 @@ services:
       # The built frontend dist is mounted in so the API can serve it without
       # rebuilding the API image when the frontend changes in dev.
       - ./frontend/dist:/app/static:ro
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
 
   worker:
     build:
@@ -109,8 +103,6 @@ services:
       CELERY_TASK_TIME_LIMIT: "${CELERY_TASK_TIME_LIMIT:-3600}"
       CELERY_TASK_SOFT_TIME_LIMIT: "${CELERY_TASK_SOFT_TIME_LIMIT:-3000}"
     command: ["celery", "-A", "app.worker", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"]
-    volumes:
-      - ./frontend/dist:/app/static:ro
 
 volumes:
   db_data:
