@@ -303,7 +303,7 @@ def test_a_publish_error_after_a_worker_claimed_the_job_still_answers_202(queued
     The row is then `processing`, so it must be kept: deleting it would throw
     away the analysis a worker is already running.
     """
-    def delivered_but_errored(job_id):
+    def delivered_but_errored(job_id, job_type):
         jobs.claim(job_id)
         raise RuntimeError("connection reset after the message was stored")
 
@@ -668,3 +668,193 @@ def test_the_scheduled_task_prunes_finished_jobs(queued):
     job_id = _post(TestClient(app)).json()["job_id"]
     _backdate(job_id)
     assert prune_task.delay().get()["pruned"] == [job_id]
+
+
+# ---------------------------------------------------------------------------
+# compare runs as a job too
+# ---------------------------------------------------------------------------
+def _compare(client):
+    return client.post("/api/compare", files={
+        "file_a": ("a.csv", CSV, "text/csv"),
+        "file_b": ("b.csv", CSV, "text/csv"),
+    })
+
+
+def test_compare_queues_a_job_that_returns_both_analyses(queued):
+    client = TestClient(app)
+    resp = _compare(client)
+
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    assert resp.headers["location"] == f"/api/jobs/{job_id}"
+
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+    # The same CompareResponse the inline path returns.
+    assert set(state["result"]) == {"result_a", "result_b", "diff"}
+    assert "kpi_deltas" in state["result"]["diff"]
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.job_type == JobType.COMPARE
+        uploads = job.config["uploads"]
+        assert [u["filename"] for u in uploads] == ["a.csv", "b.csv"]
+        # Each input is a real dataset, not just a URI in a config blob.
+        datasets = session.query(Dataset).order_by(Dataset.created_at).all()
+        assert [d.name for d in datasets] == ["a.csv", "b.csv"]
+        assert {str(d.id) for d in datasets} == {u["dataset_id"] for u in uploads}
+
+    for upload in uploads:
+        assert storage.read_dataset_file(upload["uri"]) == CSV
+
+
+def test_compare_without_a_numeric_metric_fails_with_the_inline_message(queued):
+    client = TestClient(app)
+    no_metric = b"Name,City\nA,X\nB,Y\n"
+    resp = client.post("/api/compare", files={
+        "file_a": ("a.csv", CSV, "text/csv"),
+        "file_b": ("b.csv", no_metric, "text/csv"),
+    })
+
+    assert resp.status_code == 202
+    state = client.get(f"/api/jobs/{resp.json()['job_id']}").json()
+    assert state["status"] == JobStatus.FAILED
+    assert state["result"] is None
+    assert "usable numeric metric" in state["error"]["message"]
+    assert state["error"]["status_code"] == 400
+
+
+def test_a_refused_compare_publish_discards_both_uploads(queued, monkeypatch):
+    def broker_down(job_id, job_type):
+        raise RuntimeError("redis://broker is refusing connections")
+
+    monkeypatch.setattr(jobs, "_enqueue", broker_down)
+    assert _compare(TestClient(app)).status_code == 503
+
+    with session_scope() as session:
+        assert session.query(AnalysisJob).count() == 0
+        assert session.query(Dataset).count() == 0
+    # Neither stored input may outlive the request it was never accepted for.
+    assert [p for p in (queued / "data").rglob("*") if p.is_file()] == []
+
+
+# ---------------------------------------------------------------------------
+# exports run as jobs too
+# ---------------------------------------------------------------------------
+def test_cleaned_csv_queues_and_can_be_downloaded(queued):
+    client = TestClient(app)
+    resp = client.post(
+        "/api/export/cleaned-csv", files={"file": ("d.csv", CSV, "text/csv")}
+    )
+
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+    # An export's payload is a file, so it is not embedded in the poll.
+    assert state["result"] is None
+    assert state["content_type"] == "text/csv"
+    assert state["download_url"] == f"/api/jobs/{job_id}/download"
+
+    artifact = client.get(state["download_url"])
+    assert artifact.status_code == 200
+    assert artifact.headers["content-type"].startswith("text/csv")
+    assert "flagged_as_unusual" in artifact.text.splitlines()[0]
+    assert "duplicates_removed" in json.loads(artifact.headers["x-clean-summary"])
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.job_type == JobType.EXPORT_CLEANED_CSV
+        assert session.get(Dataset, job.dataset_id) is not None
+
+
+def test_the_report_exports_each_queue_and_download(queued):
+    client = TestClient(app)
+    analyze_id = _post(client).json()["job_id"]
+    v2 = client.get(f"/api/jobs/{analyze_id}").json()["result"]["v2"]
+
+    expected = {
+        "pdf": ("application/pdf", b"%PDF"),
+        "html": ("text/html", b"<!DOCTYPE html>"),
+        "code": ("text/x-python", b"pandas"),
+    }
+    for fmt, (content_type, marker) in expected.items():
+        resp = client.post(f"/api/export/{fmt}", json={"file_name": "d.csv", "v2": v2})
+        assert resp.status_code == 202, fmt
+
+        state = client.get(f"/api/jobs/{resp.json()['job_id']}").json()
+        assert state["status"] == JobStatus.COMPLETED, fmt
+        assert state["content_type"] == content_type, fmt
+
+        artifact = client.get(state["download_url"])
+        assert artifact.status_code == 200, fmt
+        assert marker in artifact.content, fmt
+
+
+def test_a_report_export_without_a_payload_is_still_a_400(queued):
+    client = TestClient(app)
+    assert client.post("/api/export/pdf", json={"file_name": "d.csv", "v2": {}}).status_code == 400
+
+    # Nothing was queued, so a bad request cannot leave a row behind.
+    with session_scope() as session:
+        assert session.query(AnalysisJob).count() == 0
+
+
+def test_the_download_endpoint_refuses_unknown_and_non_export_jobs(queued):
+    client = TestClient(app)
+    assert client.get(f"/api/jobs/{uuid.uuid4()}/download").status_code == 404
+
+    # An analysis is polled, not downloaded; only an export has a file.
+    analyze_id = _post(client).json()["job_id"]
+    assert client.get(f"/api/jobs/{analyze_id}/download").status_code == 409
+
+
+def test_the_sweep_removes_every_upload_of_a_comparison_job(queued, monkeypatch):
+    client = TestClient(app)
+    job_id = _compare(client).json()["job_id"]
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.status = JobStatus.QUEUED
+        job.started_at = None
+        job.completed_at = None
+        job.created_at = jobs._now() - timedelta(minutes=120)
+        config = dict(job.config)
+        config["published"] = True
+        job.config = config
+
+    monkeypatch.setenv(jobs.STALE_PUBLISHED_QUEUED_ENV, "1")
+    report = jobs.sweep_stale_jobs()
+
+    assert report["failed"] == [job_id]
+    assert report["uploads_removed"] == 2
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        # Both inputs are gone, so both dataset rows say so.
+        for upload in job.config["uploads"]:
+            assert session.get(Dataset, upload["dataset_id"]).deleted_at is not None
+            assert not storage.object_exists(upload["uri"])
+
+
+def test_retention_removes_an_exports_artifact_and_its_payload(queued):
+    client = TestClient(app)
+    analyze_id = _post(client).json()["job_id"]
+    v2 = client.get(f"/api/jobs/{analyze_id}").json()["result"]["v2"]
+    job_id = client.post(
+        "/api/export/html", json={"file_name": "d.csv", "v2": v2}
+    ).json()["job_id"]
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+
+    _backdate(job_id)
+    report = jobs.prune_finished_jobs()
+
+    assert report["pruned"] == [job_id]
+    # The artifact and the stored request payload are both removed.
+    assert report["objects_removed"] == 2
+    after = client.get(f"/api/jobs/{job_id}").json()
+    assert after["status"] == JobStatus.COMPLETED
+    assert after["download_url"] is None
+    # Retention deleted the file, so the job is still finished but the
+    # download says it is gone rather than 404ing as an unknown job.
+    assert client.get(f"/api/jobs/{job_id}/download").status_code == 410

@@ -12,28 +12,47 @@ const API_BASE = import.meta.env.VITE_API_BASE || '';
 const JOB_POLL_FALLBACK_MS = 1000;
 const JOB_POLL_TIMEOUT_MS = 15 * 60 * 1000;
 
-async function pollAnalysisJob(jobId) {
+// Polls one job row to a terminal state and resolves with the whole poll body,
+// because an analysis job carries `result` while an export job carries
+// `download_url` instead. Components never see this: each caller below turns
+// the body back into the value its inline (non-queued) counterpart returns.
+async function pollJob(jobId, failureMessage) {
   const deadline = Date.now() + JOB_POLL_TIMEOUT_MS;
   for (;;) {
     const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`);
     const body = await res.json();
     if (!res.ok) {
-      throw new Error(typeof body.detail === 'string' ? body.detail : 'The analysis job could not be read.');
+      throw new Error(typeof body.detail === 'string' ? body.detail : 'The job could not be read.');
     }
     if (body.status === 'completed') {
-      if (!body.result) throw new Error('The analysis finished, but its result is no longer available.');
-      return body.result;
+      return body;
     }
     if (body.status === 'failed' || body.status === 'cancelled') {
       // The worker reports the same message the inline path would have returned.
-      throw new Error(body.error?.message || 'The analysis failed.');
+      throw new Error(body.error?.message || failureMessage);
     }
     if (Date.now() >= deadline) {
-      throw new Error('The analysis is taking longer than expected. Please try again.');
+      throw new Error('The job is taking longer than expected. Please try again.');
     }
     const waitMs = body.poll_after_seconds ? body.poll_after_seconds * 1000 : JOB_POLL_FALLBACK_MS;
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
+}
+
+async function pollAnalysisJob(jobId) {
+  const body = await pollJob(jobId, 'The analysis failed.');
+  if (!body.result) throw new Error('The analysis finished, but its result is no longer available.');
+  return body.result;
+}
+
+// A completed export job points at its rendered file; fetching it is a second
+// request, so the bytes are only transferred once the work is actually done.
+async function fetchJobArtifact(jobId, failureMessage) {
+  const body = await pollJob(jobId, failureMessage);
+  if (!body.download_url) throw new Error('The export finished, but its file is no longer available.');
+  const res = await fetch(`${API_BASE}${body.download_url}`);
+  if (!res.ok) throw new Error(failureMessage);
+  return res;
 }
 
 export async function analyzeFile(file, columnOverrides) {
@@ -119,6 +138,13 @@ export async function compareFiles(fileA, fileB) {
   });
 
   const body = await res.json();
+
+  if (res.status === 202) {
+    if (!body.job_id) throw new Error('The server queued this comparison but returned no job id.');
+    const state = await pollJob(body.job_id, 'The files could not be compared.');
+    if (!state.result) throw new Error('The comparison finished, but its result is no longer available.');
+    return state.result;
+  }
 
   if (!res.ok) {
     const message = typeof body.detail === 'string'
@@ -238,10 +264,16 @@ export async function downloadCleanedCsv(sourceFile, fileName) {
   const formData = new FormData();
   formData.append('file', sourceFile);
 
-  const res = await fetch(`${API_BASE}/api/export/cleaned-csv`, {
+  let res = await fetch(`${API_BASE}/api/export/cleaned-csv`, {
     method: 'POST',
     body: formData,
   });
+
+  if (res.status === 202) {
+    const body = await res.json();
+    if (!body.job_id) throw new Error('The server queued this export but returned no job id.');
+    res = await fetchJobArtifact(body.job_id, 'The cleaned CSV could not be generated.');
+  }
 
   if (!res.ok) {
     let message = 'The cleaned CSV could not be generated.';
@@ -278,11 +310,17 @@ export async function exportPdf(fileName, v2) {
   // so there's no reason to upload it on every export.
   const { filterable_data, ...v2ForExport } = v2;
 
-  const res = await fetch(`${API_BASE}/api/export/pdf`, {
+  let res = await fetch(`${API_BASE}/api/export/pdf`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ file_name: fileName, v2: v2ForExport }),
   });
+
+  if (res.status === 202) {
+    const body = await res.json();
+    if (!body.job_id) throw new Error('The server queued this export but returned no job id.');
+    res = await fetchJobArtifact(body.job_id, 'The PDF report could not be generated.');
+  }
 
   if (!res.ok) {
     let message = 'The PDF report could not be generated.';
@@ -373,11 +411,17 @@ export async function runHypothesisTest(payload) {
 export async function exportCode(fileName, v2, filters) {
   const v2ForExport = v2.filterable_data ? { ...v2, filterable_data: { ...v2.filterable_data, rows: [] } } : v2;
 
-  const res = await fetch(`${API_BASE}/api/export/code`, {
+  let res = await fetch(`${API_BASE}/api/export/code`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ file_name: fileName, v2: v2ForExport, filters: serializeFilters(filters) }),
   });
+
+  if (res.status === 202) {
+    const body = await res.json();
+    if (!body.job_id) throw new Error('The server queued this export but returned no job id.');
+    res = await fetchJobArtifact(body.job_id, 'The script could not be generated.');
+  }
 
   if (!res.ok) {
     let message = 'The script could not be generated.';
@@ -403,11 +447,17 @@ export async function exportCode(fileName, v2, filters) {
 export async function exportHtml(fileName, v2) {
   const { filterable_data, ...v2ForExport } = v2;
 
-  const res = await fetch(`${API_BASE}/api/export/html`, {
+  let res = await fetch(`${API_BASE}/api/export/html`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ file_name: fileName, v2: v2ForExport }),
   });
+
+  if (res.status === 202) {
+    const body = await res.json();
+    if (!body.job_id) throw new Error('The server queued this export but returned no job id.');
+    res = await fetchJobArtifact(body.job_id, 'The HTML report could not be generated.');
+  }
 
   if (!res.ok) {
     let message = 'The HTML report could not be generated.';

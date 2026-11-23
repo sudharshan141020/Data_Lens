@@ -770,21 +770,72 @@ never reports the shape back.
 Tests: `tests/test_jobs.py` covers the row's fields and file reference, the
 unsupported-format upload, the refused publish, both deletion paths, the list
 order and limit, fetch by id, and a pruned upload — **34 job tests**, full
-backend suite **536 passed**.
+backend suite **536 passed**. (Counts below include the compare/export work.)
 
 Not in this phase: cancelling or retrying a job, an owner check on the poll
 endpoint (job ids are uuid4 and unguessable, the same access model as share
 tokens), and moving `compare` / `analyze-combined` / `analyze-joined` / exports
 onto job rows.
 
+##### Datasets API review — state each rule once
+`app/datasets.py` carried two things that were not earning their keep:
+`dataset_state` fell back to `0` for columns that are NOT NULL and already
+default to `0`, and `list_datasets` re-clamped `limit` although the endpoint's
+`Query(ge=1, le=MAX_LIST_LIMIT)` already refuses out-of-range values with a 422.
+The second was worse than redundant: it silently accepted a value the API
+rejects, so one rule had two behaviours. Both are gone, and the list helper's
+docstring now says the endpoint owns the bound. No response or query behaviour
+changed.
+
+##### Phase 4 — compare and every export run as jobs
+`/api/compare` and the four export endpoints now follow `/api/analyze`: with
+`DATALENS_ANALYZE_MODE=celery` they store their inputs, commit an
+`AnalysisJob` row, publish it and answer **202** with a job id and `Location`;
+in `inline` mode (the default) they answer exactly as before. The API client
+polls to completion and resolves with the same value the inline path returns,
+so no component branches on the server's mode.
+
+- **Compare** stores both uploads as their own `Dataset` rows (listed and owned
+  like any upload) and keeps both input URIs in `config["uploads"]`. Its poll
+  returns the same `{result_a, result_b, diff}` object, and a file with no
+  usable metric fails the job with the inline 400 message.
+- **Cleaned CSV** stores the upload as a dataset, like an analysis.
+- **PDF / HTML / code** store the client's analysis payload as a job input
+  (under the `exports` namespace) because the payload is an analysis result,
+  not a dataset, so it gets no `Dataset` row. `POST` with an empty `v2` is still
+  a 400 before anything is queued.
+- The rendering itself is shared, not copied: `_compare_sync`,
+  `_cleaned_csv_export`, `_pdf_export`, `_html_export` and `_code_export` live
+  in `app.main` and are called by both the endpoint and `run_compare` /
+  `run_export` in `app.tasks`. That is the same reason `run_analysis` calls
+  `_load_dataframe` / `_full_analyze_from_df`: the queued and inline paths
+  cannot drift apart.
+- **`GET /api/jobs/{id}/download`** streams a completed export's artifact. The
+  poll names `download_url` and `content_type` instead of embedding a file; a
+  cleaned CSV's `X-Clean-Summary` travels with the download, not the poll. An
+  unknown id is 404, a non-export or unfinished job is 409, and a pruned
+  artifact is 410 rather than "never existed".
+- **Recovery covers the new shapes.** `jobs._job_inputs` reads either
+  `config["uploads"]` (one or two inputs) or a legacy single `upload_uri`, so
+  the stale sweep deletes *every* input of a stranded comparison, the dataset
+  of each is marked `deleted_at`, and retention removes an export's payload and
+  artifact together. A refused publish discards all of that job's datasets and
+  files in one pass.
+
+Verified: `tests/test_jobs.py` grew to **43 tests** — a queued comparison and
+its two datasets, the inline failure message, a refused compare publish, the
+cleaned CSV and each report export end-to-end (poll → download, content type,
+sweep and retention of a multi-input job, unused export rows). Full backend
+suite **545 passed**; frontend suite **453 passed**; `app/static` rebuilt from
+the updated `frontend/src/api.js`.
+
 #### Next move
-1. Phase 4 remainder: cancellation and retry — a cancel should delete the upload
-   and mark its dataset deleted the way the sweep does — then move the other
-   analysis pipelines onto job rows: `compare`, `analyze-combined`,
-   `analyze-joined` and the exports still run without one. Finished rows
-   themselves are still never deleted; deleting old rows (not just their
-   objects) is a later policy.
-2. Auth (Phase 7) owns `User.password_hash` and should replace the anonymous
+1. Phase 4 remainder: cancellation and retry — a cancel should delete every
+   stored input and mark each dataset deleted the way the sweep does — then
+   move `analyze-combined` and `analyze-joined` onto job rows; they still run
+   inline even in `celery` mode. Finished rows themselves are still never
+   deleted; deleting old rows (not just their objects) is a later policy.
+2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
    owner on datasets and jobs; until then share links created without an account
    have a null `owner_id`, and the poll endpoint has no owner check.
 

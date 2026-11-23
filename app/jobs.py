@@ -101,6 +101,28 @@ _ANONYMOUS_PASSWORD_HASH = "!anonymous-no-login"
 
 RESULT_NAMESPACE = "results"
 
+# A queued export stores two things here, keyed by job id: the JSON payload it
+# was asked to render (for PDF/HTML/code) and the artifact it produced.
+EXPORT_NAMESPACE = "exports"
+
+EXPORT_JOB_TYPES = frozenset(
+    {
+        JobType.EXPORT_CLEANED_CSV,
+        JobType.EXPORT_PDF,
+        JobType.EXPORT_HTML,
+        JobType.EXPORT_CODE,
+    }
+)
+
+# What one export task should render, recorded in the row's config so the task
+# does not need the job type threaded through as a separate argument.
+EXPORT_FORMATS = {
+    JobType.EXPORT_CLEANED_CSV: "csv",
+    JobType.EXPORT_PDF: "pdf",
+    JobType.EXPORT_HTML: "html",
+    JobType.EXPORT_CODE: "code",
+}
+
 STALE_QUEUED_ENV = "DATALENS_STALE_QUEUED_MINUTES"
 STALE_PUBLISHED_QUEUED_ENV = "DATALENS_STALE_PUBLISHED_QUEUED_HOURS"
 STALE_PROCESSING_ENV = "DATALENS_STALE_PROCESSING_MINUTES"
@@ -192,29 +214,37 @@ def _file_format(filename: str) -> str:
     return PurePath(str(filename)).suffix.lower().lstrip(".") or "unknown"
 
 
-def _enqueue(job_id: str) -> None:
-    """Publish the task for an already-committed row."""
+def _enqueue(job_id: str, job_type: str) -> None:
+    """Publish the task for an already-committed row, chosen by its job type."""
     # Imported here, not at module scope: app.tasks builds the Celery app, and
     # importing it while app.main is still importing this module would be a
     # circular import at API startup.
-    from app.tasks import run_analysis
+    from app.tasks import run_analysis, run_compare, run_export
 
-    run_analysis.delay(job_id)
+    if job_type == JobType.COMPARE:
+        task = run_compare
+    elif job_type in EXPORT_JOB_TYPES:
+        task = run_export
+    else:
+        task = run_analysis
+    task.delay(job_id)
 
 
-def _discard_unpublished(job_id: str, upload_uri: str, dataset_id: str) -> AnalysisJob | None:
+def _discard_unpublished(
+    job_id: str, upload_uris: list[str], dataset_ids: list[str]
+) -> AnalysisJob | None:
     """Undo an accepted job whose publish failed.
 
     The delete is conditional on the row still being ``queued``: a publish can
     report an error (a dropped connection) after the message actually reached
     the broker, and in that case a worker has set ``processing`` and is the one
     that must finish. Such a row is returned so the request can still answer
-    202; a row that is still queued is deleted with the dataset it named, then
-    its upload is removed.
+    202; a row that is still queued is deleted with every dataset it named, then
+    its stored inputs are removed.
 
-    The rows go before the file: a worker that picks the message up now finds
+    The rows go before the files: a worker that picks the message up now finds
     no job, ``claim`` raises ``LookupError`` and the task drops without ever
-    reading the upload.
+    reading an input that is being removed.
     """
     with session_scope() as session:
         removed = session.execute(
@@ -228,24 +258,69 @@ def _discard_unpublished(job_id: str, upload_uri: str, dataset_id: str) -> Analy
                 return None
             session.expunge(job)
             return job
-        # Nothing was accepted, so the dataset row goes too: an upload with no
+        # Nothing was accepted, so the dataset rows go too: an upload with no
         # job would be an orphan only retention could find.
-        session.execute(
-            delete(Dataset)
-            .where(Dataset.id == str(dataset_id))
-            .execution_options(synchronize_session=False)
-        )
+        if dataset_ids:
+            session.execute(
+                delete(Dataset)
+                .where(Dataset.id.in_([str(i) for i in dataset_ids]))
+                .execution_options(synchronize_session=False)
+            )
 
-    try:
-        storage.delete_object(upload_uri)
-    except Exception:  # noqa: BLE001 - the job is already gone; a stray file is not a 500
-        logger.warning(
-            "could not remove the upload %s for unpublishable job %s",
-            upload_uri,
-            job_id,
-            exc_info=True,
-        )
+    for upload_uri in upload_uris:
+        try:
+            storage.delete_object(upload_uri)
+        except Exception:  # noqa: BLE001 - the job is gone; a stray file is not a 500
+            logger.warning(
+                "could not remove %s for unpublishable job %s",
+                upload_uri,
+                job_id,
+                exc_info=True,
+            )
     return None
+
+
+def _store_input(owner_id: str, key: str, filename: str, raw: bytes) -> tuple[str, Dataset]:
+    """Write one uploaded file and return its URI plus an unsaved Dataset row.
+
+    ``key`` names the object inside the owner's storage space: the job id for a
+    single upload, or ``<job id>-<index>`` for a job that holds several, so two
+    uploads with the same filename cannot overwrite each other.
+    """
+    dataset_id = str(uuid.uuid4())
+    uri = storage.storage_uri_for_upload(filename, owner_id, key)
+    storage.write_dataset_file(uri, raw, len(raw))
+    dataset = Dataset(
+        id=dataset_id,
+        owner_id=owner_id,
+        # Until Phase 7 names uploads, the filename the user chose is the name.
+        name=filename,
+        original_filename=filename,
+        file_format=_file_format(filename),
+        storage_uri=uri,
+        size_bytes=len(raw),
+    )
+    return uri, dataset
+
+
+def _publish(job: AnalysisJob, upload_uris: list[str], dataset_ids: list[str]) -> AnalysisJob:
+    """Publish a committed job, undoing both rows and the files if it is refused."""
+    try:
+        _enqueue(str(job.id), job.job_type)
+    except Exception as exc:  # noqa: BLE001 - every publish failure means the same thing here
+        # Without this the committed row would stay queued forever: the client
+        # gets an error and never sees an id, and no worker ever claims it.
+        logger.warning(
+            "could not publish %s job %s; discarding it", job.job_type, job.id, exc_info=True
+        )
+        running = _discard_unpublished(str(job.id), upload_uris, dataset_ids)
+        if running is not None:
+            return running
+        raise QueueUnavailable(
+            "The analysis queue is unavailable, so the upload was not accepted. Please try again."
+        ) from exc
+    _mark_published(str(job.id))
+    return job
 
 
 def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) -> AnalysisJob:
@@ -257,26 +332,12 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
     """
     owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
-    dataset_id = str(uuid.uuid4())
-
-    upload_uri = storage.storage_uri_for_upload(filename, owner_id, job_id)
-    storage.write_dataset_file(upload_uri, raw, len(raw))
-
-    dataset = Dataset(
-        id=dataset_id,
-        owner_id=owner_id,
-        # Until Phase 7 names uploads, the filename the user chose is the name.
-        name=filename,
-        original_filename=filename,
-        file_format=_file_format(filename),
-        storage_uri=upload_uri,
-        size_bytes=len(raw),
-        metadata_={"column_overrides": column_overrides},
-    )
+    upload_uri, dataset = _store_input(owner_id, job_id, filename, raw)
+    dataset.metadata_ = {"column_overrides": column_overrides}
     job = AnalysisJob(
         id=job_id,
         owner_id=owner_id,
-        dataset_id=dataset_id,
+        dataset_id=str(dataset.id),
         job_type=JobType.ANALYZE,
         status=JobStatus.QUEUED,
         progress=0,
@@ -292,21 +353,94 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
     with session_scope() as session:
         session.add(dataset)
         session.add(job)
+    return _publish(job, [upload_uri], [str(dataset.id)])
 
-    try:
-        _enqueue(job_id)
-    except Exception as exc:  # noqa: BLE001 - every publish failure means the same thing here
-        # Without this the committed row would stay queued forever: the client
-        # gets an error and never sees an id, and no worker ever claims it.
-        logger.warning("could not publish analysis job %s; discarding it", job_id, exc_info=True)
-        running = _discard_unpublished(job_id, upload_uri, dataset_id)
-        if running is not None:
-            return running
-        raise QueueUnavailable(
-            "The analysis queue is unavailable, so the upload was not accepted. Please try again."
-        ) from exc
-    _mark_published(job_id)
-    return job
+
+def enqueue_compare(files: list[tuple[str, bytes]]) -> AnalysisJob:
+    """Queue one comparison of two independently analysed uploads.
+
+    Each file is stored as its own dataset, so the two are listed and owned
+    exactly like a single upload; the job holds both inputs in ``config``.
+    """
+    owner_id = _anonymous_owner_id()
+    job_id = str(uuid.uuid4())
+    datasets: list[Dataset] = []
+    inputs: list[dict] = []
+    for index, (filename, raw) in enumerate(files):
+        uri, dataset = _store_input(owner_id, f"{job_id}-{index}", filename, raw)
+        datasets.append(dataset)
+        inputs.append({"uri": uri, "dataset_id": str(dataset.id), "filename": filename})
+    job = AnalysisJob(
+        id=job_id,
+        owner_id=owner_id,
+        dataset_id=inputs[0]["dataset_id"],
+        job_type=JobType.COMPARE,
+        status=JobStatus.QUEUED,
+        progress=0,
+        current_stage=STAGES[JobStatus.QUEUED],
+        config={"uploads": inputs, "filenames": [name for name, _raw in files]},
+    )
+    with session_scope() as session:
+        session.add_all(datasets)
+        session.add(job)
+    return _publish(
+        job, [item["uri"] for item in inputs], [item["dataset_id"] for item in inputs]
+    )
+
+
+def enqueue_cleaned_csv(raw: bytes, filename: str) -> AnalysisJob:
+    """Queue a cleaned-CSV export of one upload."""
+    owner_id = _anonymous_owner_id()
+    job_id = str(uuid.uuid4())
+    uri, dataset = _store_input(owner_id, job_id, filename, raw)
+    inputs = [{"uri": uri, "dataset_id": str(dataset.id), "filename": filename}]
+    return _export_job(JobType.EXPORT_CLEANED_CSV, filename, job_id, owner_id, inputs, [dataset])
+
+
+def enqueue_report(job_type: str, filename: str, payload: bytes) -> AnalysisJob:
+    """Queue a PDF/HTML/code export of a client-supplied analysis payload.
+
+    The payload is stored like any other job input so the worker — a separate
+    process — can read it. It gets no Dataset row because it is an analysis
+    result, not an uploaded dataset.
+    """
+    owner_id = _anonymous_owner_id()
+    job_id = str(uuid.uuid4())
+    uri = storage.store_object(
+        EXPORT_NAMESPACE, f"{job_id}/input.json", payload, content_type="application/json"
+    )
+    inputs = [{"uri": uri, "dataset_id": None, "filename": f"{job_id}.json"}]
+    return _export_job(job_type, filename, job_id, owner_id, inputs, [])
+
+
+def _export_job(
+    job_type: str,
+    filename: str,
+    job_id: str,
+    owner_id: str,
+    inputs: list[dict],
+    datasets: list[Dataset],
+) -> AnalysisJob:
+    """Commit and publish an export job around inputs ``enqueue_cleaned_csv``
+    (one upload) or ``enqueue_report`` (one stored payload) already prepared."""
+    job = AnalysisJob(
+        id=job_id,
+        owner_id=owner_id,
+        dataset_id=inputs[0]["dataset_id"],
+        job_type=job_type,
+        status=JobStatus.QUEUED,
+        progress=0,
+        current_stage=STAGES[JobStatus.QUEUED],
+        config={
+            "filename": filename,
+            "export_format": EXPORT_FORMATS[job_type],
+            "uploads": inputs,
+        },
+    )
+    with session_scope() as session:
+        session.add_all(datasets)
+        session.add(job)
+    return _publish(job, [item["uri"] for item in inputs], [str(d.id) for d in datasets])
 
 
 def _mark_published(job_id: str) -> None:
@@ -393,6 +527,38 @@ def complete(job_id: str, result: dict) -> None:
         "size": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
+    _finish(job_id, reference)
+
+
+def complete_artifact(
+    job_id: str,
+    data: bytes,
+    content_type: str,
+    filename: str,
+    summary: dict | None = None,
+) -> None:
+    """Store an export job's rendered file and mark the job completed.
+
+    The row references the artifact the same way an analysis references its
+    result; the download endpoint turns that reference back into bytes, so a
+    poll never carries the file itself.
+    """
+    uri = storage.store_object(
+        EXPORT_NAMESPACE, f"{job_id}/{filename}", data, content_type=content_type
+    )
+    reference = {
+        "uri": uri,
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "content_type": content_type,
+        "filename": filename,
+    }
+    if summary is not None:
+        reference["summary"] = summary
+    _finish(job_id, reference)
+
+
+def _finish(job_id: str, reference: dict) -> None:
     with session_scope() as session:
         job = session.get(AnalysisJob, str(job_id))
         if job is None:
@@ -456,6 +622,21 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _job_inputs(job: AnalysisJob) -> list[tuple[str, str | None]]:
+    """The stored objects a job holds, as (uri, dataset id or None).
+
+    A job created now lists every input in ``config["uploads"]`` (a comparison
+    holds two). A row written before that list existed has a single
+    ``upload_uri``, so both shapes are read here rather than migrated.
+    """
+    config = dict(job.config or {})
+    items = config.get("uploads")
+    if items:
+        return [(str(item["uri"]), item.get("dataset_id")) for item in items]
+    uri = config.get("upload_uri")
+    return [(str(uri), job.dataset_id)] if uri else []
 
 
 def _mark_dataset_deleted(session, dataset_id: str | None, when: datetime) -> None:
@@ -550,10 +731,9 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
                 continue
 
             failed.append(str(job.id))
-            upload_uri = dict(job.config or {}).get("upload_uri")
-            if upload_uri:
-                _mark_dataset_deleted(session, job.dataset_id, now)
-                uploads.append((str(job.id), upload_uri))
+            for input_uri, dataset_id in _job_inputs(job):
+                _mark_dataset_deleted(session, dataset_id, now)
+                uploads.append((str(job.id), input_uri))
 
     removed = _delete_objects(uploads)
     if failed:
@@ -609,15 +789,17 @@ def prune_finished_jobs(now: datetime | None = None) -> dict:
 
         for job in candidates:
             config = dict(job.config or {})
-            upload_uri = config.pop("upload_uri", None)
+            inputs = _job_inputs(job)
             reference = dict(job.result_reference or {})
-            if upload_uri is None and not reference:
+            if not inputs and not reference:
                 continue
             pruned.append(str(job.id))
+            config.pop("upload_uri", None)
+            config.pop("uploads", None)
             job.config = config
-            if upload_uri:
-                _mark_dataset_deleted(session, job.dataset_id, now)
-                objects.append((str(job.id), upload_uri))
+            for input_uri, dataset_id in inputs:
+                _mark_dataset_deleted(session, dataset_id, now)
+                objects.append((str(job.id), input_uri))
             if reference:
                 job.result_reference = None
                 if reference.get("uri"):
@@ -653,6 +835,14 @@ def _read_result(reference: dict) -> dict:
     return json.loads(raw)
 
 
+def read_artifact(job: AnalysisJob) -> tuple[bytes, dict]:
+    """The stored download of an export job, with its reference metadata."""
+    reference = dict(job.result_reference or {})
+    if not reference.get("uri"):
+        raise LookupError("This job has no stored result")
+    return storage.read_object(reference["uri"], reference.get("sha256")), reference
+
+
 def job_state(job: AnalysisJob) -> dict:
     """The polling payload for one job: status, progress, error, and result."""
     state = {
@@ -662,11 +852,20 @@ def job_state(job: AnalysisJob) -> dict:
         "stage": job.current_stage or STAGES.get(job.status, job.status),
         "error": dict(job.error_info) if job.error_info else None,
         "result": None,
+        "download_url": None,
+        "content_type": None,
         "poll_after_seconds": POLL_AFTER_SECONDS,
     }
     if job.status == JobStatus.COMPLETED and job.result_reference:
+        reference = dict(job.result_reference)
+        if job.job_type in EXPORT_JOB_TYPES:
+            # An export's result is a file, not a JSON payload: the poll says
+            # where to fetch it and the download endpoint streams the bytes.
+            state["download_url"] = f"/api/jobs/{job.id}/download"
+            state["content_type"] = reference.get("content_type")
+            return state
         try:
-            state["result"] = _read_result(dict(job.result_reference))
+            state["result"] = _read_result(reference)
         except (FileNotFoundError, ValueError, KeyError):
             # The row says completed but the object is gone (pruned, or the
             # backend lost it). Say so rather than answering "completed" with no

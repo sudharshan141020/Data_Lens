@@ -43,9 +43,9 @@ def dataset_state(dataset: Dataset) -> dict:
         "name": dataset.name,
         "original_filename": dataset.original_filename,
         "file_format": dataset.file_format,
-        "size_bytes": dataset.size_bytes or 0,
-        "row_count": dataset.row_count or 0,
-        "column_count": dataset.column_count or 0,
+        "size_bytes": dataset.size_bytes,
+        "row_count": dataset.row_count,
+        "column_count": dataset.column_count,
         "created_at": _timestamp(dataset.created_at),
         "deleted_at": _timestamp(dataset.deleted_at),
     }
@@ -56,8 +56,11 @@ def list_datasets(limit: int = DEFAULT_LIST_LIMIT) -> list[dict]:
 
     Live means its stored file is still there: a pruned upload is not offered,
     because the analysis job that read it has finished and the object is gone.
+
+    ``limit`` is bounded by the endpoint (1..``MAX_LIST_LIMIT``); it is not
+    clamped again here, so an out-of-range value is refused once rather than
+    silently accepted in this path and rejected in the other.
     """
-    limit = max(1, min(int(limit), MAX_LIST_LIMIT))
     with session_scope() as session:
         rows = session.execute(
             select(Dataset)

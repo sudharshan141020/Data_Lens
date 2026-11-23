@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app import datasets
 from app import jobs
 from app import rate_limit
+from app.models import JobStatus, JobType
 from app.body_limit import BodySizeLimitMiddleware
 from app.column_detector import detect_columns
 from app.kpi import prepare, compute_kpis, timeseries_monthly, breakdown_by, all_breakdowns, combine_dataframes
@@ -1020,8 +1021,12 @@ class JobStateResponse(BaseModel):
     stage: str
     error: Optional[dict] = None
     # The full analysis payload -- exactly what the inline path returns -- but
-    # only once status is "completed".
+    # only once status is "completed" and the job is not an export.
     result: Optional[dict] = None
+    # An export job produces a file instead of a JSON result; once completed,
+    # these say where to fetch it and what it is.
+    download_url: Optional[str] = None
+    content_type: Optional[str] = None
     # How long the client should wait before polling again.
     poll_after_seconds: float = 1.0
 
@@ -1040,6 +1045,35 @@ def _validated_response(model, payload, headers: Optional[dict] = None) -> SafeJ
     """
     model.model_validate(payload)
     return SafeJSONResponse(payload, headers=headers)
+
+
+def _queued_response(job) -> SafeJSONResponse:
+    """The 202 that points a client at the row it should poll."""
+    return SafeJSONResponse(
+        jobs.job_state(job),
+        status_code=202,
+        headers={"Location": f"/api/jobs/{job.id}"},
+    )
+
+
+def _queue_unavailable(exc: jobs.QueueUnavailable) -> HTTPException:
+    return HTTPException(503, str(exc), headers={"Retry-After": "5"})
+
+
+async def _enqueue_in_thread(func, *args):
+    """Run a job-creating function off the event loop, translating a refusal."""
+    try:
+        return await run_in_threadpool(func, *args)
+    except jobs.QueueUnavailable as exc:
+        raise _queue_unavailable(exc) from exc
+
+
+def _enqueue_here(func, *args):
+    """The sync-handler counterpart of ``_enqueue_in_thread``."""
+    try:
+        return func(*args)
+    except jobs.QueueUnavailable as exc:
+        raise _queue_unavailable(exc) from exc
 
 
 class HealthResponse(BaseModel):
@@ -1061,20 +1095,10 @@ async def analyze(file: UploadFile = File(...), column_overrides: str = Form(Non
         # before the task is published, so a worker that starts the instant the
         # task is queued cannot race a row that does not exist yet. The request
         # only says where to watch; the analysis itself runs in the worker.
-        try:
-            job = await run_in_threadpool(
-                jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides
-            )
-        except jobs.QueueUnavailable as exc:
-            # The row and the upload were removed again, so nothing was accepted
-            # and a retry cannot duplicate a job. 503 rather than 500 says the
-            # failure is the queue, not this upload.
-            raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
-        return SafeJSONResponse(
-            jobs.job_state(job),
-            status_code=202,
-            headers={"Location": f"/api/jobs/{job.id}"},
+        job = await _enqueue_in_thread(
+            jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides
         )
+        return _queued_response(job)
     # Everything below is CPU-bound pandas work. This handler is `async def`
     # because reading an upload has to be awaited, but running the analysis
     # inline would block the event loop for its whole duration -- /api/health
@@ -1086,25 +1110,37 @@ async def analyze(file: UploadFile = File(...), column_overrides: str = Form(Non
     return _validated_response(AnalyzeResponse, result)
 
 
-@app.post("/api/compare", response_model=CompareResponse)
+def _compare_sync(uploads: list[tuple[str, bytes]]) -> dict:
+    """The CPU-bound body of /api/compare, shared with the worker's job."""
+    (name_a, raw_a), (name_b, raw_b) = uploads
+    result_a = _full_analyze_from_df(_load_dataframe(name_a, raw_a))
+    result_b = _full_analyze_from_df(_load_dataframe(name_b, raw_b))
+
+    if result_a.get("no_numeric_metric") or result_b.get("no_numeric_metric"):
+        raise HTTPException(400, "Both files need a usable numeric metric to compare.")
+
+    diff = compare_results(result_a, result_b, name_a, name_b)
+    return {"result_a": result_a, "result_b": result_b, "diff": diff}
+
+
+@app.post(
+    "/api/compare",
+    response_model=CompareResponse,
+    responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
+)
 async def compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
     """Compares two SEPARATE analyses (e.g. this month's export vs. last
     month's) -- different from /api/analyze-combined, which merges two
     files' rows into one dataset. Each file runs through the exact same
     pipeline as a normal single-file upload, independently; comparison.py
     then diffs the two already-computed results."""
-    raw_a, raw_b = await _read_upload(file_a), await _read_upload(file_b)
-    df_a = await run_in_threadpool(_load_dataframe, file_a.filename, raw_a)
-    df_b = await run_in_threadpool(_load_dataframe, file_b.filename, raw_b)
-
-    result_a = await run_in_threadpool(_full_analyze_from_df, df_a)
-    result_b = await run_in_threadpool(_full_analyze_from_df, df_b)
-
-    if result_a.get("no_numeric_metric") or result_b.get("no_numeric_metric"):
-        raise HTTPException(400, "Both files need a usable numeric metric to compare.")
-
-    diff = await run_in_threadpool(compare_results, result_a, result_b, file_a.filename, file_b.filename)
-    return _validated_response(CompareResponse, {"result_a": result_a, "result_b": result_b, "diff": diff})
+    uploads = [
+        (file_a.filename or "upload.csv", await _read_upload(file_a)),
+        (file_b.filename or "upload.csv", await _read_upload(file_b)),
+    ]
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(await _enqueue_in_thread(jobs.enqueue_compare, uploads))
+    return _validated_response(CompareResponse, await run_in_threadpool(_compare_sync, uploads))
 
 
 def _analyze_combined_sync(uploads: list) -> dict:
@@ -1221,6 +1257,33 @@ def get_analysis_job(job_id: str):
     if job is None:
         raise HTTPException(404, "No such analysis job.")
     return _validated_response(JobStateResponse, jobs.job_state(job))
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download_job_artifact(job_id: str):
+    """Stream the file a completed export job rendered.
+
+    The poll names this URL instead of embedding the artifact, so a PDF or a
+    cleaned CSV is fetched once, and only when the client wants it.
+    """
+    job = jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "No such analysis job.")
+    if job.job_type not in jobs.EXPORT_JOB_TYPES or job.status != JobStatus.COMPLETED:
+        raise HTTPException(409, "This job has no downloadable file.")
+    try:
+        data, reference = jobs.read_artifact(job)
+    except (FileNotFoundError, ValueError, LookupError) as exc:
+        raise HTTPException(410, "This file is no longer available.") from exc
+    filename = reference.get("filename") or "export"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    if reference.get("summary") is not None:
+        headers["X-Clean-Summary"] = json.dumps(reference["summary"])
+    return Response(
+        content=data,
+        media_type=reference.get("content_type") or "application/octet-stream",
+        headers=headers,
+    )
 
 
 @app.get("/api/datasets", response_model=DatasetListResponse)
@@ -1410,10 +1473,32 @@ def revoke_share_link(token: str, x_share_revoke: Optional[str] = Header(None, a
     raise HTTPException(404, "This share link has expired or doesn't exist.")
 
 
-def _cleaned_csv_bytes(df: pd.DataFrame) -> tuple:
-    """Understand + clean + serialise in one CPU-bound call (see the endpoint)."""
+def _export_stem(filename: str, fallback: str) -> str:
+    """The name part of an export download, with nothing a header could break."""
+    stem = (filename or "").rsplit(".", 1)[0]
+    return "".join(c for c in stem if c.isalnum() or c in ("-", "_")) or fallback
+
+
+def _cleaned_csv_export(df: pd.DataFrame, filename: str) -> tuple[bytes, str, dict]:
+    """Understand + clean + serialise one frame (shared by endpoint and worker)."""
     cleaned, summary = build_cleaned_csv(df, understand_dataset(df))
-    return cleaned.to_csv(index=False).encode("utf-8"), summary
+    name = f"{_export_stem(filename, 'datalens-data')}_cleaned.csv"
+    return cleaned.to_csv(index=False).encode("utf-8"), name, summary
+
+
+def _pdf_export(filename: str, v2: dict) -> tuple[bytes, str]:
+    name = f"{_export_stem(filename, 'datalens-report')}_report.pdf"
+    return build_pdf_report(filename, v2), name
+
+
+def _html_export(filename: str, v2: dict) -> tuple[bytes, str]:
+    name = f"{_export_stem(filename, 'datalens-report')}_report.html"
+    return build_html_report(filename, v2).encode("utf-8"), name
+
+
+def _code_export(filename: str, v2: dict, filters: Optional[dict]) -> tuple[bytes, str]:
+    name = f"{_export_stem(filename, 'datalens')}_datalens.py"
+    return generate_script(filename, v2, filters).encode("utf-8"), name
 
 
 @app.post(
@@ -1428,17 +1513,21 @@ async def export_cleaned_csv(file: UploadFile = File(...)):
     anything else -- see data_cleaning.py for why deletion isn't the
     default here."""
     raw = await _read_upload(file)
-    df = await run_in_threadpool(_load_dataframe, file.filename, raw)
+    filename = file.filename or "upload.csv"
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(await _enqueue_in_thread(jobs.enqueue_cleaned_csv, raw, filename))
+    df = await run_in_threadpool(_load_dataframe, filename, raw)
     if df.empty:
         raise HTTPException(400, "The uploaded file has no rows.")
 
-    csv_bytes, summary = await run_in_threadpool(_cleaned_csv_bytes, df)
-    safe_name = "".join(c for c in file.filename.rsplit(".", 1)[0] if c.isalnum() or c in ("-", "_")) or "datalens-data"
+    csv_bytes, download_name, summary = await run_in_threadpool(
+        _cleaned_csv_export, df, filename
+    )
     return Response(
         content=csv_bytes,
         media_type="text/csv",
         headers={
-            "Content-Disposition": f'attachment; filename="{safe_name}_cleaned.csv"',
+            "Content-Disposition": f'attachment; filename="{download_name}"',
             "X-Clean-Summary": json.dumps(summary),
         },
     )
@@ -1456,17 +1545,25 @@ def export_pdf(payload: PdfExportRequest):
     'nothing is persisted' design, it's just a formatter."""
     if not payload.v2:
         raise HTTPException(400, "No analysis data provided.")
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(
+            _enqueue_here(
+                jobs.enqueue_report,
+                JobType.EXPORT_PDF,
+                payload.file_name,
+                json.dumps(payload.model_dump()).encode("utf-8"),
+            )
+        )
     try:
-        pdf_bytes = build_pdf_report(payload.file_name, payload.v2)
+        pdf_bytes, download_name = _pdf_export(payload.file_name, payload.v2)
     except Exception:
         logger.exception("PDF report generation failed")
         raise HTTPException(500, "Could not generate the PDF report.")
 
-    safe_name = "".join(c for c in payload.file_name.rsplit(".", 1)[0] if c.isalnum() or c in ("-", "_")) or "datalens-report"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}_report.pdf"'},
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
     )
 
 
@@ -1480,17 +1577,25 @@ def export_html(payload: PdfExportRequest):
     v2), just rendered into a self-contained HTML document instead."""
     if not payload.v2:
         raise HTTPException(400, "No analysis data provided.")
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(
+            _enqueue_here(
+                jobs.enqueue_report,
+                JobType.EXPORT_HTML,
+                payload.file_name,
+                json.dumps(payload.model_dump()).encode("utf-8"),
+            )
+        )
     try:
-        html_str = build_html_report(payload.file_name, payload.v2)
+        html_bytes, download_name = _html_export(payload.file_name, payload.v2)
     except Exception:
         logger.exception("HTML report generation failed")
         raise HTTPException(500, "Could not generate the HTML report.")
 
-    safe_name = "".join(c for c in payload.file_name.rsplit(".", 1)[0] if c.isalnum() or c in ("-", "_")) or "datalens-report"
     return Response(
-        content=html_str.encode("utf-8"),
+        content=html_bytes,
         media_type="text/html",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}_report.html"'},
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
     )
 
 
@@ -1538,17 +1643,25 @@ def export_code(payload: CodeExportRequest):
     frontend already holds plus the active filters, and never sees the data."""
     if not payload.v2:
         raise HTTPException(400, "No analysis data provided.")
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(
+            _enqueue_here(
+                jobs.enqueue_report,
+                JobType.EXPORT_CODE,
+                payload.file_name,
+                json.dumps(payload.model_dump()).encode("utf-8"),
+            )
+        )
     try:
-        script = generate_script(payload.file_name, payload.v2, payload.filters)
+        script_bytes, download_name = _code_export(payload.file_name, payload.v2, payload.filters)
     except Exception:
         logger.exception("code export generation failed")
         raise HTTPException(500, "Could not generate the script.")
 
-    safe_name = "".join(c for c in payload.file_name.rsplit(".", 1)[0] if c.isalnum() or c in ("-", "_")) or "datalens"
     return Response(
-        content=script.encode("utf-8"),
+        content=script_bytes,
         media_type="text/x-python",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}_datalens.py"'},
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
     )
 
 
