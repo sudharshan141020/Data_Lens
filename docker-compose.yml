@@ -189,6 +189,7 @@ services:
       # normal, so its cutoff is generous; a processing job past the worker's
       # task time limit (3600s) cannot still be running.
       DATALENS_STALE_QUEUED_MINUTES: "${DATALENS_STALE_QUEUED_MINUTES:-60}"
+      DATALENS_STALE_PUBLISHED_QUEUED_HOURS: "${DATALENS_STALE_PUBLISHED_QUEUED_HOURS:-72}"
       DATALENS_STALE_PROCESSING_MINUTES: "${DATALENS_STALE_PROCESSING_MINUTES:-90}"
       DATALENS_JOB_SWEEP_SECONDS: "${DATALENS_JOB_SWEEP_SECONDS:-300}"
     volumes:

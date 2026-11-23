@@ -37,6 +37,21 @@ finish. ``sweep_stale_jobs`` is the recovery half — it fails rows that have be
 they were holding. It is run periodically by the worker's beat schedule
 (``app.tasks.sweep_stale_jobs``).
 
+The sweep distinguishes the two kinds of queued row. One whose task never
+reached the broker can never run, so it is failed after a short cutoff. One that
+*was* published and is only waiting behind other jobs is legitimate backlog:
+with up to 100 accepted jobs, two workers and a one-hour task limit, a job can
+wait around 50 hours before it even starts, so that row gets a much longer
+window (72h by default) and is failed only when the queue has evidently stopped
+consuming it. ``enqueue_analysis`` records ``published`` in the row's ``config``
+after the broker accepts the task, which is what tells the sweep the difference
+(the row's only other signal, its status, is ``queued`` in both cases).
+
+Only a ``queued`` row can be claimed. A message that arrives after the job
+stopped being runnable — the sweep failed it and deleted its upload, a duplicate
+delivery arrived after the first worker finished, or it was cancelled — is
+dropped instead of turned into work against a file that may no longer exist.
+
 ``AnalysisJob.owner_id`` is NOT NULL (the model was written before anonymous
 use was considered) and authentication is Phase 7. Until then every queued job
 is owned by one well-known local account whose password hash can never verify,
@@ -76,19 +91,33 @@ _ANONYMOUS_PASSWORD_HASH = "!anonymous-no-login"
 RESULT_NAMESPACE = "results"
 
 STALE_QUEUED_ENV = "DATALENS_STALE_QUEUED_MINUTES"
+STALE_PUBLISHED_QUEUED_ENV = "DATALENS_STALE_PUBLISHED_QUEUED_HOURS"
 STALE_PROCESSING_ENV = "DATALENS_STALE_PROCESSING_MINUTES"
 
-# A job waiting because the queue is busy is normal: this design accepts up to
-# 100 jobs and runs them as resources allow, so the queued cutoff is generous.
-# The processing cutoff is deliberately longer than CELERY_TASK_TIME_LIMIT
-# (3600s by default): a job still ``processing`` after that cannot still be
-# running, so the worker that owned it is gone.
+# A queued row whose task was never published cannot ever run, so it is failed
+# quickly. A queued row that *was* published is legitimate backlog: this design
+# accepts up to 100 jobs and runs them as resources allow, so at two workers and
+# a one-hour task limit it can wait ~50 hours before starting. Failing it at 60
+# minutes would throw away an accepted job and delete its upload while the
+# message was still in the broker. The published window is therefore long (three
+# days); raise it if a deployment routinely queues more work than that. The
+# processing cutoff is longer than CELERY_TASK_TIME_LIMIT (3600s by default): a
+# job still ``processing`` after it cannot still be running, so its worker is
+# gone.
 DEFAULT_STALE_QUEUED_MINUTES = 60.0
+DEFAULT_STALE_PUBLISHED_QUEUED_HOURS = 72.0
 DEFAULT_STALE_PROCESSING_MINUTES = 90.0
+
+# The sweep's failure messages. Two queued cases: one where no worker ever
+# received the job, one where the queue stopped consuming it.
+QUEUED_PUBLISHED = "queued_published"
 
 STALE_MESSAGES = {
     JobStatus.QUEUED: (
         "This analysis never reached a worker, so it was stopped. Please upload the file again."
+    ),
+    QUEUED_PUBLISHED: (
+        "This analysis waited too long in the queue, so it was stopped. Please upload the file again."
     ),
     JobStatus.PROCESSING: (
         "The worker stopped responding while running this analysis, so it was stopped. "
@@ -119,6 +148,11 @@ def analyze_mode() -> str:
 
 def _now() -> datetime:
     return datetime.now(tz=UTC)
+
+
+def _published(job: AnalysisJob) -> bool:
+    """Whether the task for this row reached the broker (see ``_mark_published``)."""
+    return bool(dict(job.config or {}).get("published"))
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +262,33 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
         raise QueueUnavailable(
             "The analysis queue is unavailable, so the upload was not accepted. Please try again."
         ) from exc
+    _mark_published(job_id)
     return job
+
+
+def _mark_published(job_id: str) -> None:
+    """Record that the task reached the broker.
+
+    The sweep uses this to tell a queued row no message will ever reach from one
+    that is simply waiting behind other jobs; without it both look identical and
+    a busy queue would be swept as if it were broken. It has to be a separate
+    write because the row must exist *before* the publish (a worker can take the
+    message instantly), so its creation cannot know the outcome.
+
+    Best effort: the job is already published and a worker will claim it. If this
+    write fails, the row looks unpublished and the short cutoff applies — log it
+    rather than fail a request for a job the queue accepted.
+    """
+    try:
+        with session_scope() as session:
+            job = session.get(AnalysisJob, str(job_id))
+            if job is None:
+                return
+            config = dict(job.config or {})
+            config["published"] = True
+            job.config = config
+    except Exception:  # noqa: BLE001 - the job is published either way
+        logger.warning("could not record the publish of analysis job %s", job_id, exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -239,18 +299,38 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
 def claim(job_id: str) -> dict:
     """Mark a queued job as processing and return its config.
 
-    Raises ``LookupError`` when the row does not exist (removed between publish
-    and pickup), so the task can drop work instead of retrying forever.
+    Only a ``queued`` row is claimable. A message can arrive after the job
+    stopped being runnable — the stale sweep failed it and deleted its upload, a
+    duplicate delivery arrived after the first worker finished, or it was
+    cancelled — and such a message must be dropped, not turned into work against
+    a file that may already be gone.
+
+    Raises ``LookupError`` when the row does not exist or is no longer queued,
+    so the task drops the message instead of retrying forever.
     """
+    now = _now()
     with session_scope() as session:
         job = session.get(AnalysisJob, str(job_id))
         if job is None:
             raise LookupError(f"No analysis job {job_id}")
-        job.status = JobStatus.PROCESSING
-        job.started_at = _now()
-        job.current_stage = "Loading dataset"
-        job.progress = 10
-        return dict(job.config or {})
+        config = dict(job.config or {})
+        # Conditional update, so a sweep that failed the row after the read
+        # above (or another delivery that claimed it) is not overwritten.
+        changed = session.execute(
+            update(AnalysisJob)
+            .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.QUEUED)
+            .values(
+                status=JobStatus.PROCESSING,
+                started_at=now,
+                current_stage="Loading dataset",
+                progress=10,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if not changed:
+            raise LookupError(f"Analysis job {job_id} is {job.status}, not queued")
+        return config
 
 
 def complete(job_id: str, result: dict) -> None:
@@ -300,25 +380,32 @@ def fail(job_id: str, message: str, status_code: int = 500) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _minutes_from_env(name: str, default: float) -> float:
+def _number_from_env(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
-        minutes = float(raw)
+        value = float(raw)
     except ValueError:
-        logger.warning("%s=%r is not a number; using %s minutes", name, raw, default)
+        logger.warning("%s=%r is not a number; using %s", name, raw, default)
         return default
-    return minutes if minutes > 0 else default
+    return value if value > 0 else default
 
 
-def stale_after(status: str) -> timedelta:
-    """How long a job may sit in ``status`` before it is considered abandoned."""
+def stale_after(status: str, published: bool = False) -> timedelta:
+    """How long a job may sit in ``status`` before it is considered abandoned.
+
+    ``published`` separates a queued row whose task never reached the broker
+    (short cutoff: nothing will ever run it) from one that is waiting behind
+    other jobs (long cutoff: the queue is simply busy).
+    """
     if status == JobStatus.PROCESSING:
-        minutes = _minutes_from_env(STALE_PROCESSING_ENV, DEFAULT_STALE_PROCESSING_MINUTES)
-    else:
-        minutes = _minutes_from_env(STALE_QUEUED_ENV, DEFAULT_STALE_QUEUED_MINUTES)
-    return timedelta(minutes=minutes)
+        minutes = _number_from_env(STALE_PROCESSING_ENV, DEFAULT_STALE_PROCESSING_MINUTES)
+        return timedelta(minutes=minutes)
+    if published:
+        hours = _number_from_env(STALE_PUBLISHED_QUEUED_ENV, DEFAULT_STALE_PUBLISHED_QUEUED_HOURS)
+        return timedelta(hours=hours)
+    return timedelta(minutes=_number_from_env(STALE_QUEUED_ENV, DEFAULT_STALE_QUEUED_MINUTES))
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -360,20 +447,22 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
 
         for job in candidates:
             status = job.status
+            published = status == JobStatus.QUEUED and _published(job)
             # A queued job is judged by when it was created; a processing job by
             # when its worker started (falling back to created_at for a row that
             # predates claim setting started_at).
             reference = job.started_at if status == JobStatus.PROCESSING else job.created_at
             reference = _as_utc(reference or job.created_at or job.updated_at)
-            if reference is None or now - reference < stale_after(status):
+            if reference is None or now - reference < stale_after(status, published):
                 continue
 
+            message = STALE_MESSAGES[QUEUED_PUBLISHED if published else status]
             changed = session.execute(
                 update(AnalysisJob)
                 .where(AnalysisJob.id == job.id, AnalysisJob.status == status)
                 .values(
                     status=JobStatus.FAILED,
-                    error_info={"message": STALE_MESSAGES[status], "status_code": 504},
+                    error_info={"message": message, "status_code": 504},
                     current_stage=STAGES[JobStatus.FAILED],
                     completed_at=now,
                     updated_at=now,

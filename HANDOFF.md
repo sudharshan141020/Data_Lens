@@ -569,14 +569,15 @@ Deliberate choices:
 - docker compose sets the mode to `celery`; a deploy without a worker (Render)
   keeps the default and behaves exactly as before.
 
-Verified: `tests/test_jobs.py` (15 tests) exercises the whole path with Celery
+Verified: `tests/test_jobs.py` (19 tests) exercises the whole path with Celery
 eager mode (no broker needed) — 202 + job id + `Location`, poll to `completed`,
 result reference readable by SHA-256, the stored upload byte-identical to what
 was posted, a rejected file surfacing the inline 400 message, a 404 for an
 unknown id, one shared anonymous owner, inline still the default, the two
-publish-failure cases below, and the stale-job sweep below. Frontend suite: 453
-passed, including four tests for the 202/poll path. Full backend suite: 517
-passed.
+publish-failure cases, the stale-job sweep, and the two reviews below (a late
+message dropped after the sweep, a published job waiting behind a busy queue not
+swept). Frontend suite: 453 passed, including four tests for the 202/poll path.
+Full backend suite: 521 passed.
 
 ##### Phase 4 review — a failed publish no longer strands a job
 `enqueue_analysis` commits the upload and a `queued` row *before* publishing,
@@ -609,10 +610,12 @@ no message in the broker, or `processing` with its worker gone. The client polls
 forever and the upload is kept for a job that cannot run.
 
 `jobs.sweep_stale_jobs()` is the recovery half:
-- A `queued` job past **`DATALENS_STALE_QUEUED_MINUTES`** (default 60) is failed.
-  Generous on purpose — this design accepts up to 100 jobs and runs them as
-  resources allow, so waiting behind other jobs is normal; the cutoff only
-  catches a row whose message was never published.
+- A `queued` job whose task never reached the broker is failed past
+  **`DATALENS_STALE_QUEUED_MINUTES`** (default 60). Short is safe: no message
+  exists, so nothing can run it — the API-crash and broker-refusal cases.
+- A `queued` job that *was* published is failed only past
+  **`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`** (default 72). It is backlog, not a
+  fault: see the busy-queue review below for the arithmetic.
 - A `processing` job whose `started_at` is past
   **`DATALENS_STALE_PROCESSING_MINUTES`** (default 90) is failed. That is longer
   than `CELERY_TASK_TIME_LIMIT` (3600s), so a job still `processing` then cannot
@@ -636,9 +639,43 @@ Beat must be exactly one instance — a second one would enqueue duplicate sweep
 behaviour; the API never runs the sweep itself, so a request cannot be slowed by
 it.
 
-Chosen messages: queued → "This analysis never reached a worker…", processing →
-"The worker stopped responding while running this analysis…". Both tell the user
+Chosen messages: queued-unpublished → "This analysis never reached a worker…",
+queued-published → "This analysis waited too long in the queue…", processing →
+"The worker stopped responding while running this analysis…". All tell the user
 the upload was not analysed and to upload again.
+
+##### Phase 4 review — a busy queue is not a stranded queue
+Two problems remained in the first sweep.
+
+**A late message could resurrect a failed job.** `claim()` set `processing` on
+whatever row it found, so a message that arrived after the sweep had failed a row
+(a stale publish, a broker redelivery) restarted the job and read the upload the
+sweep had deleted — turning a clean failure into a worker traceback and a
+`processing` row again. Claim is now a conditional update on
+`status = 'queued'`; any other status raises `LookupError`, which the task
+already treats as "drop the message". That also stops a duplicate delivery from
+re-running a completed analysis.
+
+**The 60-minute queued cutoff could fail legitimate backlog.** This stack accepts
+up to 100 jobs and runs them as resources allow; at two workers and a one-hour
+task limit that is about **50 hours** of waiting, so a 60-minute age test would
+fail healthy jobs and delete uploads for work still in the broker. The row alone
+could not tell the difference — both cases are `queued` — so
+`enqueue_analysis` now records `published: true` in the row's `config` once the
+broker accepts the task. The sweep then applies:
+
+| row | cutoff | why |
+| --- | --- | --- |
+| queued, never published | `DATALENS_STALE_QUEUED_MINUTES` (60m) | no message exists, nothing can run it |
+| queued, published | `DATALENS_STALE_PUBLISHED_QUEUED_HOURS` (72h) | legitimate backlog; only a queue that stopped consuming reaches this |
+| processing | `DATALENS_STALE_PROCESSING_MINUTES` (90m) | past the worker's 3600s hard limit it cannot still be running |
+
+The marker is a second write because the row must exist *before* the publish. If
+that write fails, the row looks unpublished and the short cutoff applies, so a
+published job could be swept while waiting in that rare case; the alternative —
+a short window for every queued row — loses accepted work routinely instead. The
+claim guard makes the race harmless: a late message is dropped, never run
+against a deleted upload.
 
 Not swept: stored results and uploads of `completed` jobs (no retention yet),
 and `failed` rows keep their `error_info`/`config` for diagnosis — the stale
@@ -665,10 +702,11 @@ uuid4 and unguessable, the same access model as share tokens), and moving
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
 - `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the
-  upload, inserting the row, discarding a job the broker refused, the
-  worker-side claim/complete/fail helpers, `sweep_stale_jobs` (fail abandoned
-  rows and delete their uploads), and the polling payload (including "completed
-  but the result object is gone").
+  upload, inserting the row, discarding a job the broker refused, recording a
+  successful publish in the row's config, the worker-side claim/complete/fail
+  helpers (`claim` accepts only a queued row), `sweep_stale_jobs` (fail
+  abandoned rows and delete their uploads), and the polling payload (including
+  "completed but the result object is gone").
 - `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
   inline functions against the stored upload; `sweep_stale_jobs`, the periodic
   wrapper around `jobs.sweep_stale_jobs`. No analysis logic lives here.

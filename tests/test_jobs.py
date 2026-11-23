@@ -222,14 +222,19 @@ def _stranded_job(
     age_minutes: float = 120,
     status: str = JobStatus.QUEUED,
     filename: str = "stranded.csv",
+    published: bool = False,
 ) -> tuple[str, str]:
-    """A row and upload left exactly as a crash leaves them: nothing will ever
-    claim the row or read the file again."""
+    """A row and upload left as a crash leaves them: nothing will ever claim the
+    row or read the file again. ``published`` marks a row whose task did reach
+    the broker and is only waiting."""
     owner_id = jobs._anonymous_owner_id()
     job_id = str(uuid.uuid4())
     uri = storage.storage_uri_for_upload(filename, owner_id, job_id)
     storage.write_dataset_file(uri, CSV, len(CSV))
     stamp = jobs._now() - timedelta(minutes=age_minutes)
+    config = {"filename": filename, "column_overrides": None, "upload_uri": uri}
+    if published:
+        config["published"] = True
     with session_scope() as session:
         session.add(AnalysisJob(
             id=job_id,
@@ -238,7 +243,7 @@ def _stranded_job(
             status=status,
             progress=10 if status == JobStatus.PROCESSING else 0,
             current_stage=STAGES[status],
-            config={"filename": filename, "column_overrides": None, "upload_uri": uri},
+            config=config,
             created_at=stamp,
             started_at=stamp if status == JobStatus.PROCESSING else None,
         ))
@@ -311,6 +316,72 @@ def test_the_cutoffs_are_configurable_and_ignore_unusable_values(queued, monkeyp
     assert jobs.stale_after(JobStatus.QUEUED) == timedelta(minutes=60)
     # The processing window is a separate, longer cutoff.
     assert jobs.stale_after(JobStatus.PROCESSING) == timedelta(minutes=90)
+    # A published job waiting in a busy queue gets a window measured in days:
+    # at two workers and one-hour tasks, 100 accepted jobs is ~50 hours of wait.
+    assert jobs.stale_after(JobStatus.QUEUED, published=True) == timedelta(hours=72)
+    monkeypatch.setenv(jobs.STALE_PUBLISHED_QUEUED_ENV, "0")
+    assert jobs.stale_after(JobStatus.QUEUED, published=True) == timedelta(hours=72)
+
+
+def test_a_message_delivered_after_the_sweep_cannot_resurrect_the_job(queued):
+    """The sweep fails the row and deletes the upload; a late task message for it
+    must be dropped, not run against a file that no longer exists."""
+    from app.tasks import run_analysis
+
+    job_id, uri = _stranded_job(age_minutes=120)
+    assert jobs.sweep_stale_jobs()["failed"] == [job_id]
+    assert not storage.object_exists(uri)
+
+    # Only a queued row can be claimed, so the message is refused...
+    with pytest.raises(LookupError):
+        jobs.claim(job_id)
+
+    # ...and the task that carries it (a stale publish or a broker redelivery)
+    # drops the work instead of failing on the deleted upload and overwriting
+    # the terminal state.
+    assert run_analysis.delay(job_id).get()["status"] == "missing"
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        assert job.result_reference is None
+        assert "never reached a worker" in job.error_info["message"]
+
+
+def test_claim_refuses_a_job_that_is_no_longer_queued(queued):
+    job_id = _post(TestClient(app)).json()["job_id"]
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.COMPLETED
+
+    # A duplicate delivery for a finished analysis must not re-run it.
+    with pytest.raises(LookupError):
+        jobs.claim(job_id)
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.COMPLETED
+
+
+def test_a_published_job_waiting_behind_a_busy_queue_is_not_swept(queued, monkeypatch):
+    """A job behind 50 hours of backlog is not stranded, however old it looks."""
+    monkeypatch.setenv(jobs.STALE_QUEUED_ENV, "1")
+    job_id, uri = _stranded_job(age_minutes=120, published=True)
+
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.QUEUED
+    assert storage.object_exists(uri)
+
+    # Past the published window it is failed as a queue that stopped consuming.
+    # (A six-hour window, so the two-hour-old job above is still inside it.)
+    monkeypatch.setenv(jobs.STALE_PUBLISHED_QUEUED_ENV, "6")
+    old_id, _old_uri = _stranded_job(age_minutes=420, published=True)
+    assert jobs.sweep_stale_jobs()["failed"] == [old_id]
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.QUEUED
+
+
+def test_a_published_job_is_marked_as_published(queued):
+    job_id = _post(TestClient(app)).json()["job_id"]
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).config["published"] is True
 
 
 def test_the_scheduled_task_runs_the_sweep(queued):
