@@ -395,3 +395,113 @@ def test_the_scheduled_task_runs_the_sweep(queued):
     job_id, _uri = _stranded_job()
     result = sweep_task.delay().get()
     assert result["failed"] == [job_id]
+
+
+# ---------------------------------------------------------------------------
+# retention for finished jobs
+# ---------------------------------------------------------------------------
+def _backdate(job_id: str, hours: float = 48) -> None:
+    """Move a finished job's completion past the retention window."""
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.completed_at = jobs._now() - timedelta(hours=hours)
+
+
+def test_retention_removes_the_upload_and_result_of_a_finished_job(queued):
+    client = TestClient(app)
+    job_id = _post(client).json()["job_id"]
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        upload_uri = job.config["upload_uri"]
+        result_uri = job.result_reference["uri"]
+    assert storage.object_exists(upload_uri) and storage.object_exists(result_uri)
+
+    _backdate(job_id)
+
+    report = jobs.prune_finished_jobs()
+
+    assert report["pruned"] == [job_id]
+    assert report["objects_removed"] == 2
+    assert not storage.object_exists(upload_uri)
+    assert not storage.object_exists(result_uri)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        # The record stays; only the objects and their references go.
+        assert job.status == JobStatus.COMPLETED
+        assert job.result_reference is None
+        assert "upload_uri" not in job.config
+    # The poll is terminal with no payload, which the API client reports as
+    # "finished, but its result is no longer available".
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+    assert state["result"] is None
+
+
+def test_retention_removes_a_failed_jobs_upload_and_keeps_its_error(queued):
+    client = TestClient(app)
+    job_id = _post(client, name="notes.txt", data=b"just some text").json()["job_id"]
+    with session_scope() as session:
+        upload_uri = session.get(AnalysisJob, job_id).config["upload_uri"]
+
+    _backdate(job_id)
+    report = jobs.prune_finished_jobs()
+
+    assert report == {"pruned": [job_id], "objects_removed": 1}
+    assert not storage.object_exists(upload_uri)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        # The reason the client was given survives the object cleanup.
+        assert "Unsupported file type" in job.error_info["message"]
+
+
+def test_a_freshly_finished_job_keeps_its_upload_and_result(queued):
+    job_id = _post(TestClient(app)).json()["job_id"]
+
+    assert jobs.prune_finished_jobs() == {"pruned": [], "objects_removed": 0}
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.result_reference is not None
+        assert storage.object_exists(job.result_reference["uri"])
+        assert storage.object_exists(job.config["upload_uri"])
+
+
+def test_retention_leaves_unfinished_jobs_to_the_sweep(queued):
+    queued_id, queued_uri = _stranded_job(age_minutes=3 * 24 * 60)
+    processing_id, processing_uri = _stranded_job(
+        age_minutes=3 * 24 * 60, status=JobStatus.PROCESSING
+    )
+
+    assert jobs.prune_finished_jobs() == {"pruned": [], "objects_removed": 0}
+
+    # A job that has not finished still needs its upload; the stale sweep owns it.
+    assert storage.object_exists(queued_uri) and storage.object_exists(processing_uri)
+    with session_scope() as session:
+        assert session.get(AnalysisJob, queued_id).status == JobStatus.QUEUED
+        assert session.get(AnalysisJob, processing_id).status == JobStatus.PROCESSING
+
+
+def test_the_retention_window_is_configurable(queued, monkeypatch):
+    job_id = _post(TestClient(app)).json()["job_id"]
+    _backdate(job_id, hours=2)
+
+    # Default is 24 hours, so a two-hour-old result is still served.
+    assert jobs.prune_finished_jobs()["pruned"] == []
+
+    monkeypatch.setenv(jobs.RETENTION_ENV, "1")
+    assert jobs.prune_finished_jobs()["pruned"] == [job_id]
+
+
+def test_the_scheduled_task_prunes_finished_jobs(queued):
+    from app.tasks import prune_finished_jobs as prune_task
+    from app.worker import app as celery_app
+
+    assert (
+        celery_app.conf.beat_schedule["prune-finished-jobs"]["task"]
+        == "app.tasks.prune_finished_jobs"
+    )
+
+    job_id = _post(TestClient(app)).json()["job_id"]
+    _backdate(job_id)
+    assert prune_task.delay().get()["pruned"] == [job_id]

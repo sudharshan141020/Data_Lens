@@ -569,15 +569,15 @@ Deliberate choices:
 - docker compose sets the mode to `celery`; a deploy without a worker (Render)
   keeps the default and behaves exactly as before.
 
-Verified: `tests/test_jobs.py` (19 tests) exercises the whole path with Celery
+Verified: `tests/test_jobs.py` (25 tests) exercises the whole path with Celery
 eager mode (no broker needed) — 202 + job id + `Location`, poll to `completed`,
 result reference readable by SHA-256, the stored upload byte-identical to what
 was posted, a rejected file surfacing the inline 400 message, a 404 for an
 unknown id, one shared anonymous owner, inline still the default, the two
-publish-failure cases, the stale-job sweep, and the two reviews below (a late
-message dropped after the sweep, a published job waiting behind a busy queue not
-swept). Frontend suite: 453 passed, including four tests for the 202/poll path.
-Full backend suite: 521 passed.
+publish-failure cases, the stale-job sweep, retention, and the three reviews
+below (a late message dropped after the sweep, a published job waiting behind a
+busy queue not swept, finished objects pruned). Frontend suite: 453 passed,
+including four tests for the 202/poll path. Full backend suite: 527 passed.
 
 ##### Phase 4 review — a failed publish no longer strands a job
 `enqueue_analysis` commits the upload and a `queued` row *before* publishing,
@@ -628,7 +628,8 @@ forever and the upload is kept for a job that cannot run.
   after the fact, and the upload is deleted only for a row this sweep actually
   failed. Deleting the object after the commit (and tolerating a missing object)
   makes overlapping sweeps harmless.
-- It returns `{"failed": [ids], "uploads_removed": n}`, which the task logs.
+- It returns `{"failed": [ids], "uploads_removed": n}`; `jobs` logs the
+  summary and the task just returns it.
 
 It runs without a request via Celery beat: `app.worker` schedules
 `app.tasks.sweep_stale_jobs` every **`DATALENS_JOB_SWEEP_SECONDS`** (default 300),
@@ -677,23 +678,59 @@ a short window for every queued row — loses accepted work routinely instead. T
 claim guard makes the race harmless: a late message is dropped, never run
 against a deleted upload.
 
-Not swept: stored results and uploads of `completed` jobs (no retention yet),
-and `failed` rows keep their `error_info`/`config` for diagnosis — the stale
-sweep removes only the upload of a row it failed. An API killed before the row
-commit leaves no row at all, so there is nothing to sweep.
+Not swept: finished rows (retention owns them, below) — the stale sweep removes
+only the upload of a row it failed, and a `failed` row keeps its
+`error_info`/`config` for diagnosis. An API killed before the row commit leaves
+no row at all, so there is nothing to sweep.
 
-Not in this phase: cancelling or retrying a job, cleaning up stored uploads and
-results (no retention job yet), an owner check on the poll endpoint (job ids are
-uuid4 and unguessable, the same access model as share tokens), and moving
-`compare` / `analyze-combined` / `analyze-joined` / exports onto job rows.
+##### Phase 4 review — the two mechanisms, simplified
+A pass over the sweep and the publish marker removed what was not carrying its
+weight, without changing behaviour:
+- the wrapper tasks no longer log what `jobs` already logs — every stale sweep
+  and every prune was reported twice;
+- the fake `queued_published` status key is a plain message constant, so the
+  message table holds only real `JobStatus` values;
+- the one-use `_published()` helper is the `PUBLISHED_CONFIG_KEY` constant that
+  both the writer (`_mark_published`) and the reader (the sweep) use, so the key
+  is spelled once;
+- the two near-identical delete-and-tolerate loops are one `_delete_objects`
+  helper shared by the sweep and retention.
+
+The claim guard, the conditional updates and the publish marker stay: each one
+closes a specific failure described above.
+
+##### Phase 4 — retention for finished jobs
+Every finished job kept its upload forever (the worker never removes it) and its
+result under `results/...` forever, so storage grew with every analysis while
+nothing would read those objects again. `jobs.prune_finished_jobs()` deletes
+them once a job has been finished longer than **`DATALENS_RETENTION_HOURS`**
+(default 24): the upload for completed, failed and cancelled rows, and the
+result object for completed ones.
+
+The row stays — it is the client's record and the poll's answer — and the same
+write clears `config["upload_uri"]` and `result_reference`, so a later poll
+cannot point at an object that is gone. Such a poll answers `completed` with
+`result: null`, which `frontend/src/api.js` already reports as "finished, but its
+result is no longer available"; a failed row keeps its `error_info`.
+
+It is scheduled apart from the stale sweep — hourly by default
+(`DATALENS_RETENTION_SWEEP_SECONDS`) because it scans finished rows, which
+accumulate, while the sweep runs every five minutes over the small in-flight
+set. Queued and processing rows are never touched; they still need their upload
+and the sweep owns rows that stopped moving.
+
+Not in this phase: cancelling or retrying a job, an owner check on the poll
+endpoint (job ids are uuid4 and unguessable, the same access model as share
+tokens), and moving `compare` / `analyze-combined` / `analyze-joined` / exports
+onto job rows.
 
 #### Next move
 1. Dataset uploads: `enqueue_analysis` already writes the file and knows the
    owner, so recording a `Dataset` row — and deleting the upload object when a
    job is cancelled or expires — is the remaining piece of the model.
-2. Phase 4 remainder: cancellation and retry; retention for stored
-   uploads/results of finished jobs (the stale sweep only handles abandoned
-   rows); then move the other analysis pipelines onto job rows.
+2. Phase 4 remainder: cancellation and retry, then move the other analysis
+   pipelines onto job rows. Finished rows themselves are still never deleted;
+   deleting old rows (not just their objects) is a later policy.
 3. Auth (Phase 7) owns `User.password_hash`; until then share links created
    without an account have a null `owner_id`, and the poll endpoint has no owner
    check.
@@ -705,11 +742,13 @@ uuid4 and unguessable, the same access model as share tokens), and moving
   upload, inserting the row, discarding a job the broker refused, recording a
   successful publish in the row's config, the worker-side claim/complete/fail
   helpers (`claim` accepts only a queued row), `sweep_stale_jobs` (fail
-  abandoned rows and delete their uploads), and the polling payload (including
-  "completed but the result object is gone").
+  abandoned rows and delete their uploads), `prune_finished_jobs` (delete a
+  finished job's upload and result after retention), and the polling payload
+  (including "completed but the result object is gone").
 - `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
-  inline functions against the stored upload; `sweep_stale_jobs`, the periodic
-  wrapper around `jobs.sweep_stale_jobs`. No analysis logic lives here.
+  inline functions against the stored upload; `sweep_stale_jobs` and
+  `prune_finished_jobs`, the thin periodic wrappers around the matching `jobs`
+  functions. No analysis logic lives here.
 - `tests/test_jobs.py` (new): the queued contract and the job rows, using Celery
   eager mode so the suite needs no broker or worker container.
 - `frontend/src/api.js`: `analyzeFile` follows a 202 to `/api/jobs/{id}` until
@@ -736,7 +775,8 @@ uuid4 and unguessable, the same access model as share tokens), and moving
 - `app/alembic.ini`: stubbed Alembic config for when versioned migrations come
   (committed `79ecdf3`).
 - `app/worker.py`: the Celery app (broker/backend, timeouts, retry-on-startup),
-  the beat schedule for the stale-job sweep, plus `health_check`. `app/tasks.py`
+  the beat schedule for the stale sweep and the retention pass, plus
+  `health_check`. `app/tasks.py`
   holds the real `run_analysis` and `sweep_stale_jobs` tasks now, not the Phase 1
   placeholder.
 - `requirements.txt`, `requirements-dev.txt`: new deps added (committed).

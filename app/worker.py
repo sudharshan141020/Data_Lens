@@ -70,23 +70,31 @@ app.conf.update(
 )
 
 
-def _sweep_interval_seconds() -> float:
-    raw = os.environ.get("DATALENS_JOB_SWEEP_SECONDS", "300").strip()
+def _interval_seconds(name: str, default: float) -> float:
+    """A positive number of seconds from the environment, or the default."""
+    raw = os.environ.get(name, "").strip()
     try:
         seconds = float(raw)
     except ValueError:
-        return 300.0
-    return seconds if seconds > 0 else 300.0
+        return default
+    return seconds if seconds > 0 else default
 
 
-# Recovery for rows no process will ever finish: an API killed between the job
-# commit and the publish leaves a queued row, and a killed worker leaves a
-# processing one. Beat runs this on its own schedule; docker compose starts a
-# beat service next to the worker, and the task itself is in app.tasks.
+# Housekeeping that has to happen without a request. docker compose starts a
+# dedicated beat service next to the worker; the tasks live in app.tasks.
+# - sweep-stale-jobs: fail rows no process will ever finish (an API killed
+#   between the commit and the publish, a worker killed mid-analysis) and delete
+#   their uploads.
+# - prune-finished-jobs: delete the uploads and results of jobs that finished
+#   more than DATALENS_RETENTION_HOURS ago.
 app.conf.beat_schedule = {
     "sweep-stale-jobs": {
         "task": "app.tasks.sweep_stale_jobs",
-        "schedule": _sweep_interval_seconds(),
+        "schedule": _interval_seconds("DATALENS_JOB_SWEEP_SECONDS", 300.0),
+    },
+    "prune-finished-jobs": {
+        "task": "app.tasks.prune_finished_jobs",
+        "schedule": _interval_seconds("DATALENS_RETENTION_SWEEP_SECONDS", 3600.0),
     },
 }
 

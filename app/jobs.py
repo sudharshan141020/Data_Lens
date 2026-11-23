@@ -58,7 +58,9 @@ is owned by one well-known local account whose password hash can never verify,
 so the row is valid without inventing a per-request user.
 
 Nothing here holds a dataset or a result payload: the upload and the result are
-objects, and the row keeps a URI, a size and a SHA-256.
+objects, and the row keeps a URI, a size and a SHA-256. `prune_finished_jobs`
+deletes those objects once a finished job is past the retention window (the row
+stays as the client's record), so storage does not grow with every upload.
 """
 
 from __future__ import annotations
@@ -70,7 +72,7 @@ import os
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 
 from app import storage
 from app.database import session_scope
@@ -108,22 +110,25 @@ DEFAULT_STALE_QUEUED_MINUTES = 60.0
 DEFAULT_STALE_PUBLISHED_QUEUED_HOURS = 72.0
 DEFAULT_STALE_PROCESSING_MINUTES = 90.0
 
-# The sweep's failure messages. Two queued cases: one where no worker ever
-# received the job, one where the queue stopped consuming it.
-QUEUED_PUBLISHED = "queued_published"
+# The sweep's failure messages: a queued row no worker received, a published row
+# the queue stopped consuming, and a worker that stopped responding.
+STALE_QUEUED_AFTER_PUBLISH_MESSAGE = (
+    "This analysis waited too long in the queue, so it was stopped. Please upload the file again."
+)
 
 STALE_MESSAGES = {
     JobStatus.QUEUED: (
         "This analysis never reached a worker, so it was stopped. Please upload the file again."
-    ),
-    QUEUED_PUBLISHED: (
-        "This analysis waited too long in the queue, so it was stopped. Please upload the file again."
     ),
     JobStatus.PROCESSING: (
         "The worker stopped responding while running this analysis, so it was stopped. "
         "Please upload the file again."
     ),
 }
+
+# Where enqueue_analysis records that the broker accepted the task (see
+# _mark_published). The sweep uses it to tell backlog from a stranded row.
+PUBLISHED_CONFIG_KEY = "published"
 
 
 class QueueUnavailable(RuntimeError):
@@ -148,11 +153,6 @@ def analyze_mode() -> str:
 
 def _now() -> datetime:
     return datetime.now(tz=UTC)
-
-
-def _published(job: AnalysisJob) -> bool:
-    """Whether the task for this row reached the broker (see ``_mark_published``)."""
-    return bool(dict(job.config or {}).get("published"))
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +285,7 @@ def _mark_published(job_id: str) -> None:
             if job is None:
                 return
             config = dict(job.config or {})
-            config["published"] = True
+            config[PUBLISHED_CONFIG_KEY] = True
             job.config = config
     except Exception:  # noqa: BLE001 - the job is published either way
         logger.warning("could not record the publish of analysis job %s", job_id, exc_info=True)
@@ -415,6 +415,22 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def _delete_objects(objects: list[tuple[str, str]]) -> int:
+    """Best-effort removal of stored objects, returning how many were deleted.
+
+    The rows are already updated when this runs, so a storage error must not turn
+    finished bookkeeping into a failed job; it is logged, and a missing object is
+    simply not counted (deleting one is a no-op).
+    """
+    removed = 0
+    for job_id, uri in objects:
+        try:
+            removed += 1 if storage.delete_object(uri) else 0
+        except Exception:  # noqa: BLE001 - the row is already updated
+            logger.warning("could not remove %s of job %s", uri, job_id, exc_info=True)
+    return removed
+
+
 def sweep_stale_jobs(now: datetime | None = None) -> dict:
     """Fail abandoned jobs and delete the uploads they are holding on to.
 
@@ -447,7 +463,9 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
 
         for job in candidates:
             status = job.status
-            published = status == JobStatus.QUEUED and _published(job)
+            published = status == JobStatus.QUEUED and bool(
+                dict(job.config or {}).get(PUBLISHED_CONFIG_KEY)
+            )
             # A queued job is judged by when it was created; a processing job by
             # when its worker started (falling back to created_at for a row that
             # predates claim setting started_at).
@@ -456,7 +474,7 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
             if reference is None or now - reference < stale_after(status, published):
                 continue
 
-            message = STALE_MESSAGES[QUEUED_PUBLISHED if published else status]
+            message = STALE_QUEUED_AFTER_PUBLISH_MESSAGE if published else STALE_MESSAGES[status]
             changed = session.execute(
                 update(AnalysisJob)
                 .where(AnalysisJob.id == job.id, AnalysisJob.status == status)
@@ -478,15 +496,7 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
             if upload_uri:
                 uploads.append((str(job.id), upload_uri))
 
-    removed = 0
-    for job_id, upload_uri in uploads:
-        try:
-            removed += 1 if storage.delete_object(upload_uri) else 0
-        except Exception:  # noqa: BLE001 - the row is already failed; a stray file is not an error
-            logger.warning(
-                "could not remove the upload %s of stale job %s", upload_uri, job_id, exc_info=True
-            )
-
+    removed = _delete_objects(uploads)
     if failed:
         logger.warning(
             "failed %d stale analysis job(s) and removed %d upload(s): %s",
@@ -495,6 +505,70 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
             ", ".join(failed),
         )
     return {"failed": failed, "uploads_removed": removed}
+
+
+# ---------------------------------------------------------------------------
+# Retention for finished jobs
+# ---------------------------------------------------------------------------
+
+RETENTION_ENV = "DATALENS_RETENTION_HOURS"
+DEFAULT_RETENTION_HOURS = 24.0
+FINISHED_STATUSES = (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
+
+
+def prune_finished_jobs(now: datetime | None = None) -> dict:
+    """Delete the uploads and results of jobs that finished long ago.
+
+    A finished job will never read its upload again, and once a client has had
+    the retention window to fetch its result, the stored payload is dead weight.
+    The row stays: it is the client's record of what happened and the answer a
+    poll gets. Only the objects go, and the references to them are cleared in the
+    same write, so a later poll cannot claim a result still exists — it answers
+    ``completed`` with no result, which the API client already reports as
+    "finished, but its result is no longer available".
+
+    The clock is ``completed_at`` (``updated_at`` if a row somehow has none).
+    Queued and processing rows are left alone: they still need their upload, and
+    ``sweep_stale_jobs`` owns rows that stopped moving.
+
+    Returns ``{"pruned": [job ids], "objects_removed": n}``.
+    """
+    now = now or _now()
+    cutoff = now - timedelta(hours=_number_from_env(RETENTION_ENV, DEFAULT_RETENTION_HOURS))
+    pruned: list[str] = []
+    objects: list[tuple[str, str]] = []
+
+    with session_scope() as session:
+        candidates = session.execute(
+            select(AnalysisJob).where(
+                AnalysisJob.status.in_(FINISHED_STATUSES),
+                func.coalesce(AnalysisJob.completed_at, AnalysisJob.updated_at) < cutoff,
+            )
+        ).scalars().all()
+
+        for job in candidates:
+            config = dict(job.config or {})
+            upload_uri = config.pop("upload_uri", None)
+            reference = dict(job.result_reference or {})
+            if upload_uri is None and not reference:
+                continue
+            pruned.append(str(job.id))
+            job.config = config
+            if upload_uri:
+                objects.append((str(job.id), upload_uri))
+            if reference:
+                job.result_reference = None
+                if reference.get("uri"):
+                    objects.append((str(job.id), reference["uri"]))
+
+    removed = _delete_objects(objects)
+    if pruned:
+        logger.info(
+            "pruned %d finished analysis job(s), removed %d stored object(s)",
+            len(pruned),
+            removed,
+        )
+    return {"pruned": pruned, "objects_removed": removed}
 
 
 # ---------------------------------------------------------------------------

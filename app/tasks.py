@@ -34,7 +34,9 @@ def run_analysis(self, job_id: str) -> dict:
     try:
         config = jobs.claim(job_id)
     except LookupError:
-        logger.warning("analysis job %s was not found; dropping the task", job_id)
+        # Missing, already claimed, failed by the sweep, or cancelled: there is
+        # no queued row to run, so drop the message rather than retry it.
+        logger.warning("analysis job %s is not claimable; dropping the task", job_id)
         return {"job_id": job_id, "status": "missing"}
 
     try:
@@ -63,7 +65,12 @@ def sweep_stale_jobs(self) -> dict:
     """Fail abandoned jobs and delete their uploads (see ``jobs.sweep_stale_jobs``)."""
     from app import jobs
 
-    report = jobs.sweep_stale_jobs()
-    if report["failed"]:
-        logger.warning("swept %d stale job(s)", len(report["failed"]))
-    return report
+    return jobs.sweep_stale_jobs()
+
+
+@app.task(bind=True, max_retries=0)
+def prune_finished_jobs(self) -> dict:
+    """Delete finished jobs' stored objects (see ``jobs.prune_finished_jobs``)."""
+    from app import jobs
+
+    return jobs.prune_finished_jobs()

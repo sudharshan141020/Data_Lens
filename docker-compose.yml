@@ -168,9 +168,11 @@ services:
       - api_data:/app/data
     command: ["celery", "-A", "app.worker", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"]
 
-  # Fails analysis jobs left queued or processing past their cutoff (a job row
-  # stranded by an API or worker crash) and deletes their uploads. Beat must run
-  # as exactly one instance: duplicate schedules enqueue duplicate sweeps.
+  # Runs the periodic housekeeping: fail jobs left queued or processing past
+  # their cutoff (a row stranded by an API or worker crash) and delete their
+  # uploads, and prune the uploads/results of finished jobs past retention.
+  # Beat must run as exactly one instance: duplicate schedules enqueue duplicate
+  # sweeps.
   beat:
     <<: *image
     restart: unless-stopped
@@ -192,6 +194,9 @@ services:
       DATALENS_STALE_PUBLISHED_QUEUED_HOURS: "${DATALENS_STALE_PUBLISHED_QUEUED_HOURS:-72}"
       DATALENS_STALE_PROCESSING_MINUTES: "${DATALENS_STALE_PROCESSING_MINUTES:-90}"
       DATALENS_JOB_SWEEP_SECONDS: "${DATALENS_JOB_SWEEP_SECONDS:-300}"
+      # Finished jobs keep their upload and result this long; the row stays.
+      DATALENS_RETENTION_HOURS: "${DATALENS_RETENTION_HOURS:-24}"
+      DATALENS_RETENTION_SWEEP_SECONDS: "${DATALENS_RETENTION_SWEEP_SECONDS:-3600}"
     volumes:
       # The sweep deletes uploads through the same storage interface as the API.
       - api_data:/app/data
