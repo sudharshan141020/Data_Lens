@@ -18,8 +18,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app/ ./app/
 COPY run.py ./
 
-# A non-root user so the container does not run as root by default.
+# The data directory must exist in the image, owned by the runtime user: docker
+# seeds a fresh named volume from the image path, and a directory docker has to
+# create itself is root-owned -- so without this the non-root user cannot write
+# a single share payload or dataset file into the volume.
 RUN useradd -m -u 1000 datalens \
+    && mkdir -p /app/data \
     && chown -R datalens:datalens /app
 USER datalens
 

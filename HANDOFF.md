@@ -398,6 +398,74 @@ commits named for the problem they solve.
   directory. The share/guard/rate/body/api suites (141 tests) pass with the
   memory backend unchanged.
 
+#### Phase 2/3 review (2026-11-23) — defects found and measures taken
+Reviewed the Docker foundation, the persistence layer and the share store as
+built, not as described. Full suite at the start of the review: 494 passed.
+None of the findings were in the analytics pipeline; all were in the new
+infrastructure layer.
+
+Security
+- **Local storage accepted escaping URIs.** `_local_path_for` joined the URI
+  remainder under `DATALENS_DATA_DIR` without checking it, so
+  `datalens:///etc/passwd` resolved to `/etc/passwd` and
+  `datalens://../secrets` to `/app/data/../secrets`. A URI is persisted in a
+  row and read back later, so a tampered or future user-supplied reference
+  could read/delete arbitrary files as the container user. Now every local URI
+  is resolved and must stay inside the data directory (absolute paths, `..` and
+  empty keys are refused), and upload URIs sanitise the owner id as well as the
+  filename.
+- **S3 backend could be pointed at another bucket.** `store_object("shares", …)`
+  treated `shares` as a *bucket name*, and `storage_uri_for_upload` produced
+  `s3://<owner>/<dataset>/<file>`, so S3 mode wrote to buckets that do not
+  exist (500 on every share) and would have read any bucket a stored URI
+  named. The logical namespace is now a key prefix under the one configured
+  bucket, and a URI naming a different bucket is refused.
+- **Database password leaked into logs.** `python -m app.migrate init` printed
+  the full connection URL, including the password, to stderr — i.e. into
+  container logs. It now prints `redacted_db_url()`.
+- **Compose exposed PostgreSQL and Redis on all interfaces** with a development
+  password / no auth at all. Both are now published on `127.0.0.1` only.
+- **`.dockerignore` did not exclude `.env`** (build context is the whole repo).
+  Added `.env`, `.env.*` and local data directories, and fixed the ` Thumbs.db`
+  typo that made that line a no-op.
+
+Working
+- **The schema was never created in the container stack.** Compose set
+  `DATALENS_SHARE_STORE=database` but nothing ran the migration, so the first
+  `POST /api/share` would answer 500 on a missing `share_links` table. Added a
+  one-shot `migrate` service; `api` and `worker` wait for
+  `service_completed_successfully` before starting.
+- **The data volume was not writable by the non-root user.** `/app/data` did not
+  exist in the image, so docker created the mounted named volume root-owned and
+  uid 1000 could not write a share payload. The Dockerfile now creates
+  `/app/data` before `chown` and `USER`.
+- **The API served no frontend in Docker.** `main.py` defaults `STATIC_DIR` to
+  `<app package>/static` (`/app/app/static`), while compose mounts the build at
+  `/app/static`. Compose now sets `DATALENS_STATIC_DIR=/app/static`.
+- **The worker could not see the API's objects.** It had no `api_data` volume
+  and no `DATALENS_DATA_DIR`, so a Phase 4 job would read a dataset path that
+  does not exist in its container. It now mounts the same volume read-write.
+- **Redis was configured to evict broker data.** `allkeys-lru` under memory
+  pressure silently drops queued Celery jobs. Switched to `noeviction`, so a
+  full queue fails loudly instead.
+- **A password with `@`, `:` or `/` produced an unparseable DB URL** (confirmed:
+  `make_engine()` raised `ValueError: invalid literal for int()`). URL assembly
+  now goes through `sqlalchemy.engine.URL`, which quotes credentials.
+- **`app/storage.py` defined `object_exists`, `storage_info`, `_local_exists` and
+  `_local_delete` twice.** The first copies were dead (shadowed by the later
+  ones), which is how the two conventions in the file drifted apart. Removed.
+- **Celery result backend was derived with `replace("/0", "/1")`**, which
+  rewrites a port (`:63790`) and collides database 10 with database 1. It is
+  parsed now; the worker also retries the broker on startup instead of exiting
+  on a container start race.
+
+Checks after the fixes: `tests/test_storage_security.py` (8 tests) added for the
+path confinement, bucket handling, URL quoting and redacted output;
+`tests/test_persistence.py` still passes (11); `docker compose config -q`
+validates the Compose file, including the new dependency conditions and
+`DATALENS_STATIC_DIR`. Still not verifiable here: an actual `docker compose
+build/up` (no Docker daemon) and a real PostgreSQL server.
+
 #### Next move
 1. Phase 4: move `/api/analyze` execution onto Celery jobs (`AnalysisJob` rows +
    `app/worker.py`), with the API returning a job id and the UI polling status.

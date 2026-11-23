@@ -12,6 +12,10 @@ explicit versioned scripts (``app/alembic.ini`` is the stub for that). Until
 then, ``init`` is the migration story: it is idempotent (``create_all`` is a
 no-op when the tables already exist) and it is the only command this module
 exposes for now.
+
+The connection target is printed so a failed run says which database it tried,
+but the password is redacted: container logs are widely readable, and a
+migration log line is no place for a credential.
 """
 
 from __future__ import annotations
@@ -19,12 +23,12 @@ from __future__ import annotations
 import argparse
 import sys
 
-from app.database import create_all, db_url
+from app.database import create_all, redacted_db_url
 
 
 def init(verbose: bool = False) -> int:
     """Create all tables defined in ``app.models``. Safe to run more than once."""
-    print(f"Database: {db_url()}", file=sys.stderr)
+    print(f"Database: {redacted_db_url()}", file=sys.stderr)
     create_all()
     print("Database schema created.", file=sys.stderr)
     return 0

@@ -3,6 +3,7 @@
 # Services:
 #   db        PostgreSQL — persistent metadata (users, datasets, jobs, share links)
 #   redis     Redis — Celery broker / result backend
+#   migrate   one-shot schema creation, run to completion before api/worker start
 #   api       FastAPI API gateway (stateless, serves the built frontend too)
 #   worker    Celery worker — executes analysis jobs off the API process
 #
@@ -17,6 +18,22 @@
 # Environment variables are read from .env (or the host environment). See
 # .env.example for the full list and defaults.
 
+# The database settings every service that talks to PostgreSQL shares.
+x-db-env: &db-env
+  DATALENS_DB_HOST: db
+  DATALENS_DB_PORT: "5432"
+  DATALENS_DB_USER: ${DATALENS_DB_USER:-datalens}
+  DATALENS_DB_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
+  DATALENS_DB_NAME: ${DATALENS_DB_NAME:-datalens}
+
+# One image for migrate, api and worker: same code, different command. Naming
+# it keeps compose from building the same Dockerfile three times over.
+x-image: &image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: datalens-api:dev
+
 services:
   db:
     image: postgres:16-alpine
@@ -26,7 +43,9 @@ services:
       POSTGRES_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
       POSTGRES_DB: ${DATALENS_DB_NAME:-datalens}
     ports:
-      - "${DATALENS_DB_PORT:-5432}:5432"
+      # Loopback only: this database has a development password, so it must not
+      # be reachable from the rest of the network.
+      - "127.0.0.1:${DATALENS_DB_PORT:-5432}:5432"
     volumes:
       - db_data:/var/lib/postgresql/data
     healthcheck:
@@ -39,9 +58,14 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # noeviction, not allkeys-lru: this Redis is the Celery broker, and an LRU
+    # policy under memory pressure silently drops queued jobs, which looks like
+    # a lost analysis rather than an error. Failing a write is the honest
+    # behaviour for a queue.
+    command: redis-server --appendonly no --maxmemory 256mb --maxmemory-policy noeviction
     ports:
-      - "${DATALENS_REDIS_PORT:-6379}:6379"
+      # Redis has no password here, so it stays on the loopback interface too.
+      - "127.0.0.1:${DATALENS_REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -49,29 +73,44 @@ services:
       retries: 10
       start_period: 5s
 
+  # Creates the tables before anything serves a request. Without it a stack
+  # started with DATALENS_SHARE_STORE=database has no share_links table, and the
+  # first share create answers 500 ("relation does not exist") instead of
+  # working. create_all is idempotent, so this is safe on every start.
+  migrate:
+    <<: *image
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *db-env
+    command: ["python", "-m", "app.migrate", "init"]
+
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *image
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
-      DATALENS_DB_HOST: db
-      DATALENS_DB_PORT: "5432"
-      DATALENS_DB_USER: ${DATALENS_DB_USER:-datalens}
-      DATALENS_DB_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
-      DATALENS_DB_NAME: ${DATALENS_DB_NAME:-datalens}
+      <<: *db-env
       DATALENS_REDIS_URL: redis://redis:6379/0
+      # Not read yet: authentication (Phase 7) is the first consumer, and it
+      # will refuse this placeholder rather than sign with it.
       DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
       DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
       # Share links persist in PostgreSQL plus object storage in this stack.
       DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
       DATALENS_DATA_DIR: /app/data
+      # app/main.py defaults to <app package>/static (i.e. /app/app/static here),
+      # which is not where the frontend volume is mounted. Point it at the mount.
+      DATALENS_STATIC_DIR: /app/static
       DATALENS_RUN_MODE: api
     ports:
       - "${DATALENS_API_PORT:-8000}:8000"
@@ -83,30 +122,32 @@ services:
       - api_data:/app/data
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *image
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
-      DATALENS_DB_HOST: db
-      DATALENS_DB_PORT: "5432"
-      DATALENS_DB_USER: ${DATALENS_DB_USER:-datalens}
-      DATALENS_DB_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
-      DATALENS_DB_NAME: ${DATALENS_DB_NAME:-datalens}
+      <<: *db-env
       DATALENS_REDIS_URL: redis://redis:6379/0
       DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
       DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
+      DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
+      DATALENS_DATA_DIR: /app/data
       DATALENS_RUN_MODE: worker
       # Local development keeps concurrency low. Cloud deployments override this.
       CELERY_WORKER_CONCURRENCY: "${CELERY_WORKER_CONCURRENCY:-2}"
       CELERY_TASK_TIME_LIMIT: "${CELERY_TASK_TIME_LIMIT:-3600}"
       CELERY_TASK_SOFT_TIME_LIMIT: "${CELERY_TASK_SOFT_TIME_LIMIT:-3000}"
+    volumes:
+      # The same objects the API sees: a queued job has to read the dataset file
+      # the API wrote, and the worker writes results back here.
+      - api_data:/app/data
     command: ["celery", "-A", "app.worker", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"]
 
 volumes:

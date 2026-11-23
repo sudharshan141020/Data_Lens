@@ -5,7 +5,7 @@ Large files (uploaded datasets, normalized Parquet intermediates, large analysis
 results, exported CSV/PDF/HTML) live here, not in PostgreSQL or Redis. The
 models only keep a reference (URI or path) plus enough metadata to serve them.
 
-Two backends are available:
+Two backends are available, chosen per call from the environment:
 
 - Local disk (``DATALENS_DATA_DIR``): used in dev when there is no object
   storage configured. Files live under a directory inside the API/worker
@@ -16,22 +16,29 @@ Two backends are available:
   ``AWS_ACCESS_KEY_ID`` / ``AWS_SECRET_ACCESS_KEY`` / ``AWS_DEFAULT_REGION``
   (or your provider's equivalent) from the environment.
 
-The backend is selected at import time from the environment. In dev with no
-object storage configured, the local backend is used automatically.
+A storage URI is data: it is persisted in a database row and can come back on a
+later request. Both backends therefore treat it as untrusted input. The local
+backend resolves a path and refuses anything that lands outside
+``DATALENS_DATA_DIR`` (absolute paths, ``..`` components) instead of silently
+normalising it, and the S3 backend refuses a URI that names a bucket other than
+the configured one, so a tampered reference cannot make the API read or delete
+an unrelated object with our credentials.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import os
+import shutil
 import uuid
-from pathlib import PurePath, PurePosixPath, Path
+from pathlib import Path, PurePath, PurePosixPath
 from typing import BinaryIO
 
 BUCKET_ENV = "DATALENS_OBJECT_STORAGE_URL"
 DATA_DIR_ENV = "DATALENS_DATA_DIR"
 DEFAULT_DATA_DIR = "/app/data"
+LOCAL_SCHEME = "datalens://"
+S3_SCHEME = "s3://"
 
 
 def _local_backend() -> str:
@@ -42,7 +49,7 @@ def _object_storage_url() -> str | None:
     value = os.environ.get(BUCKET_ENV, "").strip()
     if not value:
         return None
-    if value.startswith("s3://"):
+    if value.startswith(S3_SCHEME):
         return value
     return None
 
@@ -54,58 +61,92 @@ def backend_name() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Local disk backend
+# Path and key helpers
 # ---------------------------------------------------------------------------
 
 
-def _local_root() -> PurePath:
-    return PurePath(_local_backend())
+def _safe_segment(value: str, fallback: str) -> str:
+    """One path segment with nothing that can climb out of a directory.
+
+    Used for names that ultimately come from a user (an uploaded filename, an
+    owner or dataset id), so ``..`` becomes ``_`` rather than being dropped and
+    a name that sanitises to nothing falls back to a fixed label.
+    """
+    cleaned = "".join(c if c.isalnum() or c in "-_." else "_" for c in str(value))
+    cleaned = cleaned.replace("..", "_").strip("._")
+    return cleaned[:200] or fallback
 
 
-def _local_path_for(uri: str) -> PurePath:
-    """Turn an internal ``datalens://...`` URI into a local path."""
-    if not uri.startswith("datalens://"):
-        raise ValueError(f"Not a local storage URI: {uri}")
-    return _local_root() / PurePath(uri[len("datalens://"):])
+def _safe_key(key: str) -> str:
+    """A relative object key: every segment sanitised, no empty segments."""
+    parts = [_safe_segment(part, "") for part in str(key).replace("\\", "/").split("/")]
+    return "/".join(part for part in parts if part)
 
 
-def _local_uri_for(path: PurePath) -> str:
+def _local_root() -> Path:
+    return Path(_local_backend())
+
+
+def _local_path_for(uri: str) -> Path:
+    """Turn an internal ``datalens://...`` URI into a path inside the data dir."""
+    if not isinstance(uri, str) or not uri.startswith(LOCAL_SCHEME):
+        raise ValueError(f"Not a local storage URI: {uri!r}")
+    rel = PurePosixPath(uri[len(LOCAL_SCHEME):])
+    if not rel.parts or rel.is_absolute() or rel.anchor or ".." in rel.parts:
+        raise ValueError(f"Storage URI is outside {DATA_DIR_ENV}: {uri!r}")
+    root = _local_root().resolve()
+    path = (root / Path(*rel.parts)).resolve()
+    if path != root and root not in path.parents:
+        raise ValueError(f"Storage URI is outside {DATA_DIR_ENV}: {uri!r}")
+    return path
+
+
+def _local_uri_for(path: PurePath | Path) -> str:
+    root = _local_root().resolve()
+    resolved = Path(path).resolve()
     try:
-        rel = path.relative_to(_local_root())
-    except ValueError:
-        rel = path
-    return f"datalens://{Path(rel).as_posix()}"
+        rel = resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Path is outside {DATA_DIR_ENV}: {path}") from exc
+    return LOCAL_SCHEME + PurePosixPath(*rel.parts).as_posix()
 
 
-def object_exists(uri: str) -> bool:
-    if backend_name() == "s3":
-        return _s3_exists(uri)
-    return Path(_local_path_for(uri)).is_file()
+# ---------------------------------------------------------------------------
+# S3 target
+# ---------------------------------------------------------------------------
 
 
-def _local_exists(uri: str) -> bool:
-    return Path(_local_path_for(uri)).is_file()
+def _s3_target() -> tuple[str, str]:
+    """The configured bucket and key prefix."""
+    url = _object_storage_url()
+    if url is None:
+        raise RuntimeError(f"{BUCKET_ENV} is not set to an s3:// URL")
+    bucket, _, prefix = url[len(S3_SCHEME):].strip("/").partition("/")
+    if not bucket:
+        raise RuntimeError(f"{BUCKET_ENV} names no bucket: {url!r}")
+    prefix = prefix.strip("/")
+    return bucket, (prefix + "/" if prefix else "")
 
 
-def _local_delete(uri: str) -> bool:
-    path = Path(_local_path_for(uri))
-    if not path.is_file():
-        return False
-    path.unlink()
-    return True
+def _s3_uri_for_key(key: str) -> str:
+    bucket, prefix = _s3_target()
+    return f"{S3_SCHEME}{bucket}/{prefix}{_safe_key(key)}"
 
 
-def storage_info(uri: str) -> dict:
-    if backend_name() == "s3":
-        return _s3_info(uri)
-    path = Path(_local_path_for(uri))
-    if not path.is_file():
-        raise FileNotFoundError(f"Storage object not found: {uri}")
-    return {
-        "uri": uri,
-        "size": path.stat().st_size,
-        "content_type": _guess_content_type(path),
-    }
+def _s3_parse(uri: str) -> tuple[str, str]:
+    """Bucket and key named by a stored URI, refusing anything not ours."""
+    bucket, _prefix = _s3_target()
+    if not isinstance(uri, str) or not uri.startswith(S3_SCHEME):
+        raise ValueError(f"Not an S3 storage URI: {uri!r}")
+    uri_bucket, _, key = uri[len(S3_SCHEME):].partition("/")
+    if uri_bucket != bucket:
+        raise ValueError(
+            f"Refusing storage URI for bucket {uri_bucket!r}: "
+            f"the configured bucket is {bucket!r}"
+        )
+    if not key or key.startswith("/") or ".." in PurePosixPath(key).parts:
+        raise ValueError(f"Invalid S3 object key: {uri!r}")
+    return bucket, key
 
 
 # ---------------------------------------------------------------------------
@@ -120,10 +161,7 @@ def _s3_client():
     if _S3_CLIENT is None:
         import boto3  # lazy — only imported when the S3 backend is used
 
-        url = _object_storage_url()
-        assert url is not None
-        parsed = url[len("s3://"):]
-        bucket, _, prefix = parsed.partition("/")
+        bucket, prefix = _s3_target()
         _S3_CLIENT = {
             "client": boto3.client(
                 "s3",
@@ -131,7 +169,7 @@ def _s3_client():
                 region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
             ),
             "bucket": bucket,
-            "prefix": prefix.rstrip("/") + "/" if prefix else "",
+            "prefix": prefix,
         }
     return _S3_CLIENT
 
@@ -144,17 +182,16 @@ def _s3_client():
 def storage_uri_for_upload(filename: str, owner_id: str | None, dataset_id: uuid.UUID | str) -> str:
     """Return the storage URI a dataset should use for its canonical file.
 
-    The URI is deterministic enough to be reusable, but namespaced by owner so
-    one owner cannot collide with another's path. The actual file is written by
-    ``write_dataset_file`` / ``store_object``.
+    The URI is namespaced by owner so one owner cannot collide with another's
+    path, and every part is sanitised: a filename or owner value containing
+    ``..`` or a slash cannot place the file outside the data directory.
     """
-    safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in filename).strip("._")
-    if not safe_name:
-        safe_name = "upload"
-    ext = PurePath(safe_name).suffix.lower()
-    key = f"{owner_id or 'anonymous'}/{dataset_id}/{safe_name}"
+    safe_name = _safe_segment(PurePath(str(filename)).name, "upload")
+    owner = _safe_segment(owner_id or "anonymous", "anonymous")
+    dataset = _safe_segment(str(dataset_id), "dataset")
+    key = f"{owner}/{dataset}/{safe_name}"
     if backend_name() == "s3":
-        return f"s3://{key}"
+        return _s3_uri_for_key(key)
     return _local_uri_for(_local_root() / key)
 
 
@@ -165,8 +202,8 @@ def write_dataset_file(uri: str, source: BinaryIO | bytes, size: int) -> str:
     worker reads when it runs an analysis.
     """
     if backend_name() == "s3":
-        return _s3_write(uri, source, size)
-    return _local_write(uri, source, size)
+        return _s3_write(uri, source)
+    return _local_write(uri, source)
 
 
 def read_dataset_file(uri: str) -> bytes:
@@ -179,12 +216,14 @@ def read_dataset_file(uri: str) -> bytes:
 
 def store_object(bucket: str, key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
     """Store an arbitrary object (analysis result, export artifact) and return
-    its URI. ``bucket`` is only used by the S3 backend; in local mode it is
-    ignored and the object lives under ``DATALENS_DATA_DIR``."""
+    its URI. ``bucket`` is a logical namespace (``shares``, ``exports``), not an
+    S3 bucket: in S3 mode it becomes part of the key under the configured
+    bucket, which is the only bucket this process is allowed to touch."""
+    logical = _safe_key(bucket)
+    object_key = _safe_key(f"{logical}/{key}" if logical else key)
     if backend_name() == "s3":
-        return _s3_store_object(bucket, key, data, content_type)
-    local_key = f"{bucket}/{key}" if bucket else key
-    return _local_write(f"datalens://{local_key}", data, len(data))
+        return _s3_store_object(object_key, data, content_type)
+    return _local_write(LOCAL_SCHEME + object_key, data)
 
 
 def read_object(uri: str, expected_sha256: str | None = None) -> bytes:
@@ -199,7 +238,7 @@ def read_object(uri: str, expected_sha256: str | None = None) -> bytes:
 def object_exists(uri: str) -> bool:
     if backend_name() == "s3":
         return _s3_exists(uri)
-    return Path(_local_path_for(uri)).is_file()
+    return _local_path_for(uri).is_file()
 
 
 def delete_object(uri: str) -> bool:
@@ -212,7 +251,7 @@ def storage_info(uri: str) -> dict:
     """Return enough metadata to serve the object: its size and content type."""
     if backend_name() == "s3":
         return _s3_info(uri)
-    path = Path(_local_path_for(uri))
+    path = _local_path_for(uri)
     if not path.is_file():
         raise FileNotFoundError(f"Storage object not found: {uri}")
     return {
@@ -227,27 +266,27 @@ def storage_info(uri: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _local_write(uri: str, source, size: int) -> str:
-    path = Path(_local_path_for(uri))
+def _local_write(uri: str, source) -> str:
+    path = _local_path_for(uri)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(source, bytes):
-        data = source
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        path.write_bytes(bytes(source))
     else:
-        data = source.read()
-    path.write_bytes(data)
+        # Streamed, so an upload is not read into memory a second time.
+        with path.open("wb") as out:
+            shutil.copyfileobj(source, out, length=1024 * 1024)
     return uri
 
 
 def _local_read(uri: str) -> bytes:
-    return Path(_local_path_for(uri)).read_bytes()
-
-
-def _local_exists(uri: str) -> bool:
-    return Path(_local_path_for(uri)).is_file()
+    path = _local_path_for(uri)
+    if not path.is_file():
+        raise FileNotFoundError(f"Storage object not found: {uri}")
+    return path.read_bytes()
 
 
 def _local_delete(uri: str) -> bool:
-    path = Path(_local_path_for(uri))
+    path = _local_path_for(uri)
     if not path.is_file():
         return False
     path.unlink()
@@ -259,59 +298,79 @@ def _local_delete(uri: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _s3_write(uri: str, source, size: int) -> str:
-    s3 = _s3_client()
-    bucket, _, key = uri[len("s3://"):].partition("/")
-    if isinstance(source, bytes):
-        s3["client"].put_object(Bucket=bucket or s3["bucket"], Key=s3["prefix"] + key, Body=source)
-    else:
-        s3["client"].upload_fileobj(source, Bucket=bucket or s3["bucket"], Key=s3["prefix"] + key)
+def _s3_write(uri: str, source) -> str:
+    client = _s3_client()["client"]
+    bucket, key = _s3_parse(uri)
+    client.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=source,
+        ContentType=_guess_content_type(PurePath(key)),
+    )
     return uri
 
 
 def _s3_read(uri: str) -> bytes:
-    s3 = _s3_client()
-    bucket, _, key = uri[len("s3://"):].partition("/")
-    obj = s3["client"].get_object(Bucket=bucket or s3["bucket"], Key=s3["prefix"] + key)
+    client = _s3_client()["client"]
+    bucket, key = _s3_parse(uri)
+    try:
+        obj = client.get_object(Bucket=bucket, Key=key)
+    except Exception as exc:  # noqa: BLE001 - translated to the local contract
+        if _is_not_found(exc):
+            raise FileNotFoundError(f"Storage object not found: {uri}") from exc
+        raise
     return obj["Body"].read()
 
 
-def _s3_store_object(bucket: str, key: str, data: bytes, content_type: str) -> str:
-    s3 = _s3_client()
-    full_bucket = bucket or s3["bucket"]
-    full_key = s3["prefix"] + key
-    s3["client"].put_object(Bucket=full_bucket, Key=full_key, Body=data, ContentType=content_type)
-    return f"s3://{full_bucket}/{full_key}"
+def _s3_store_object(key: str, data: bytes, content_type: str) -> str:
+    client = _s3_client()["client"]
+    bucket, prefix = _s3_target()
+    full_key = prefix + _safe_key(key)
+    client.put_object(Bucket=bucket, Key=full_key, Body=data, ContentType=content_type)
+    return f"{S3_SCHEME}{bucket}/{full_key}"
 
 
 def _s3_exists(uri: str) -> bool:
-    s3 = _s3_client()
-    bucket, _, key = uri[len("s3://"):].partition("/")
+    client = _s3_client()["client"]
+    bucket, key = _s3_parse(uri)
     try:
-        s3["client"].head_object(Bucket=bucket or s3["bucket"], Key=s3["prefix"] + key)
-    except s3["client"].exceptions.ClientError as exc:
-        if getattr(exc, "response", {}).get("Error", {}).get("Code") == "404":
+        client.head_object(Bucket=bucket, Key=key)
+    except Exception as exc:  # noqa: BLE001 - translated to the local contract
+        if _is_not_found(exc):
             return False
         raise
     return True
 
 
 def _s3_delete(uri: str) -> bool:
-    s3 = _s3_client()
-    bucket, _, key = uri[len("s3://"):].partition("/")
-    s3["client"].delete_object(Bucket=bucket or s3["bucket"], Key=s3["prefix"] + key)
+    client = _s3_client()["client"]
+    bucket, key = _s3_parse(uri)
+    client.delete_object(Bucket=bucket, Key=key)
     return True
 
 
 def _s3_info(uri: str) -> dict:
-    s3 = _s3_client()
-    bucket, _, key = uri[len("s3://"):].partition("/")
-    obj = s3["client"].head_object(Bucket=bucket or s3["bucket"], Key=s3["prefix"] + key)
+    client = _s3_client()["client"]
+    bucket, key = _s3_parse(uri)
+    try:
+        obj = client.head_object(Bucket=bucket, Key=key)
+    except Exception as exc:  # noqa: BLE001 - translated to the local contract
+        if _is_not_found(exc):
+            raise FileNotFoundError(f"Storage object not found: {uri}") from exc
+        raise
     return {
         "uri": uri,
         "size": obj["ContentLength"],
         "content_type": obj.get("ContentType", "application/octet-stream"),
     }
+
+
+def _is_not_found(exc: Exception) -> bool:
+    """boto3 signals a missing object as a ClientError with one of these codes;
+    ``app.share_store`` treats FileNotFoundError as "the link is lost", so the
+    S3 backend has to speak the same language as the local one."""
+    code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+    return code in {"404", "NoSuchKey", "NotFound"}
 
 
 # ---------------------------------------------------------------------------
