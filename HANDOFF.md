@@ -640,6 +640,15 @@ Beat must be exactly one instance — a second one would enqueue duplicate sweep
 behaviour; the API never runs the sweep itself, so a request cannot be slowed by
 it.
 
+**Which process reads which knob.** Beat only builds the schedule and enqueues
+the task messages; the cutoffs and the retention window are read by the worker
+as it executes them. So docker compose sets the two intervals
+(`DATALENS_JOB_SWEEP_SECONDS`, `DATALENS_RETENTION_SWEEP_SECONDS`) on `beat` and
+the four windows (`DATALENS_STALE_QUEUED_MINUTES`,
+`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`, `DATALENS_STALE_PROCESSING_MINUTES`,
+`DATALENS_RETENTION_HOURS`) on `worker`. A window set only on `beat` is never
+read — beat runs no task — so changing it there silently keeps the defaults.
+
 Chosen messages: queued-unpublished → "This analysis never reached a worker…",
 queued-published → "This analysis waited too long in the queue…", processing →
 "The worker stopped responding while running this analysis…". All tell the user
@@ -714,7 +723,8 @@ cannot point at an object that is gone. Such a poll answers `completed` with
 result is no longer available"; a failed row keeps its `error_info`.
 
 It is scheduled apart from the stale sweep — hourly by default
-(`DATALENS_RETENTION_SWEEP_SECONDS`) because it scans finished rows, which
+(`DATALENS_RETENTION_SWEEP_SECONDS`, read by beat; the window itself is read by
+the worker, see above) because it scans finished rows, which
 accumulate, while the sweep runs every five minutes over the small in-flight
 set. Queued and processing rows are never touched; they still need their upload
 and the sweep owns rows that stopped moving.
