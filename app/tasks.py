@@ -11,6 +11,10 @@ A bad file is not retried: the worker records the message the inline path would
 have returned as a 400, and the job ends ``failed`` with that text. Anything
 unexpected is recorded the same way but also re-raised, so the queue logs a
 traceback while the polling client only ever sees a user-safe message.
+
+``sweep_stale_jobs`` is the periodic recovery task (see ``app.worker``'s beat
+schedule): it fails jobs left ``queued`` or ``processing`` past their cutoff,
+which is how a row stranded by an API or worker crash is found.
 """
 
 from __future__ import annotations
@@ -52,3 +56,14 @@ def run_analysis(self, job_id: str) -> dict:
     except Exception:
         jobs.fail(job_id, "The analysis failed unexpectedly. Please try again.")
         raise
+
+
+@app.task(bind=True, max_retries=0)
+def sweep_stale_jobs(self) -> dict:
+    """Fail abandoned jobs and delete their uploads (see ``jobs.sweep_stale_jobs``)."""
+    from app import jobs
+
+    report = jobs.sweep_stale_jobs()
+    if report["failed"]:
+        logger.warning("swept %d stale job(s)", len(report["failed"]))
+    return report

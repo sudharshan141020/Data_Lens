@@ -29,6 +29,14 @@ accepted, so retrying is safe. If a worker already claimed the row before the
 error surfaced, the publish did land; the job is returned as accepted instead of
 throwing work in progress away.
 
+A crash cannot be prevented, only found afterwards: an API process killed
+between the row commit and the publish leaves a queued row no message will ever
+reach, and a worker killed mid-analysis leaves a ``processing`` row nobody will
+finish. ``sweep_stale_jobs`` is the recovery half — it fails rows that have been
+``queued`` or ``processing`` past a configurable cutoff and deletes the upload
+they were holding. It is run periodically by the worker's beat schedule
+(``app.tasks.sweep_stale_jobs``).
+
 ``AnalysisJob.owner_id`` is NOT NULL (the model was written before anonymous
 use was considered) and authentication is Phase 7. Until then every queued job
 is owned by one well-known local account whose password hash can never verify,
@@ -45,9 +53,9 @@ import json
 import logging
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app import storage
 from app.database import session_scope
@@ -66,6 +74,27 @@ ANONYMOUS_EMAIL = "anonymous@datalens.local"
 _ANONYMOUS_PASSWORD_HASH = "!anonymous-no-login"
 
 RESULT_NAMESPACE = "results"
+
+STALE_QUEUED_ENV = "DATALENS_STALE_QUEUED_MINUTES"
+STALE_PROCESSING_ENV = "DATALENS_STALE_PROCESSING_MINUTES"
+
+# A job waiting because the queue is busy is normal: this design accepts up to
+# 100 jobs and runs them as resources allow, so the queued cutoff is generous.
+# The processing cutoff is deliberately longer than CELERY_TASK_TIME_LIMIT
+# (3600s by default): a job still ``processing`` after that cannot still be
+# running, so the worker that owned it is gone.
+DEFAULT_STALE_QUEUED_MINUTES = 60.0
+DEFAULT_STALE_PROCESSING_MINUTES = 90.0
+
+STALE_MESSAGES = {
+    JobStatus.QUEUED: (
+        "This analysis never reached a worker, so it was stopped. Please upload the file again."
+    ),
+    JobStatus.PROCESSING: (
+        "The worker stopped responding while running this analysis, so it was stopped. "
+        "Please upload the file again."
+    ),
+}
 
 
 class QueueUnavailable(RuntimeError):
@@ -264,6 +293,119 @@ def fail(job_id: str, message: str, status_code: int = 500) -> None:
         job.error_info = {"message": message, "status_code": int(status_code)}
         job.current_stage = STAGES[JobStatus.FAILED]
         job.completed_at = _now()
+
+
+# ---------------------------------------------------------------------------
+# Recovering jobs that no process is working on any more
+# ---------------------------------------------------------------------------
+
+
+def _minutes_from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        minutes = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number; using %s minutes", name, raw, default)
+        return default
+    return minutes if minutes > 0 else default
+
+
+def stale_after(status: str) -> timedelta:
+    """How long a job may sit in ``status`` before it is considered abandoned."""
+    if status == JobStatus.PROCESSING:
+        minutes = _minutes_from_env(STALE_PROCESSING_ENV, DEFAULT_STALE_PROCESSING_MINUTES)
+    else:
+        minutes = _minutes_from_env(STALE_QUEUED_ENV, DEFAULT_STALE_QUEUED_MINUTES)
+    return timedelta(minutes=minutes)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """SQLite returns the stored timestamps naive; compare them as UTC."""
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def sweep_stale_jobs(now: datetime | None = None) -> dict:
+    """Fail abandoned jobs and delete the uploads they are holding on to.
+
+    A ``queued`` row is stale when nobody claimed it before the queued cutoff
+    (the API died between the commit and the publish, or the broker lost the
+    message). A ``processing`` row is stale when its worker started it before
+    the processing cutoff and never finished (the worker was killed, or the row
+    was orphaned). Either way no process will ever move the row again, so it
+    would stay pollable forever and its upload would be kept for nothing.
+
+    Each row is failed with a conditional ``UPDATE ... WHERE status = <status
+    read>``, so a worker that claims the job between the read and the write is
+    not failed after the fact. An upload is removed only for a row this sweep
+    actually failed; a delete that races another sweep is harmless (deleting a
+    missing object is a no-op).
+
+    Returns ``{"failed": [job ids], "uploads_removed": n}`` so the task (and a
+    test) can report what happened.
+    """
+    now = now or _now()
+    failed: list[str] = []
+    uploads: list[tuple[str, str]] = []
+
+    with session_scope() as session:
+        candidates = session.execute(
+            select(AnalysisJob).where(
+                AnalysisJob.status.in_([JobStatus.QUEUED, JobStatus.PROCESSING])
+            )
+        ).scalars().all()
+
+        for job in candidates:
+            status = job.status
+            # A queued job is judged by when it was created; a processing job by
+            # when its worker started (falling back to created_at for a row that
+            # predates claim setting started_at).
+            reference = job.started_at if status == JobStatus.PROCESSING else job.created_at
+            reference = _as_utc(reference or job.created_at or job.updated_at)
+            if reference is None or now - reference < stale_after(status):
+                continue
+
+            changed = session.execute(
+                update(AnalysisJob)
+                .where(AnalysisJob.id == job.id, AnalysisJob.status == status)
+                .values(
+                    status=JobStatus.FAILED,
+                    error_info={"message": STALE_MESSAGES[status], "status_code": 504},
+                    current_stage=STAGES[JobStatus.FAILED],
+                    completed_at=now,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if not changed:
+                # A worker claimed it in the meantime: it is not ours to fail.
+                continue
+
+            failed.append(str(job.id))
+            upload_uri = dict(job.config or {}).get("upload_uri")
+            if upload_uri:
+                uploads.append((str(job.id), upload_uri))
+
+    removed = 0
+    for job_id, upload_uri in uploads:
+        try:
+            removed += 1 if storage.delete_object(upload_uri) else 0
+        except Exception:  # noqa: BLE001 - the row is already failed; a stray file is not an error
+            logger.warning(
+                "could not remove the upload %s of stale job %s", upload_uri, job_id, exc_info=True
+            )
+
+    if failed:
+        logger.warning(
+            "failed %d stale analysis job(s) and removed %d upload(s): %s",
+            len(failed),
+            removed,
+            ", ".join(failed),
+        )
+    return {"failed": failed, "uploads_removed": removed}
 
 
 # ---------------------------------------------------------------------------

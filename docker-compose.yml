@@ -6,6 +6,7 @@
 #   migrate   one-shot schema creation, run to completion before api/worker start
 #   api       FastAPI API gateway (stateless, serves the built frontend too)
 #   worker    Celery worker — executes analysis jobs off the API process
+#   beat      Celery beat — schedules the stale-job sweep (one instance only)
 #
 # The worker runs with a low, configurable concurrency (default 2) so local
 # development does not overload a 16 GB laptop. Cloud deployments override the
@@ -166,6 +167,36 @@ services:
       # the API wrote, and the worker writes results back here.
       - api_data:/app/data
     command: ["celery", "-A", "app.worker", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"]
+
+  # Fails analysis jobs left queued or processing past their cutoff (a job row
+  # stranded by an API or worker crash) and deletes their uploads. Beat must run
+  # as exactly one instance: duplicate schedules enqueue duplicate sweeps.
+  beat:
+    <<: *image
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db-env
+      DATALENS_REDIS_URL: redis://redis:6379/0
+      DATALENS_DATA_DIR: /app/data
+      # The cutoff windows, in minutes. A queued job waiting behind others is
+      # normal, so its cutoff is generous; a processing job past the worker's
+      # task time limit (3600s) cannot still be running.
+      DATALENS_STALE_QUEUED_MINUTES: "${DATALENS_STALE_QUEUED_MINUTES:-60}"
+      DATALENS_STALE_PROCESSING_MINUTES: "${DATALENS_STALE_PROCESSING_MINUTES:-90}"
+      DATALENS_JOB_SWEEP_SECONDS: "${DATALENS_JOB_SWEEP_SECONDS:-300}"
+    volumes:
+      # The sweep deletes uploads through the same storage interface as the API.
+      - api_data:/app/data
+    # The schedule file goes to /tmp: the image runs as a non-root user and the
+    # working directory is not writable for beat's state file.
+    command: ["celery", "-A", "app.worker", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
 
 volumes:
   db_data:

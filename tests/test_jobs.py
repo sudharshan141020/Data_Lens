@@ -8,6 +8,8 @@ result). What these tests protect is the contract the frontend depends on -- a
 poll that returns the same analysis the inline path returns.
 """
 import json
+import uuid
+from datetime import timedelta
 
 import pandas as pd
 import pytest
@@ -16,7 +18,7 @@ from fastapi.testclient import TestClient
 from app import jobs, storage
 from app.database import create_all, reset_engine, session_scope
 from app.main import app
-from app.models import AnalysisJob, JobStatus, User
+from app.models import STAGES, AnalysisJob, JobStatus, JobType, User
 
 
 def _csv_bytes(rows: int = 40) -> bytes:
@@ -211,3 +213,114 @@ def test_an_unrecognised_mode_falls_back_to_inline(monkeypatch):
     monkeypatch.setenv(jobs.MODE_ENV, "something-else")
     # A typo must not silently start requiring a broker that may not be running.
     assert jobs.analyze_mode() == jobs.INLINE
+
+
+# ---------------------------------------------------------------------------
+# the stale-job sweep
+# ---------------------------------------------------------------------------
+def _stranded_job(
+    age_minutes: float = 120,
+    status: str = JobStatus.QUEUED,
+    filename: str = "stranded.csv",
+) -> tuple[str, str]:
+    """A row and upload left exactly as a crash leaves them: nothing will ever
+    claim the row or read the file again."""
+    owner_id = jobs._anonymous_owner_id()
+    job_id = str(uuid.uuid4())
+    uri = storage.storage_uri_for_upload(filename, owner_id, job_id)
+    storage.write_dataset_file(uri, CSV, len(CSV))
+    stamp = jobs._now() - timedelta(minutes=age_minutes)
+    with session_scope() as session:
+        session.add(AnalysisJob(
+            id=job_id,
+            owner_id=owner_id,
+            job_type=JobType.ANALYZE,
+            status=status,
+            progress=10 if status == JobStatus.PROCESSING else 0,
+            current_stage=STAGES[status],
+            config={"filename": filename, "column_overrides": None, "upload_uri": uri},
+            created_at=stamp,
+            started_at=stamp if status == JobStatus.PROCESSING else None,
+        ))
+    return job_id, uri
+
+
+def test_a_queued_job_the_api_never_published_is_failed_and_its_upload_removed(queued):
+    """The crash window: the row was committed, the process died, no task exists."""
+    job_id, uri = _stranded_job(age_minutes=120)
+
+    report = jobs.sweep_stale_jobs()
+
+    assert report["failed"] == [job_id]
+    assert report["uploads_removed"] == 1
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        assert job.completed_at is not None
+        assert job.error_info["status_code"] == 504
+    # The file the stranded job was holding is gone with it.
+    assert not storage.object_exists(uri)
+    # The client polling that id now gets a terminal state, not "queued" forever.
+    state = TestClient(app).get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.FAILED
+    assert state["result"] is None
+    assert "never reached a worker" in state["error"]["message"]
+
+
+def test_a_processing_job_whose_worker_died_is_failed(queued):
+    job_id, uri = _stranded_job(age_minutes=180, status=JobStatus.PROCESSING)
+
+    report = jobs.sweep_stale_jobs()
+
+    assert report["failed"] == [job_id]
+    assert report["uploads_removed"] == 1
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        assert "stopped responding" in job.error_info["message"]
+    assert not storage.object_exists(uri)
+
+
+def test_fresh_and_finished_jobs_are_left_alone(queued):
+    client = TestClient(app)
+    completed_id = _post(client).json()["job_id"]
+    fresh_queued, queued_uri = _stranded_job(age_minutes=5)
+    fresh_processing, processing_uri = _stranded_job(age_minutes=5, status=JobStatus.PROCESSING)
+
+    report = jobs.sweep_stale_jobs()
+
+    assert report == {"failed": [], "uploads_removed": 0}
+    with session_scope() as session:
+        assert session.get(AnalysisJob, completed_id).status == JobStatus.COMPLETED
+        assert session.get(AnalysisJob, fresh_queued).status == JobStatus.QUEUED
+        assert session.get(AnalysisJob, fresh_processing).status == JobStatus.PROCESSING
+    # A job that is still pending, or already finished, keeps its upload.
+    assert storage.object_exists(queued_uri) and storage.object_exists(processing_uri)
+
+
+def test_the_cutoffs_are_configurable_and_ignore_unusable_values(queued, monkeypatch):
+    monkeypatch.setenv(jobs.STALE_QUEUED_ENV, "5")
+    job_id, _uri = _stranded_job(age_minutes=6)
+    assert jobs.sweep_stale_jobs()["failed"] == [job_id]
+
+    monkeypatch.setenv(jobs.STALE_QUEUED_ENV, "not-a-number")
+    assert jobs.stale_after(JobStatus.QUEUED) == timedelta(minutes=60)
+    # Zero (or negative) would fail every job the instant it is queued, so it is
+    # treated as "unset" rather than obeyed.
+    monkeypatch.setenv(jobs.STALE_QUEUED_ENV, "0")
+    assert jobs.stale_after(JobStatus.QUEUED) == timedelta(minutes=60)
+    # The processing window is a separate, longer cutoff.
+    assert jobs.stale_after(JobStatus.PROCESSING) == timedelta(minutes=90)
+
+
+def test_the_scheduled_task_runs_the_sweep(queued):
+    from app.tasks import sweep_stale_jobs as sweep_task
+    from app.worker import app as celery_app
+
+    # Beat is what makes the sweep happen without a request; a typo in the task
+    # name would leave stranded rows forever with every test still green.
+    assert celery_app.conf.beat_schedule["sweep-stale-jobs"]["task"] == "app.tasks.sweep_stale_jobs"
+
+    job_id, _uri = _stranded_job()
+    result = sweep_task.delay().get()
+    assert result["failed"] == [job_id]

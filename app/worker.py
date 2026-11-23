@@ -70,6 +70,27 @@ app.conf.update(
 )
 
 
+def _sweep_interval_seconds() -> float:
+    raw = os.environ.get("DATALENS_JOB_SWEEP_SECONDS", "300").strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return 300.0
+    return seconds if seconds > 0 else 300.0
+
+
+# Recovery for rows no process will ever finish: an API killed between the job
+# commit and the publish leaves a queued row, and a killed worker leaves a
+# processing one. Beat runs this on its own schedule; docker compose starts a
+# beat service next to the worker, and the task itself is in app.tasks.
+app.conf.beat_schedule = {
+    "sweep-stale-jobs": {
+        "task": "app.tasks.sweep_stale_jobs",
+        "schedule": _sweep_interval_seconds(),
+    },
+}
+
+
 @app.task(bind=True, max_retries=0)
 def health_check(self):
     """A trivially small task that proves the worker can pick up and finish

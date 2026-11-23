@@ -569,13 +569,14 @@ Deliberate choices:
 - docker compose sets the mode to `celery`; a deploy without a worker (Render)
   keeps the default and behaves exactly as before.
 
-Verified: `tests/test_jobs.py` (10 tests) exercises the whole path with Celery
+Verified: `tests/test_jobs.py` (15 tests) exercises the whole path with Celery
 eager mode (no broker needed) — 202 + job id + `Location`, poll to `completed`,
 result reference readable by SHA-256, the stored upload byte-identical to what
 was posted, a rejected file surfacing the inline 400 message, a 404 for an
-unknown id, one shared anonymous owner, inline still the default, and the two
-publish-failure cases below. Frontend suite: 453 passed, including four tests
-for the 202/poll path. Full backend suite: 512 passed.
+unknown id, one shared anonymous owner, inline still the default, the two
+publish-failure cases below, and the stale-job sweep below. Frontend suite: 453
+passed, including four tests for the 202/poll path. Full backend suite: 517
+passed.
 
 ##### Phase 4 review — a failed publish no longer strands a job
 `enqueue_analysis` commits the upload and a `queued` row *before* publishing,
@@ -600,10 +601,49 @@ A publish failure now:
   up in that window finds no row, `claim` raises `LookupError`, and the task
   drops without reading a file that is being removed.
 
-Still uncovered, and deliberately left to the retention/reconciliation work in
-"Next move": an API process killed between the row commit and the publish. No
-code can run in that window, so the residue has to be found by a sweep rather
-than prevented.
+##### Phase 4 review — a stranded job is swept, not left queued forever
+No code can run in the window where an API process dies between committing the
+job row and publishing it, and a worker killed with SIGKILL never writes
+anything back. Both leave a row no process will ever touch again: `queued` with
+no message in the broker, or `processing` with its worker gone. The client polls
+forever and the upload is kept for a job that cannot run.
+
+`jobs.sweep_stale_jobs()` is the recovery half:
+- A `queued` job past **`DATALENS_STALE_QUEUED_MINUTES`** (default 60) is failed.
+  Generous on purpose — this design accepts up to 100 jobs and runs them as
+  resources allow, so waiting behind other jobs is normal; the cutoff only
+  catches a row whose message was never published.
+- A `processing` job whose `started_at` is past
+  **`DATALENS_STALE_PROCESSING_MINUTES`** (default 90) is failed. That is longer
+  than `CELERY_TASK_TIME_LIMIT` (3600s), so a job still `processing` then cannot
+  still be running.
+- The row is failed with the same shape `fail()` writes (a user-safe message and
+  `status_code: 504`, `completed_at`, `STAGES[FAILED]`), so polling returns a
+  terminal state instead of `queued` forever.
+- Each update is conditional — `UPDATE ... WHERE id = ? AND status = <the status
+  just read>` — so a worker that claims the job during the sweep is not failed
+  after the fact, and the upload is deleted only for a row this sweep actually
+  failed. Deleting the object after the commit (and tolerating a missing object)
+  makes overlapping sweeps harmless.
+- It returns `{"failed": [ids], "uploads_removed": n}`, which the task logs.
+
+It runs without a request via Celery beat: `app.worker` schedules
+`app.tasks.sweep_stale_jobs` every **`DATALENS_JOB_SWEEP_SECONDS`** (default 300),
+and docker compose starts a dedicated `beat` service (`--schedule=/tmp/...`
+because the image runs as a non-root user with a read-only working directory).
+Beat must be exactly one instance — a second one would enqueue duplicate sweeps
+(which are harmless, but pointless). A deploy without beat keeps the old
+behaviour; the API never runs the sweep itself, so a request cannot be slowed by
+it.
+
+Chosen messages: queued → "This analysis never reached a worker…", processing →
+"The worker stopped responding while running this analysis…". Both tell the user
+the upload was not analysed and to upload again.
+
+Not swept: stored results and uploads of `completed` jobs (no retention yet),
+and `failed` rows keep their `error_info`/`config` for diagnosis — the stale
+sweep removes only the upload of a row it failed. An API killed before the row
+commit leaves no row at all, so there is nothing to sweep.
 
 Not in this phase: cancelling or retrying a job, cleaning up stored uploads and
 results (no retention job yet), an owner check on the poll endpoint (job ids are
@@ -614,8 +654,9 @@ uuid4 and unguessable, the same access model as share tokens), and moving
 1. Dataset uploads: `enqueue_analysis` already writes the file and knows the
    owner, so recording a `Dataset` row — and deleting the upload object when a
    job is cancelled or expires — is the remaining piece of the model.
-2. Phase 4 remainder: cancellation, retry, and a retention job for stored
-   uploads/results; then move the other analysis pipelines onto job rows.
+2. Phase 4 remainder: cancellation and retry; retention for stored
+   uploads/results of finished jobs (the stale sweep only handles abandoned
+   rows); then move the other analysis pipelines onto job rows.
 3. Auth (Phase 7) owns `User.password_hash`; until then share links created
    without an account have a null `owner_id`, and the poll endpoint has no owner
    check.
@@ -625,10 +666,12 @@ uuid4 and unguessable, the same access model as share tokens), and moving
   of the "text/plain bypass" check — no change needed.
 - `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the
   upload, inserting the row, discarding a job the broker refused, the
-  worker-side claim/complete/fail helpers, and the polling payload (including
-  "completed but the result object is gone").
+  worker-side claim/complete/fail helpers, `sweep_stale_jobs` (fail abandoned
+  rows and delete their uploads), and the polling payload (including "completed
+  but the result object is gone").
 - `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
-  inline functions against the stored upload. No analysis logic lives here.
+  inline functions against the stored upload; `sweep_stale_jobs`, the periodic
+  wrapper around `jobs.sweep_stale_jobs`. No analysis logic lives here.
 - `tests/test_jobs.py` (new): the queued contract and the job rows, using Celery
   eager mode so the suite needs no broker or worker container.
 - `frontend/src/api.js`: `analyzeFile` follows a 202 to `/api/jobs/{id}` until
@@ -654,9 +697,10 @@ uuid4 and unguessable, the same access model as share tokens), and moving
   (committed `79ecdf3`).
 - `app/alembic.ini`: stubbed Alembic config for when versioned migrations come
   (committed `79ecdf3`).
-- `app/worker.py`: the Celery app (broker/backend, timeouts, retry-on-startup)
-  plus `health_check`. `app/tasks.py` holds the real `run_analysis` task now, not
-  the Phase 1 placeholder.
+- `app/worker.py`: the Celery app (broker/backend, timeouts, retry-on-startup),
+  the beat schedule for the stale-job sweep, plus `health_check`. `app/tasks.py`
+  holds the real `run_analysis` and `sweep_stale_jobs` tasks now, not the Phase 1
+  placeholder.
 - `requirements.txt`, `requirements-dev.txt`: new deps added (committed).
 - `app/share_store.py`: the share endpoints' storage switch. Memory by default;
   `DATALENS_SHARE_STORE=database` persists `ShareLink` rows plus payload objects.
