@@ -21,9 +21,9 @@ Nothing here stores full datasets or full analysis result payloads — those go
 to object storage, and the models only keep a reference (a URI / path) plus
 enough metadata to serve them.
 
-The existing in-memory share cache (``app.share_cache``) keeps working until
-the share endpoints are re-wired to use ``ShareLink`` — this module does not
-touch that wiring.
+The share endpoints write these rows only when ``DATALENS_SHARE_STORE=database``
+is set (``app.share_store``); the default is still the in-memory cache, so the
+same endpoints behave identically on a laptop with no PostgreSQL.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     ForeignKey,
@@ -41,11 +42,17 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.database import Base
+
+# JSONB where the database has it (PostgreSQL, the production target) and plain
+# JSON elsewhere, so the same models run against SQLite in tests without a
+# separate model definition.
+JSON_VALUE = JSON().with_variant(JSONB(), "postgresql")
 
 
 def _now() -> datetime:
@@ -77,7 +84,7 @@ class User(Base):
     )
     # Soft-delete / account lifecycle. A "deleted" account still owns its
     # datasets/jobs/share links until cleanup removes them.
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=func.true())
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
 
     # Relationships
     datasets = relationship("Dataset", back_populates="owner", lazy="selectin")
@@ -116,7 +123,7 @@ class Dataset(Base):
     column_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # Optional free-form metadata (detected columns, domain, size on disk, ...)
     # kept small; large structured payload is not a model field.
-    metadata_: Mapped[dict | None] = mapped_column(JSONB, nullable=True, name="metadata")
+    metadata_: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True, name="metadata")
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -125,6 +132,8 @@ class Dataset(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     owner = relationship("User", back_populates="datasets")
+    jobs = relationship("AnalysisJob", back_populates="dataset")
+    share_links = relationship("ShareLink", back_populates="dataset")
 
     def __repr__(self) -> str:
         return f"<Dataset id={self.id} name={self.name!r} rows={self.row_count}>"
@@ -206,18 +215,20 @@ class AnalysisJob(Base):
         String(36), ForeignKey("datasets.id", ondelete="set null"), nullable=True, index=True
     )
     job_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default=JobStatus.CREATED, server_default=func.lit(JobStatus.CREATED))
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=JobStatus.CREATED, server_default=JobStatus.CREATED
+    )
     # 0-100 percentage, updated by the worker as it moves through stages.
     progress: Mapped[float] = mapped_column(Numeric(5, 2), nullable=False, default=0)
     # Free-text current stage label (mirrored from STAGES for convenience).
     current_stage: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Configuration the worker needs to run the job (serializable, kept small).
-    config: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    config: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False, default=dict)
     # Result reference: where the finished analysis result lives (object storage
     # URI, or a path in dev). Empty until the job completes.
-    result_reference: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    result_reference: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     # User-safe error information. Empty until the job fails or is cancelled.
-    error_info: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error_info: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -257,13 +268,18 @@ class ShareLink(Base):
     )
     # Reference to the serialized result the link serves (object storage URI or
     # dev path). This is the persistent equivalent of the in-memory cached payload.
-    result_reference: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    result_reference: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False, default=dict)
     # Secrets: revoke_token_hash is what revoke_share verifies. Stored as a hash
     # (sha256) so the plaintext revoke token is never persisted — same design as
     # the in-memory cache's revoke_hash.
     revoke_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Per-caller budget, enforced by app.share_store the same way the in-memory
+    # cache enforces it. Hashed so the caller's address is not persisted just to
+    # count its links.
+    creator_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # Expiration: a link that is past this is treated as expired.
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     # Explicit access behavior. "public" = anyone with the link; "private" =
     # only the owner (or an allowed list, added later).
     access: Mapped[str] = mapped_column(String(32), nullable=False, default="public")

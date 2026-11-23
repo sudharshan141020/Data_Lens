@@ -298,3 +298,171 @@ pin, combine), `AnalysisChartV2` (renders all 7 chart types).
   current project zip** (exclude `venv/` and `frontend/node_modules/`,
   those are huge and regenerate automatically) before any further backend
   or frontend edits can be made, same as had to happen this session.
+
+## Upgrade handoff (current state)
+
+### Objective
+Upgrade the existing DataLens repo (`sudharshan141020/Data_Lens`) from a
+synchronous single-instance analytics app into a scalable, cloud-ready platform
+(PostgreSQL, Redis/Celery, S3-compatible object storage, Docker/API/worker split)
+while preserving the existing analytics features and tests; keep this file current;
+commits named for the problem they solve.
+
+### Requirements
+- Commit messages must state which problem a commit solves; Codebuff attribution
+  footer on commits.
+- Commits/pushes to `main` authorized; repo-local identity
+  `sudharshan141020 <sudharshan.n2005@gmail.com>`.
+- Do not run `npx convex`; no browser tools unless asked.
+- Frontend source change ⇒ `cd frontend && npm run build:static` and commit
+  `app/static` in the same commit.
+- Preserve existing frontend (React 19/Vite/Recharts) and all existing tests.
+- Three architecture decisions: no Kubernetes (Docker enough), no 100 concurrent
+  analyses by default (accept 100 jobs, queue, execute as measured resources
+  allow), don't overload the MSI laptop (dev via Docker with low worker
+  concurrency; million-row/100-user benchmarks on cloud staging only).
+- Recommended stack: React+Vite, FastAPI, PostgreSQL, Celery, Redis broker,
+  S3-compatible storage, Pandas+PyArrow (evaluate DuckDB), Docker+Compose,
+  managed containers, future K8s only if justified.
+
+### Decisions
+- Body-size cap: report claimed a "text/plain body bypass"; investigation found
+  it does **not** exist on current `main` (commit `a240baf` already widened the
+  cap from JSON-only to "all non-multipart"; `a240baf` already fixed the
+  400→413 stream refusal. So the vulnerability report's specific claim is closed;
+  **no size-cap code change was made or needed.**
+- Phase 2 review: trimmed one redundant comment line from `Dockerfile`, removed
+  the unnecessary `frontend/Dockerfile` entirely (the API image serves the built
+  frontend; a separate frontend image adds a build stage for no current benefit),
+  and removed the worker's empty bind mount to `frontend/dist` (workers don't
+  serve static assets). No other unnecessary scope was found.
+- Phase 3 persistence story decided as: SQLAlchemy declarative models now
+  (`app/models.py`), a small object-storage interface with local-disk + S3 paths
+  (`app/storage.py`), and a migration entry point that is currently
+  `python -m app.migrate init` (create_all from models) with Alembic stubbed in
+  `app/alembic.ini` for the moment a second model revision needs versioned
+  migrations. The share endpoints are **not** yet re-wired to use `ShareLink`;
+  the in-memory share path still works unchanged until that wiring comes later.
+
+### Work state
+
+#### Completed
+- Full repository audit of backend and frontend.
+- Live reproduction on port 3000 showing 26MB and 30MB text/plain bodies both
+  return 413; 30MB multipart upload returns 400; "Content-Length: 100" lie
+  returns 400 from uvicorn. The text/plain bypass does not exist.
+- Phase 2 Docker foundation committed as `e9d80b5` (10 files, 475 insertions):
+  `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.env.example`,
+  `app/database.py`, `app/worker.py`, `app/tasks.py`, updated `requirements.txt`
+  (+SQLAlchemy, psycopg2-binary, celery, boto3) and `requirements-dev.txt` (+redis),
+  plus the Phase 2 review cleanup (trimmed Dockerfile comment, removed
+  `frontend/Dockerfile`, removed worker static-volume).
+- Local verification of Phase 2: `app.database`, `app.worker`, `app.main` import
+  cleanly with new deps; 53 share/rate/body-limit tests pass.
+- Phase 3 persistence committed as `79ecdf3` (6 files, +728/-24):
+  `app/models.py`, `app/storage.py`, `app/migrate.py`, `app/alembic.ini`,
+  `docker-compose.yml` (worker restore), and deletion of `frontend/Dockerfile`.
+- Verified: models import cleanly and produce the expected four tables; local
+  storage backend reads/writes/deletes objects with correct content types and
+  sizes; 53 existing tests still pass.
+
+#### Phase 3 wiring
+- Share endpoints now go through `app/share_store.py`, which keeps the same
+  create/get/revoke contract and picks a backend from `DATALENS_SHARE_STORE`:
+  - `memory` (the default): delegates to `app/share_cache.py` unchanged, so
+    local runs, Render, and every existing share test behave exactly as before.
+  - `database`: a `share_links` row plus the payload in object storage, with a
+    reference (URI, size, SHA-256) on the row. docker compose sets this, so a
+    link survives an API restart and any API instance can serve it.
+- The per-caller quota is preserved in the database backend: `ShareLink` gained
+  `creator_key_hash` (SHA-256 of the client key, not the address) and
+  `size_bytes`, and eviction uses the same per-client-then-global policy.
+- Fixed Phase 3 defects the new tests exposed:
+  - `app/database.py` referenced a `SessionLocal`/`engine` that did not exist, so
+    `session_scope`, `get_session` and the migration runner could not work. The
+    engine/session factory are now real lazy accessors, and `reset_engine()`
+    disposes the old engine so tests can point at SQLite.
+  - `app/migrate.py` imported a symbol `app.database` never defined.
+  - `Dataset` was missing the `jobs`/`share_links` relationship sides, so mapper
+    configuration failed at the first query.
+  - JSONB was used unconditionally, which made the models impossible to run on
+    SQLite; `JSON_VALUE` uses JSONB on PostgreSQL and plain JSON elsewhere.
+  - `func.lit()`/`func.true()` as server defaults were invalid SQL; replaced.
+- Decision on migrations: keep `python -m app.migrate init` (`create_all` from
+  models) for now. There is still no deployed schema to migrate between, and
+  `create_all` is idempotent. Alembic stays stubbed in `app/alembic.ini` for the
+  first revision that needs a versioned script; the columns added here are part
+  of the initial schema, not a migration.
+- Tests: `tests/test_persistence.py` (11 tests) exercises the database backend,
+  migration runner and storage interface against SQLite plus a temp data
+  directory. The share/guard/rate/body/api suites (141 tests) pass with the
+  memory backend unchanged.
+
+#### Next move
+1. Phase 4: move `/api/analyze` execution onto Celery jobs (`AnalysisJob` rows +
+   `app/worker.py`), with the API returning a job id and the UI polling status.
+2. Add the dataset upload path that writes bytes through `app/storage.py` and
+   records `Dataset` rows (the `_read_upload` buffering concern noted below).
+3. Auth (Phase 7) owns `User.password_hash`; until then `owner_id` is null for
+   share links created without an account.
+
+### Relevant files
+- `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
+  of the "text/plain bypass" check — no change needed.
+- `app/main.py`: upload path `_read_upload` still buffers entire file before
+  refusing (real, noted concern for later large-file/object-storage work, not the
+  reported bypass).
+- `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.env.example`: Phase 2
+  (committed `e9d80b5`) plus the Phase 2 review cleanup (trimmed Dockerfile
+  comment, removed `frontend/Dockerfile`, removed worker static-volume).
+- `app/database.py`: SQLAlchemy engine/session/base + `DATALENS_DB_URL` assembler
+  + lazy engine + `session_scope` + `reset_engine` for tests (committed, Phase 3
+  ready).
+- `app/models.py`: User, Dataset, AnalysisJob, ShareLink + JobStatus/JobType and
+  STAGES (committed `79ecdf3`).
+- `app/storage.py`: local-disk + S3 object-storage interface (committed `79ecdf3`).
+- `app/migrate.py`: migration entry point, currently `python -m app.migrate init`
+  (committed `79ecdf3`).
+- `app/alembic.ini`: stubbed Alembic config for when versioned migrations come
+  (committed `79ecdf3`).
+- `app/worker.py`, `app/tasks.py`: Celery worker stub + placeholder task module
+  (committed).
+- `requirements.txt`, `requirements-dev.txt`: new deps added (committed).
+- `app/share_store.py`: the share endpoints' storage switch. Memory by default;
+  `DATALENS_SHARE_STORE=database` persists `ShareLink` rows plus payload objects.
+- `app/share_cache.py`: the in-memory backend `share_store` delegates to by
+  default; still the source of the token/expiry/revoke format.
+- `app/share_guard.py`: personal-data guard run before any share is stored.
+- `tests/test_persistence.py`: database backend, migration runner and storage
+  interface, against SQLite + a temporary `DATALENS_DATA_DIR`.
+- `HANDOFF.md`: this file.
+
+### Important context
+- Workspace
+  `/workspace/chats/fa7e4c05bc3af02e76b2284c`,
+  branch `freebuff/fa7e4c05bc3af02e76b2284c`.
+  HEAD adds the Phase 3 wiring on top of `79ecdf3` (Phase 3 persistence),
+  `e9d80b5` (Phase 2),
+  `7f768e1`, `a3b6b1c`, `a240baf`.
+- `venv/` and `frontend/node_modules` are gitignored/lost on restore; rebuild
+  with `python3 -m venv venv && venv/bin/pip install -q -r requirements-dev.txt`
+  and frontend `npm ci`.
+- Docker unavailable here: `docker compose build` fails with
+  `permission denied ... docker.sock`. Compose correctness is being verified by
+  file structure + local Python imports + existing tests, not by an actual
+  `docker compose up`.
+- Uvicorn was started on 0.0.0.0:3000 during the body-cap reproduction and killed
+  after; `.logs/server.pid` / `.logs/server.log` are untracked scratch.
+- Exact live-curl evidence to keep:
+  `dd if=/dev/zero bs=1M count=26 | curl -X POST http://127.0.0.1:3000/api/share
+  -H "Content-Type: text/plain" --data-binary @- → 413` with body
+  `"This request is over the 25 MB limit for request bodies..."`.
+
+### Verified reproduction evidence (keep current)
+- 26MB text/plain body → **413**, body
+  `"This request is over the 25 MB limit for request bodies..."`.
+- 30MB text/plain body → **413**.
+- 30MB multipart upload → 400.
+- `Content-Length: 100` lie on a streamed body → 400 from uvicorn.
+- 141 share/guard/rate/body/api tests pass after the Phase 3 wiring, and
+  `tests/test_persistence.py` (11 tests) passes against SQLite.

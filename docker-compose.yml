@@ -69,6 +69,9 @@ services:
       DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
       DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
+      # Share links persist in PostgreSQL plus object storage in this stack.
+      DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
+      DATALENS_DATA_DIR: /app/data
       DATALENS_RUN_MODE: api
     ports:
       - "${DATALENS_API_PORT:-8000}:8000"
@@ -76,6 +79,8 @@ services:
       # The built frontend dist is mounted in so the API can serve it without
       # rebuilding the API image when the frontend changes in dev.
       - ./frontend/dist:/app/static:ro
+      # Share payloads (and other objects) survive container recreation.
+      - api_data:/app/data
 
   worker:
     build:
@@ -106,3 +111,4 @@ services:
 
 volumes:
   db_data:
+  api_data:

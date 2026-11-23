@@ -51,9 +51,9 @@ from app.segment_forecast import forecast_top_segments
 from app.filtering import build_filterable_data
 from app.pdf_report import build_pdf_report
 from app.html_report import build_html_report
-from app.share_cache import (create_share, get_share, revoke_share as revoke_share_in_cache,
-                             expiry_of as share_expiry, TTL_SECONDS as SHARE_TTL_SECONDS,
+from app.share_cache import (expiry_of as share_expiry, TTL_SECONDS as SHARE_TTL_SECONDS,
                              check_size as check_share_size)
+from app.share_store import create_share, get_share, revoke_share as revoke_share_in_store
 from app.sensitive_data import detect_sensitive_data
 from starlette.concurrency import run_in_threadpool
 
@@ -1232,8 +1232,8 @@ def create_share_link(payload: ShareRequest, request: Request):
     """Stores a snapshot of an already-computed analysis (kpis + v2,
     filterable_data included so the recipient gets the same interactive
     filtering the original session has, not a stripped static view) and
-    returns a token -- share_cache.py explains why this is in-memory and
-    ephemeral rather than a database.
+    returns a token -- share_store.py keeps it in the in-memory cache by
+    default, or in PostgreSQL when DATALENS_SHARE_STORE=database.
 
     A share link is the one place this app makes data public, so it is also
     where personal data is refused unless the caller says otherwise
@@ -1277,7 +1277,7 @@ def get_share_link(token: str, request: Request):
     if payload is not None:
         return SafeJSONResponse(payload, headers=_SHARE_HEADERS)
 
-    # Not in the cache. The token carries the expiry it was issued with, so the
+    # Not in the store. The token carries the expiry it was issued with, so the
     # three ways a link can be unavailable are distinguishable without keeping a
     # tombstone for every dead link: never existed, aged out, or revoked/lost.
     expires_at = share_expiry(token)
@@ -1307,7 +1307,7 @@ def revoke_share_link(token: str, x_share_revoke: Optional[str] = Header(None, a
     to 15MB, and reading is a public lookup, but this is one dict comparison
     behind the cache lock against a 192-bit secret. There is nothing to
     brute-force, and a wrong secret never touches the entry."""
-    outcome = revoke_share_in_cache(token, x_share_revoke or "")
+    outcome = revoke_share_in_store(token, x_share_revoke or "")
     if outcome == "revoked":
         return Response(status_code=204, headers=_SHARE_HEADERS)
     if outcome == "forbidden":

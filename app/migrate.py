@@ -8,9 +8,10 @@ SQLAlchemy's ``create_all``.
 This is fine for local development and for the first deployment, where there is
 no existing schema to migrate between. Once there is a second revision to apply
 (Model V2 over Model V1), this is replaced by an Alembic migration setup with
-explicit versioned scripts. Until then, ``init`` is the migration story: it is
-idempotent (``create_all`` is a no-op when the tables already exist) and it is
-the only command this module exposes for now.
+explicit versioned scripts (``app/alembic.ini`` is the stub for that). Until
+then, ``init`` is the migration story: it is idempotent (``create_all`` is a
+no-op when the tables already exist) and it is the only command this module
+exposes for now.
 """
 
 from __future__ import annotations
@@ -18,14 +19,13 @@ from __future__ import annotations
 import argparse
 import sys
 
-from app.database import engine, Base
+from app.database import create_all, db_url
 
 
 def init(verbose: bool = False) -> int:
     """Create all tables defined in ``app.models``. Safe to run more than once."""
-    if verbose:
-        engine.echo = True
-    Base.metadata.create_all(bind=engine)
+    print(f"Database: {db_url()}", file=sys.stderr)
+    create_all()
     print("Database schema created.", file=sys.stderr)
     return 0
 
