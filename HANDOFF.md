@@ -531,17 +531,79 @@ sandbox (no Docker daemon), so a new CI job — `Container image builds and runs
 process is not uid 0. That job is the standing answer to "Docker is unverified
 here"; it has not been executed from this workspace either.
 
+#### Phase 4 (2026-11-23) — /api/analyze runs as an AnalysisJob
+`/api/analyze` now has two execution modes, read per request from
+`DATALENS_ANALYZE_MODE`:
+
+- `inline` (the default): unchanged. The API computes and returns the analysis
+  while the request waits. This is what the laptop, the Render deployment (no
+  Redis) and the end-to-end CI run use, so no existing behaviour depends on the
+  queue existing.
+- `celery`: the upload is written to object storage under the anonymous owner and
+  the job id, an `AnalysisJob` row is inserted (`queued`), and only then is the
+  task published. The request answers **202** with `job_id` and a `Location`
+  header. `GET /api/jobs/{id}` polls status, progress, stage, a user-safe error
+  and — once completed — the full analysis payload.
+
+Why a row and not the Celery result backend: the API and the worker are separate
+processes, so the database is the only shared place a status can live; the result
+backend also expires entries and carries no progress or stage to report. The
+result itself is an object (URI + size + SHA-256 in `result_reference`), never a
+column and never inside `config` — the same rule the share store follows.
+
+Deliberate choices:
+- **The task contains no analysis logic.** It claims the row, reads the stored
+  upload, and calls `app.main._load_dataframe` / `_full_analyze_from_df` — the
+  exact functions the inline path calls — so the two paths cannot drift apart.
+- **A bad file is not retried.** The worker records the message the inline path
+  would have returned as a 400 (status code included) and the job ends `failed`.
+  Anything unexpected is recorded the same way *and* re-raised, so the queue logs
+  a traceback while the polling client only ever sees a user-safe message.
+- **`AnalysisJob.owner_id` is NOT NULL and auth is Phase 7**, so every queued job
+  is owned by one `anonymous@datalens.local` account whose stored hash can never
+  verify — no login can become it, and no schema change was needed.
+- **Polling lives in the API client** (`frontend/src/api.js`: `analyzeFile`
+  follows a 202 to completion and resolves with the analysis), so no component
+  branches on the server's mode. `app/static` was rebuilt and committed with the
+  source, as the project's build rule requires.
+- docker compose sets the mode to `celery`; a deploy without a worker (Render)
+  keeps the default and behaves exactly as before.
+
+Verified: `tests/test_jobs.py` (8 tests) exercises the whole path with Celery
+eager mode (no broker needed) — 202 + job id + `Location`, poll to `completed`,
+result reference readable by SHA-256, the stored upload byte-identical to what
+was posted, a rejected file surfacing the inline 400 message, a 404 for an
+unknown id, one shared anonymous owner, and inline still the default. Frontend
+suite: 453 passed, including four tests for the 202/poll path. Full backend
+suite: 510 passed.
+
+Not in this phase: cancelling or retrying a job, cleaning up stored uploads and
+results (no retention job yet), an owner check on the poll endpoint (job ids are
+uuid4 and unguessable, the same access model as share tokens), and moving
+`compare` / `analyze-combined` / `analyze-joined` / exports onto job rows.
+
 #### Next move
-1. Phase 4: move `/api/analyze` execution onto Celery jobs (`AnalysisJob` rows +
-   `app/worker.py`), with the API returning a job id and the UI polling status.
-2. Add the dataset upload path that writes bytes through `app/storage.py` and
-   records `Dataset` rows.
-3. Auth (Phase 7) owns `User.password_hash`; until then `owner_id` is null for
-   share links created without an account.
+1. Dataset uploads: `enqueue_analysis` already writes the file and knows the
+   owner, so recording a `Dataset` row — and deleting the upload object when a
+   job is cancelled or expires — is the remaining piece of the model.
+2. Phase 4 remainder: cancellation, retry, and a retention job for stored
+   uploads/results; then move the other analysis pipelines onto job rows.
+3. Auth (Phase 7) owns `User.password_hash`; until then share links created
+   without an account have a null `owner_id`, and the poll endpoint has no owner
+   check.
 
 ### Relevant files
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
+- `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the
+  upload, inserting the row, the worker-side claim/complete/fail helpers, and the
+  polling payload (including "completed but the result object is gone").
+- `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
+  inline functions against the stored upload. No analysis logic lives here.
+- `tests/test_jobs.py` (new): the queued contract and the job rows, using Celery
+  eager mode so the suite needs no broker or worker container.
+- `frontend/src/api.js`: `analyzeFile` follows a 202 to `/api/jobs/{id}` until
+  the job completes, so the UI never branches on the execution mode.
 - `app/main.py`: `_read_upload` already reads in chunks and raises as soon as a
   chunk takes the total past the cap, so an oversized upload is refused after at
   most one chunk past the limit. (The earlier "buffers the whole file first"
@@ -563,8 +625,9 @@ here"; it has not been executed from this workspace either.
   (committed `79ecdf3`).
 - `app/alembic.ini`: stubbed Alembic config for when versioned migrations come
   (committed `79ecdf3`).
-- `app/worker.py`, `app/tasks.py`: Celery worker stub + placeholder task module
-  (committed).
+- `app/worker.py`: the Celery app (broker/backend, timeouts, retry-on-startup)
+  plus `health_check`. `app/tasks.py` holds the real `run_analysis` task now, not
+  the Phase 1 placeholder.
 - `requirements.txt`, `requirements-dev.txt`: new deps added (committed).
 - `app/share_store.py`: the share endpoints' storage switch. Memory by default;
   `DATALENS_SHARE_STORE=database` persists `ShareLink` rows plus payload objects.
@@ -591,6 +654,9 @@ here"; it has not been executed from this workspace either.
   existing tests, not by an actual `docker compose up`. CI's
   `Container image builds and runs (Docker)` job covers the build and an
   in-container smoke test on every push.
+- Analysis execution: `DATALENS_ANALYZE_MODE` is `inline` by default (laptop,
+  Render, the e2e CI run) and `celery` in docker compose. The queued path is
+  tested with Celery eager mode, so `pytest` needs no broker.
 - Uvicorn was started on 0.0.0.0:3000 during the body-cap reproduction and killed
   after; `.logs/server.pid` / `.logs/server.log` are untracked scratch.
 - Exact live-curl evidence to keep:

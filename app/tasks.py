@@ -1,19 +1,54 @@
 """
-Background analysis tasks for DataLens.
+Background analysis tasks for DataLens (Phase 4).
 
-The real task definitions (dataset validation, profiling, analytics execution,
-result serialization, object storage writes, progress updates) are added here in
-Phase 4, after the database models, object storage interface and job status API
-exist.
+The task is deliberately thin. It claims the ``AnalysisJob`` row, reads the
+upload the API stored, and runs the *same* pure functions ``/api/analyze`` runs
+inline (``app.main``'s ``_load_dataframe`` and ``_full_analyze_from_df``). No
+analysis logic lives here, so the queued and inline paths cannot drift apart —
+the failure mode this project has hit before with duplicated pipelines.
 
-For now this module only exists so ``app.worker`` (whose Celery app includes it)
-can be imported without error.
+A bad file is not retried: the worker records the message the inline path would
+have returned as a 400, and the job ends ``failed`` with that text. Anything
+unexpected is recorded the same way but also re-raised, so the queue logs a
+traceback while the polling client only ever sees a user-safe message.
 """
 
 from __future__ import annotations
 
+import logging
 
-def _always_available() -> dict:
-    """Stub used by any early integration test that wants a known-good task to
-    call before the real analysis tasks exist."""
-    return {"ok": True}
+from app.worker import app
+
+logger = logging.getLogger(__name__)
+
+
+@app.task(bind=True, max_retries=0)
+def run_analysis(self, job_id: str) -> dict:
+    """Execute one AnalysisJob to completion, updating its row as it goes."""
+    from app import jobs, storage
+
+    try:
+        config = jobs.claim(job_id)
+    except LookupError:
+        logger.warning("analysis job %s was not found; dropping the task", job_id)
+        return {"job_id": job_id, "status": "missing"}
+
+    try:
+        # Imported inside the task body: app.main builds the FastAPI app and
+        # imports the whole analytics stack, and importing it at worker startup
+        # would make app.main -> app.jobs -> app.tasks -> app.main circular.
+        from fastapi import HTTPException
+
+        from app.main import _full_analyze_from_df, _load_dataframe, _sanitize_json
+
+        raw = storage.read_dataset_file(config["upload_uri"])
+        df = _load_dataframe(config.get("filename") or "upload.csv", raw)
+        result = _full_analyze_from_df(df, column_overrides=config.get("column_overrides"))
+        jobs.complete(job_id, _sanitize_json(result))
+        return {"job_id": job_id, "status": "completed"}
+    except HTTPException as exc:
+        jobs.fail(job_id, str(exc.detail), status_code=int(exc.status_code))
+        return {"job_id": job_id, "status": "failed"}
+    except Exception:
+        jobs.fail(job_id, "The analysis failed unexpectedly. Please try again.")
+        raise

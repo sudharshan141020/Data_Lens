@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from app import jobs
 from app import rate_limit
 from app.body_limit import BodySizeLimitMiddleware
 from app.column_detector import detect_columns
@@ -988,6 +989,20 @@ class CompareResponse(BaseModel):
     diff: dict
 
 
+class JobStateResponse(BaseModel):
+    """One poll of a queued analysis (GET /api/jobs/{job_id})."""
+    job_id: str
+    status: str
+    progress: float
+    stage: str
+    error: Optional[dict] = None
+    # The full analysis payload -- exactly what the inline path returns -- but
+    # only once status is "completed".
+    result: Optional[dict] = None
+    # How long the client should wait before polling again.
+    poll_after_seconds: float = 1.0
+
+
 def _validated_response(model, payload, headers: Optional[dict] = None) -> SafeJSONResponse:
     """Serialise `payload` after checking it still matches its documented model.
 
@@ -1011,9 +1026,26 @@ class HealthResponse(BaseModel):
     max_file_mb: float
 
 
-@app.post("/api/analyze", response_model=AnalyzeResponse)
+@app.post(
+    "/api/analyze",
+    response_model=AnalyzeResponse,
+    responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
+)
 async def analyze(file: UploadFile = File(...), column_overrides: str = Form(None)):
     raw = await _read_upload(file)
+    if jobs.analyze_mode() == jobs.CELERY:
+        # Queued execution (Phase 4). The upload and the job row are written
+        # before the task is published, so a worker that starts the instant the
+        # task is queued cannot race a row that does not exist yet. The request
+        # only says where to watch; the analysis itself runs in the worker.
+        job = await run_in_threadpool(
+            jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides
+        )
+        return SafeJSONResponse(
+            jobs.job_state(job),
+            status_code=202,
+            headers={"Location": f"/api/jobs/{job.id}"},
+        )
     # Everything below is CPU-bound pandas work. This handler is `async def`
     # because reading an upload has to be awaited, but running the analysis
     # inline would block the event loop for its whole duration -- /api/health
@@ -1145,6 +1177,21 @@ async def analyze_joined(files: list[UploadFile] = File(...)):
     upload_b = (files[1].filename, await _read_upload(files[1]))
     result = await run_in_threadpool(_analyze_joined_sync, upload_a, upload_b)
     return _validated_response(AnalyzeResponse, result)
+
+
+@app.get("/api/jobs/{job_id}", response_model=JobStateResponse)
+def get_analysis_job(job_id: str):
+    """Poll one analysis job created by /api/analyze in queued mode.
+
+    `result` is present only once `status` is "completed"; a failed job carries
+    the message the inline path would have returned as a 400. Job ids are uuid4
+    and unguessable, which is the same access model the share tokens use --
+    Phase 7 authentication adds an owner check on top of it.
+    """
+    job = jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "No such analysis job.")
+    return _validated_response(JobStateResponse, jobs.job_state(job))
 
 
 @app.get("/api/health", response_model=HealthResponse)

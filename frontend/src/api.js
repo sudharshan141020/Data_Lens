@@ -3,6 +3,39 @@
 // running `npm run dev` separately from the backend.
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
+// A deployment that runs a worker (DATALENS_ANALYZE_MODE=celery) answers
+// /api/analyze with 202 and a job id instead of the analysis, so the upload
+// returns immediately and the work happens in the background. Polling here, in
+// the API client, keeps that invisible to every component: analyzeFile still
+// resolves to exactly one analysis object, whether the server ran it inline or
+// queued it.
+const JOB_POLL_FALLBACK_MS = 1000;
+const JOB_POLL_TIMEOUT_MS = 15 * 60 * 1000;
+
+async function pollAnalysisJob(jobId) {
+  const deadline = Date.now() + JOB_POLL_TIMEOUT_MS;
+  for (;;) {
+    const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`);
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(typeof body.detail === 'string' ? body.detail : 'The analysis job could not be read.');
+    }
+    if (body.status === 'completed') {
+      if (!body.result) throw new Error('The analysis finished, but its result is no longer available.');
+      return body.result;
+    }
+    if (body.status === 'failed' || body.status === 'cancelled') {
+      // The worker reports the same message the inline path would have returned.
+      throw new Error(body.error?.message || 'The analysis failed.');
+    }
+    if (Date.now() >= deadline) {
+      throw new Error('The analysis is taking longer than expected. Please try again.');
+    }
+    const waitMs = body.poll_after_seconds ? body.poll_after_seconds * 1000 : JOB_POLL_FALLBACK_MS;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+}
+
 export async function analyzeFile(file, columnOverrides) {
   const formData = new FormData();
   formData.append('file', file);
@@ -16,6 +49,11 @@ export async function analyzeFile(file, columnOverrides) {
   });
 
   const body = await res.json();
+
+  if (res.status === 202) {
+    if (!body.job_id) throw new Error('The server queued this analysis but returned no job id.');
+    return pollAnalysisJob(body.job_id);
+  }
 
   if (!res.ok) {
     const message = typeof body.detail === 'string'

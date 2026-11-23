@@ -115,6 +115,10 @@ services:
       # Share links persist in PostgreSQL plus object storage in this stack.
       DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
       DATALENS_DATA_DIR: /app/data
+      # /api/analyze queues an AnalysisJob and answers 202; the UI polls
+      # /api/jobs/{id}. The upload storage and the database are shared with the
+      # worker, so the task can read the file this API process wrote.
+      DATALENS_ANALYZE_MODE: ${DATALENS_ANALYZE_MODE:-celery}
       # Serve the build the image already carries. `npm run build:static` copies
       # frontend/dist into the committed app/static, and COPY app/ copies that
       # into the image. frontend/dist itself is gitignored and .dockerignore'd,
@@ -152,6 +156,7 @@ services:
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
       DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
       DATALENS_DATA_DIR: /app/data
+      DATALENS_ANALYZE_MODE: ${DATALENS_ANALYZE_MODE:-celery}
       # Local development keeps concurrency low. Cloud deployments override this.
       CELERY_WORKER_CONCURRENCY: "${CELERY_WORKER_CONCURRENCY:-2}"
       CELERY_TASK_TIME_LIMIT: "${CELERY_TASK_TIME_LIMIT:-3600}"
