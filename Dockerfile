@@ -15,8 +15,6 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Dev requirements are NOT installed here — they belong in CI and local
-# development, not in the deployed API image.
 COPY app/ ./app/
 COPY run.py ./
 
