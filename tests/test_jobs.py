@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from app import jobs, storage
 from app.database import create_all, reset_engine, session_scope
 from app.main import app
-from app.models import STAGES, AnalysisJob, JobStatus, JobType, User
+from app.models import STAGES, AnalysisJob, Dataset, JobStatus, JobType, User
 
 
 def _csv_bytes(rows: int = 40) -> bytes:
@@ -155,6 +155,60 @@ def test_every_queued_job_shares_the_one_anonymous_owner(queued):
 # ---------------------------------------------------------------------------
 # a publish failure does not leave a job queued forever
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# the dataset row behind an upload
+# ---------------------------------------------------------------------------
+def test_an_accepted_upload_records_the_dataset_it_queued(queued):
+    job_id = _post(TestClient(app)).json()["job_id"]
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        dataset_id = job.dataset_id
+        dataset = session.get(Dataset, dataset_id)
+        assert dataset is not None
+        assert dataset.owner_id == job.owner_id
+        assert dataset.name == "d.csv"
+        assert dataset.original_filename == "d.csv"
+        assert dataset.file_format == "csv"
+        assert dataset.size_bytes == len(CSV)
+        # The row records the file the worker actually read, not a second copy.
+        assert dataset.storage_uri == job.config["upload_uri"]
+        assert dataset.deleted_at is None
+
+    assert storage.read_dataset_file(dataset.storage_uri) == CSV
+
+
+def test_the_dataset_row_records_the_format_without_deciding_it(queued):
+    """The worker rejects an unsupported file, not the queue.
+
+    Such an upload still became a dataset row — it was stored and accepted —
+    and it is retention that removes it, long after the job failed.
+    """
+    body = b"just some text"
+    job_id = _post(TestClient(app), name="notes.txt", data=body).json()["job_id"]
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        dataset = session.get(Dataset, job.dataset_id)
+        assert dataset.file_format == "txt"
+        assert dataset.size_bytes == len(body)
+
+
+def test_a_failed_publish_takes_its_dataset_row_with_it(queued, monkeypatch):
+    def broker_down(job_id):
+        raise RuntimeError("redis://broker is refusing connections")
+
+    monkeypatch.setattr(jobs, "_enqueue", broker_down)
+    assert _post(TestClient(app)).status_code == 503
+
+    # Nothing was accepted, so neither row may survive: a dataset with no job
+    # would be an orphan only retention could ever find.
+    with session_scope() as session:
+        assert session.query(AnalysisJob).count() == 0
+        assert session.query(Dataset).count() == 0
+
+
 def test_a_failed_publish_discards_the_row_and_the_upload(queued, monkeypatch):
     def broker_down(job_id):
         raise RuntimeError("redis://broker is refusing connections")
@@ -223,6 +277,7 @@ def _stranded_job(
     status: str = JobStatus.QUEUED,
     filename: str = "stranded.csv",
     published: bool = False,
+    with_dataset: bool = False,
 ) -> tuple[str, str]:
     """A row and upload left as a crash leaves them: nothing will ever claim the
     row or read the file again. ``published`` marks a row whose task did reach
@@ -235,10 +290,22 @@ def _stranded_job(
     config = {"filename": filename, "column_overrides": None, "upload_uri": uri}
     if published:
         config["published"] = True
+    dataset_id = str(uuid.uuid4()) if with_dataset else None
     with session_scope() as session:
+        if dataset_id:
+            session.add(Dataset(
+                id=dataset_id,
+                owner_id=owner_id,
+                name=filename,
+                original_filename=filename,
+                file_format="csv",
+                storage_uri=uri,
+                size_bytes=len(CSV),
+            ))
         session.add(AnalysisJob(
             id=job_id,
             owner_id=owner_id,
+            dataset_id=dataset_id,
             job_type=JobType.ANALYZE,
             status=status,
             progress=10 if status == JobStatus.PROCESSING else 0,
@@ -270,6 +337,22 @@ def test_a_queued_job_the_api_never_published_is_failed_and_its_upload_removed(q
     assert state["status"] == JobStatus.FAILED
     assert state["result"] is None
     assert "never reached a worker" in state["error"]["message"]
+
+
+def test_the_sweep_marks_the_dataset_of_a_stranded_upload_deleted(queued):
+    job_id, uri = _stranded_job(age_minutes=120, with_dataset=True)
+    with session_scope() as session:
+        dataset_id = session.get(AnalysisJob, job_id).dataset_id
+
+    assert jobs.sweep_stale_jobs()["failed"] == [job_id]
+
+    with session_scope() as session:
+        dataset = session.get(Dataset, dataset_id)
+        # The file is gone with the job, so the row says so instead of promising
+        # an upload that no longer exists.
+        assert dataset.deleted_at is not None
+        assert dataset.storage_uri == uri
+    assert not storage.object_exists(uri)
 
 
 def test_a_processing_job_whose_worker_died_is_failed(queued):
@@ -453,6 +536,20 @@ def test_retention_removes_a_failed_jobs_upload_and_keeps_its_error(queued):
         assert job.status == JobStatus.FAILED
         # The reason the client was given survives the object cleanup.
         assert "Unsupported file type" in job.error_info["message"]
+
+
+def test_retention_marks_the_dataset_deleted_with_its_upload(queued):
+    job_id = _post(TestClient(app)).json()["job_id"]
+    with session_scope() as session:
+        dataset_id = session.get(AnalysisJob, job_id).dataset_id
+
+    _backdate(job_id)
+    assert jobs.prune_finished_jobs()["pruned"] == [job_id]
+
+    with session_scope() as session:
+        dataset = session.get(Dataset, dataset_id)
+        assert dataset.deleted_at is not None
+        assert not storage.object_exists(dataset.storage_uri)
 
 
 def test_a_freshly_finished_job_keeps_its_upload_and_result(queued):

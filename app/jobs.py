@@ -61,6 +61,14 @@ Nothing here holds a dataset or a result payload: the upload and the result are
 objects, and the row keeps a URI, a size and a SHA-256. `prune_finished_jobs`
 deletes those objects once a finished job is past the retention window (the row
 stays as the client's record), so storage does not grow with every upload.
+
+An accepted upload also gets a ``Dataset`` row — owner, original name, format,
+size and the storage location of the file the job will read — and the job points
+at it with ``AnalysisJob.dataset_id``. The two are written in one commit, so a
+queued job always names a real dataset. A job the broker refuses takes its
+dataset row with it, and when the upload's file is deleted (the stale sweep, or
+retention) the dataset's ``deleted_at`` is stamped, so the row never claims a
+file that is no longer there.
 """
 
 from __future__ import annotations
@@ -71,12 +79,13 @@ import logging
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePath
 
 from sqlalchemy import delete, func, select, update
 
 from app import storage
 from app.database import session_scope
-from app.models import STAGES, AnalysisJob, JobStatus, JobType, User
+from app.models import STAGES, AnalysisJob, Dataset, JobStatus, JobType, User
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +182,16 @@ def _anonymous_owner_id() -> str:
         return str(user.id)
 
 
+def _file_format(filename: str) -> str:
+    """The upload's format, as its Dataset row records it: the lower-case suffix.
+
+    The worker decides whether a format is supported, not this path, so a queued
+    upload can arrive with any extension (and fails the job later). Its dataset
+    row records what actually came in rather than refusing the file here.
+    """
+    return PurePath(str(filename)).suffix.lower().lstrip(".") or "unknown"
+
+
 def _enqueue(job_id: str) -> None:
     """Publish the task for an already-committed row."""
     # Imported here, not at module scope: app.tasks builds the Celery app, and
@@ -183,17 +202,18 @@ def _enqueue(job_id: str) -> None:
     run_analysis.delay(job_id)
 
 
-def _discard_unpublished(job_id: str, upload_uri: str) -> AnalysisJob | None:
+def _discard_unpublished(job_id: str, upload_uri: str, dataset_id: str) -> AnalysisJob | None:
     """Undo an accepted job whose publish failed.
 
     The delete is conditional on the row still being ``queued``: a publish can
     report an error (a dropped connection) after the message actually reached
     the broker, and in that case a worker has set ``processing`` and is the one
     that must finish. Such a row is returned so the request can still answer
-    202; a row that is still queued is deleted, then its upload is removed.
+    202; a row that is still queued is deleted with the dataset it named, then
+    its upload is removed.
 
-    The row goes before the file: a worker that picks the message up now finds
-    no row, ``claim`` raises ``LookupError`` and the task drops without ever
+    The rows go before the file: a worker that picks the message up now finds
+    no job, ``claim`` raises ``LookupError`` and the task drops without ever
     reading the upload.
     """
     with session_scope() as session:
@@ -208,6 +228,13 @@ def _discard_unpublished(job_id: str, upload_uri: str) -> AnalysisJob | None:
                 return None
             session.expunge(job)
             return job
+        # Nothing was accepted, so the dataset row goes too: an upload with no
+        # job would be an orphan only retention could find.
+        session.execute(
+            delete(Dataset)
+            .where(Dataset.id == str(dataset_id))
+            .execution_options(synchronize_session=False)
+        )
 
     try:
         storage.delete_object(upload_uri)
@@ -222,21 +249,34 @@ def _discard_unpublished(job_id: str, upload_uri: str) -> AnalysisJob | None:
 
 
 def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) -> AnalysisJob:
-    """Store the upload, create the job row, and publish it to the worker.
+    """Store the upload, create the dataset and job rows, and publish the job.
 
-    The order matters: the upload and the row are committed before the task is
+    The order matters: the upload and both rows are committed before the task is
     published, because a worker can pick the task up the instant it is queued
-    and must find a row (and a file) that already exist.
+    and must find a job whose dataset names a file that already exists.
     """
     owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
+    dataset_id = str(uuid.uuid4())
 
     upload_uri = storage.storage_uri_for_upload(filename, owner_id, job_id)
     storage.write_dataset_file(upload_uri, raw, len(raw))
 
+    dataset = Dataset(
+        id=dataset_id,
+        owner_id=owner_id,
+        # Until Phase 7 names uploads, the filename the user chose is the name.
+        name=filename,
+        original_filename=filename,
+        file_format=_file_format(filename),
+        storage_uri=upload_uri,
+        size_bytes=len(raw),
+        metadata_={"column_overrides": column_overrides},
+    )
     job = AnalysisJob(
         id=job_id,
         owner_id=owner_id,
+        dataset_id=dataset_id,
         job_type=JobType.ANALYZE,
         status=JobStatus.QUEUED,
         progress=0,
@@ -247,7 +287,10 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
             "upload_uri": upload_uri,
         },
     )
+    # One commit for both rows: a job never names a dataset that does not exist,
+    # and a dataset never outlives a job that was never accepted.
     with session_scope() as session:
+        session.add(dataset)
         session.add(job)
 
     try:
@@ -256,7 +299,7 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
         # Without this the committed row would stay queued forever: the client
         # gets an error and never sees an id, and no worker ever claims it.
         logger.warning("could not publish analysis job %s; discarding it", job_id, exc_info=True)
-        running = _discard_unpublished(job_id, upload_uri)
+        running = _discard_unpublished(job_id, upload_uri, dataset_id)
         if running is not None:
             return running
         raise QueueUnavailable(
@@ -415,6 +458,20 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def _mark_dataset_deleted(session, dataset_id: str | None, when: datetime) -> None:
+    """Note on the upload's dataset that its stored file is gone.
+
+    ``storage_uri`` stays as the record of what was stored (the column is NOT
+    NULL), so ``deleted_at`` is what tells a later reader the file no longer
+    exists rather than leaving a row that promises a readable upload.
+    """
+    if not dataset_id:
+        return
+    dataset = session.get(Dataset, str(dataset_id))
+    if dataset is not None and dataset.deleted_at is None:
+        dataset.deleted_at = when
+
+
 def _delete_objects(objects: list[tuple[str, str]]) -> int:
     """Best-effort removal of stored objects, returning how many were deleted.
 
@@ -444,7 +501,8 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
     Each row is failed with a conditional ``UPDATE ... WHERE status = <status
     read>``, so a worker that claims the job between the read and the write is
     not failed after the fact. An upload is removed only for a row this sweep
-    actually failed; a delete that races another sweep is harmless (deleting a
+    actually failed, and the dataset row that named it is marked deleted in the
+    same write; a delete that races another sweep is harmless (deleting a
     missing object is a no-op).
 
     Returns ``{"failed": [job ids], "uploads_removed": n}`` so the task (and a
@@ -494,6 +552,7 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
             failed.append(str(job.id))
             upload_uri = dict(job.config or {}).get("upload_uri")
             if upload_uri:
+                _mark_dataset_deleted(session, job.dataset_id, now)
                 uploads.append((str(job.id), upload_uri))
 
     removed = _delete_objects(uploads)
@@ -529,7 +588,9 @@ def prune_finished_jobs(now: datetime | None = None) -> dict:
 
     The clock is ``completed_at`` (``updated_at`` if a row somehow has none).
     Queued and processing rows are left alone: they still need their upload, and
-    ``sweep_stale_jobs`` owns rows that stopped moving.
+    ``sweep_stale_jobs`` owns rows that stopped moving. The dataset row that
+    named the upload is marked deleted in the same write, since its file is the
+    thing being removed.
 
     Returns ``{"pruned": [job ids], "objects_removed": n}``.
     """
@@ -555,6 +616,7 @@ def prune_finished_jobs(now: datetime | None = None) -> dict:
             pruned.append(str(job.id))
             job.config = config
             if upload_uri:
+                _mark_dataset_deleted(session, job.dataset_id, now)
                 objects.append((str(job.id), upload_uri))
             if reference:
                 job.result_reference = None

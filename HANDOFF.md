@@ -577,7 +577,7 @@ unknown id, one shared anonymous owner, inline still the default, the two
 publish-failure cases, the stale-job sweep, retention, and the three reviews
 below (a late message dropped after the sweep, a published job waiting behind a
 busy queue not swept, finished objects pruned). Frontend suite: 453 passed,
-including four tests for the 202/poll path. Full backend suite: 527 passed.
+including four tests for the 202/poll path. Full backend suite: 527 passed (532 after the dataset-row work).
 
 ##### Phase 4 review — a failed publish no longer strands a job
 `enqueue_analysis` commits the upload and a `queued` row *before* publishing,
@@ -729,27 +729,56 @@ accumulate, while the sweep runs every five minutes over the small in-flight
 set. Queued and processing rows are never touched; they still need their upload
 and the sweep owns rows that stopped moving.
 
+##### Phase 4 — every upload has a dataset row
+`enqueue_analysis` stored the file and wrote only the job row, leaving `Dataset`
+empty: the only record of an uploaded file was `config["upload_uri"]` buried in
+a job, so nothing could list or own an upload.
+
+The accepted upload now gets a `Dataset` row in the same commit as the job:
+- `owner_id` (the same anonymous owner until Phase 7), `name` and
+  `original_filename` (the filename the user sent), `file_format` (the
+  lower-case extension — the worker, not this path, decides whether a format is
+  supported, so an unsupported `.txt` is still recorded and fails its job
+  later), `storage_uri` (the file the worker reads), `size_bytes`, and
+  `metadata_["column_overrides"]`. `row_count`/`column_count` stay 0: the queue
+  does not parse the file, and the worker does not report the shape back to this
+  row yet.
+- `AnalysisJob.dataset_id` points at it. Both rows go in one commit, so a queued
+  job never names a dataset that does not exist.
+- A publish the broker refuses deletes the dataset row with the job, before the
+  file: nothing was accepted, and an upload with no job would be an orphan only
+  retention could ever find.
+- When the upload's file is deleted — by the stale sweep, or by retention after a
+  finished job — the dataset's `deleted_at` is stamped in the same write.
+  `storage_uri` stays (the column is NOT NULL) as the record of what was stored,
+  so `deleted_at` is the signal that the file is gone.
+
+Tests: `tests/test_jobs.py` covers the row's fields and file reference, the
+unsupported-format upload, the refused publish, and both deletion paths —
+**30 job tests**, full backend suite **532 passed**.
+
 Not in this phase: cancelling or retrying a job, an owner check on the poll
 endpoint (job ids are uuid4 and unguessable, the same access model as share
 tokens), and moving `compare` / `analyze-combined` / `analyze-joined` / exports
 onto job rows.
 
 #### Next move
-1. Dataset uploads: `enqueue_analysis` already writes the file and knows the
-   owner, so recording a `Dataset` row — and deleting the upload object when a
-   job is cancelled or expires — is the remaining piece of the model.
-2. Phase 4 remainder: cancellation and retry, then move the other analysis
-   pipelines onto job rows. Finished rows themselves are still never deleted;
-   deleting old rows (not just their objects) is a later policy.
-3. Auth (Phase 7) owns `User.password_hash`; until then share links created
-   without an account have a null `owner_id`, and the poll endpoint has no owner
-   check.
+1. Phase 4 remainder: cancellation and retry — a cancel should delete the upload
+   and mark its dataset deleted the way the sweep does — then move the other
+   analysis pipelines onto job rows: `compare`, `analyze-combined`,
+   `analyze-joined` and the exports still run without one. Finished rows
+   themselves are still never deleted; deleting old rows (not just their
+   objects) is a later policy.
+2. Auth (Phase 7) owns `User.password_hash` and should replace the anonymous
+   owner on datasets and jobs; until then share links created without an account
+   have a null `owner_id`, and the poll endpoint has no owner check.
 
 ### Relevant files
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
 - `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the
-  upload, inserting the row, discarding a job the broker refused, recording a
+  upload with the `Dataset` row that names it, inserting both rows, discarding a
+  job (and dataset) the broker refused, recording a
   successful publish in the row's config, the worker-side claim/complete/fail
   helpers (`claim` accepts only a queued row), `sweep_stale_jobs` (fail
   abandoned rows and delete their uploads), `prune_finished_jobs` (delete a
