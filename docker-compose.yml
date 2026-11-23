@@ -62,10 +62,17 @@ services:
     # policy under memory pressure silently drops queued jobs, which looks like
     # a lost analysis rather than an error. Failing a write is the honest
     # behaviour for a queue.
-    command: redis-server --appendonly no --maxmemory 256mb --maxmemory-policy noeviction
+    #
+    # appendonly yes + a volume, for the same reason: a job the API accepted is
+    # a promise. Without the journal and somewhere to keep it, a broker restart
+    # or a recreated container drops every queued analysis with no record that
+    # it was ever accepted.
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
     ports:
       # Redis has no password here, so it stays on the loopback interface too.
       - "127.0.0.1:${DATALENS_REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -108,22 +115,28 @@ services:
       # Share links persist in PostgreSQL plus object storage in this stack.
       DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
       DATALENS_DATA_DIR: /app/data
-      # app/main.py defaults to <app package>/static (i.e. /app/app/static here),
-      # which is not where the frontend volume is mounted. Point it at the mount.
-      DATALENS_STATIC_DIR: /app/static
-      DATALENS_RUN_MODE: api
+      # Serve the build the image already carries. `npm run build:static` copies
+      # frontend/dist into the committed app/static, and COPY app/ copies that
+      # into the image. frontend/dist itself is gitignored and .dockerignore'd,
+      # so mounting it here handed the container an empty directory (a fresh
+      # clone has none; docker creates it) and every page a 404. Rebuild the
+      # image after a frontend change; uncomment the bind mount only to iterate
+      # without a rebuild.
+      DATALENS_STATIC_DIR: /app/app/static
     ports:
       - "${DATALENS_API_PORT:-8000}:8000"
     volumes:
-      # The built frontend dist is mounted in so the API can serve it without
-      # rebuilding the API image when the frontend changes in dev.
-      - ./frontend/dist:/app/static:ro
       # Share payloads (and other objects) survive container recreation.
       - api_data:/app/data
+      # - ./app/static:/app/app/static:ro
 
   worker:
     <<: *image
     restart: unless-stopped
+    # Compose's 10s default stop timeout SIGKILLs a worker in the middle of an
+    # analysis, and a task killed without Celery's warm shutdown is not handed
+    # back to the queue. Give it time to finish or requeue.
+    stop_grace_period: 60s
     depends_on:
       db:
         condition: service_healthy
@@ -139,7 +152,6 @@ services:
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
       DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
       DATALENS_DATA_DIR: /app/data
-      DATALENS_RUN_MODE: worker
       # Local development keeps concurrency low. Cloud deployments override this.
       CELERY_WORKER_CONCURRENCY: "${CELERY_WORKER_CONCURRENCY:-2}"
       CELERY_TASK_TIME_LIMIT: "${CELERY_TASK_TIME_LIMIT:-3600}"
@@ -153,3 +165,4 @@ services:
 volumes:
   db_data:
   api_data:
+  redis_data:

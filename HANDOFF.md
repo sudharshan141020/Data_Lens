@@ -466,23 +466,93 @@ validates the Compose file, including the new dependency conditions and
 `DATALENS_STATIC_DIR`. Still not verifiable here: an actual `docker compose
 build/up` (no Docker daemon) and a real PostgreSQL server.
 
+#### Phase 1 review (2026-11-23) — defects found and measures taken
+Reviewed the Docker foundation as built (commit `e9d80b5` plus the later
+cleanup), not as its commit message described it. No analytics code was
+involved; every finding was in the container/queue foundation.
+
+Security
+- **The image's worker could never have talked to Redis.** The image installs
+  `requirements.txt` only, which asked for plain `celery>=5.3`; the redis client
+  was declared in `requirements-dev.txt`, i.e. present locally and in CI and
+  absent from the deployed worker. kombu's Redis transport raises
+  `ImportError('Missing redis library (pip install redis)')` on the first
+  connection, so the worker container would have started, picked up a task and
+  failed every one of them. `requirements.txt` now asks for `celery[redis]`
+  (the documented install form) and the duplicate dev line is gone.
+- **No authentication on the API is unchanged and still deliberate**: it is
+  Phase 7's job, and the app is currently a public stateless demo. It is
+  recorded here rather than "fixed", because adding accounts now would change
+  the product's "nothing is stored" promise rather than close a bug.
+- **Compose published the API on all interfaces** (`${DATALENS_API_PORT}:8000`).
+  That is intentional for a UI you open in a browser; the database and Redis are
+  the ones that must stay on loopback, and they do (Phase 2/3 review).
+
+Working
+- **The Compose stack served nothing but 404s.** `api` mounted
+  `./frontend/dist` at `/app/static` and set `DATALENS_STATIC_DIR=/app/static`.
+  But this project's build writes `frontend/dist` only transiently and copies it
+  into the committed `app/static` (`frontend/scripts/copy-static.mjs`), and
+  `frontend/dist` is both gitignored and `.dockerignore`d — a fresh clone has no
+  such directory, so docker created an empty one and every page 404'd. The
+  committed build is already in the image at `/app/app/static` via `COPY app/`;
+  compose now points there and the host mount is gone (kept as a commented
+  override for frontend iteration). This also removes the root-owned-empty-dir
+  failure mode of mounting a path that does not exist.
+- **Accepted jobs were lost on a broker restart.** Redis ran
+  `--appendonly no` with no volume, so a restart (or `docker compose down`)
+  dropped every queued analysis silently. Now `appendonly yes` with a
+  `redis_data` volume, for the same reason the eviction policy is `noeviction`:
+  a queue that fails loudly is better than one that forgets.
+- **A worker was SIGKILLed 10 seconds into shutdown.** Compose's default stop
+  timeout cut Celery off mid-analysis, and a task killed without warm shutdown
+  is never handed back to the queue. `stop_grace_period: 60s` gives it time to
+  finish or requeue.
+- **`DATALENS_RUN_MODE` was set on both services and read by no code.** The
+  API/worker split is the container command, not an environment variable;
+  removed rather than left as a knob implying behaviour it does not have.
+- **`python -m app.migrate init --verbose` was accepted and ignored**, although
+  its help text promised "Log SQL". It now turns on engine echo before
+  `create_all()`, verified by running it against SQLite and seeing the
+  `CREATE TABLE` statements.
+- **The `_read_upload` "buffers the whole file first" note in this file was
+  stale.** The function already reads in chunks and raises as soon as the total
+  passes the cap. Corrected rather than "fixed" again; the remaining truth is
+  that Starlette spools the multipart body to disk first, so the cap bounds RAM.
+
+Checks after the fixes: `docker compose config -q` validates the new static dir,
+the `redis_data` volume, `stop_grace_period` and the removed `RUN_MODE`;
+`python -m app.migrate init --verbose` against SQLite prints the DDL; the full
+pytest suite still passes. The image itself still cannot be built in this
+sandbox (no Docker daemon), so a new CI job — `Container image builds and runs`
+— now builds it on every push and asserts, inside the container, that
+`app.main`, `app.worker`, `app.migrate` and the `redis` client import, that
+`/app/app/static/index.html` exists, that `/app/data` is writable, and that the
+process is not uid 0. That job is the standing answer to "Docker is unverified
+here"; it has not been executed from this workspace either.
+
 #### Next move
 1. Phase 4: move `/api/analyze` execution onto Celery jobs (`AnalysisJob` rows +
    `app/worker.py`), with the API returning a job id and the UI polling status.
 2. Add the dataset upload path that writes bytes through `app/storage.py` and
-   records `Dataset` rows (the `_read_upload` buffering concern noted below).
+   records `Dataset` rows.
 3. Auth (Phase 7) owns `User.password_hash`; until then `owner_id` is null for
    share links created without an account.
 
 ### Relevant files
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
-- `app/main.py`: upload path `_read_upload` still buffers entire file before
-  refusing (real, noted concern for later large-file/object-storage work, not the
-  reported bypass).
+- `app/main.py`: `_read_upload` already reads in chunks and raises as soon as a
+  chunk takes the total past the cap, so an oversized upload is refused after at
+  most one chunk past the limit. (The earlier "buffers the whole file first"
+  note here was stale; corrected during the Phase 1 review. Starlette still
+  spools the multipart body to disk before the endpoint runs, so the cap bounds
+  RAM, not disk — real streaming belongs with the object-storage upload path.)
 - `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.env.example`: Phase 2
-  (committed `e9d80b5`) plus the Phase 2 review cleanup (trimmed Dockerfile
-  comment, removed `frontend/Dockerfile`, removed worker static-volume).
+  (committed `e9d80b5`), the Phase 2 review cleanup (trimmed Dockerfile comment,
+  removed `frontend/Dockerfile`, removed worker static-volume), and the Phase 1
+  review fixes (static dir served from the image, `celery[redis]`, durable
+  broker, worker stop grace period).
 - `app/database.py`: SQLAlchemy engine/session/base + `DATALENS_DB_URL` assembler
   + lazy engine + `session_scope` + `reset_engine` for tests (committed, Phase 3
   ready).
@@ -516,9 +586,11 @@ build/up` (no Docker daemon) and a real PostgreSQL server.
   with `python3 -m venv venv && venv/bin/pip install -q -r requirements-dev.txt`
   and frontend `npm ci`.
 - Docker unavailable here: `docker compose build` fails with
-  `permission denied ... docker.sock`. Compose correctness is being verified by
-  file structure + local Python imports + existing tests, not by an actual
-  `docker compose up`.
+  `permission denied ... docker.sock`. Compose correctness is verified by
+  `docker compose config -q`, file structure, local Python imports and the
+  existing tests, not by an actual `docker compose up`. CI's
+  `Container image builds and runs (Docker)` job covers the build and an
+  in-container smoke test on every push.
 - Uvicorn was started on 0.0.0.0:3000 during the body-cap reproduction and killed
   after; `.logs/server.pid` / `.logs/server.log` are untracked scratch.
 - Exact live-curl evidence to keep:

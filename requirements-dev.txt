@@ -2,5 +2,3 @@
 pytest>=8.0
 hypothesis>=6.100
 httpx2>=2.0
-# Used by the Celery worker and by tests that touch the queue / DB layer.
-redis>=5.0

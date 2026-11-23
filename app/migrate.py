@@ -23,12 +23,17 @@ from __future__ import annotations
 import argparse
 import sys
 
-from app.database import create_all, redacted_db_url
+from app.database import create_all, get_engine, redacted_db_url
 
 
 def init(verbose: bool = False) -> int:
     """Create all tables defined in ``app.models``. Safe to run more than once."""
     print(f"Database: {redacted_db_url()}", file=sys.stderr)
+    if verbose:
+        # The flag's help text promised SQL logging and the flag did nothing
+        # with it. echo is read when a statement runs, so it has to be set
+        # before create_all().
+        get_engine().echo = True
     create_all()
     print("Database schema created.", file=sys.stderr)
     return 0
