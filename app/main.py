@@ -6,11 +6,12 @@ import pandas as pd
 import os
 from pathlib import Path
 import json
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from app import datasets
 from app import jobs
 from app import rate_limit
 from app.body_limit import BodySizeLimitMiddleware
@@ -989,6 +990,28 @@ class CompareResponse(BaseModel):
     diff: dict
 
 
+class DatasetStateResponse(BaseModel):
+    """One uploaded dataset (GET /api/datasets and /api/datasets/{id}).
+
+    Metadata only: the file itself lives in object storage and is read by the
+    worker. ``deleted_at`` is set once the stored file has been removed (the
+    stale sweep, or retention), which is why such a row is no longer listed.
+    """
+    dataset_id: str
+    name: str
+    original_filename: str
+    file_format: str
+    size_bytes: int
+    row_count: int
+    column_count: int
+    created_at: Optional[str] = None
+    deleted_at: Optional[str] = None
+
+
+class DatasetListResponse(BaseModel):
+    datasets: list[DatasetStateResponse]
+
+
 class JobStateResponse(BaseModel):
     """One poll of a queued analysis (GET /api/jobs/{job_id})."""
     job_id: str
@@ -1198,6 +1221,25 @@ def get_analysis_job(job_id: str):
     if job is None:
         raise HTTPException(404, "No such analysis job.")
     return _validated_response(JobStateResponse, jobs.job_state(job))
+
+
+@app.get("/api/datasets", response_model=DatasetListResponse)
+def list_uploaded_datasets(limit: int = Query(datasets.DEFAULT_LIST_LIMIT, ge=1, le=datasets.MAX_LIST_LIMIT)):
+    """The uploads recorded by queued analyses, newest first.
+
+    Only datasets whose stored file still exists are listed. Until Phase 7
+    authentication these are all one anonymous owner's uploads.
+    """
+    return _validated_response(DatasetListResponse, {"datasets": datasets.list_datasets(limit)})
+
+
+@app.get("/api/datasets/{dataset_id}", response_model=DatasetStateResponse)
+def get_uploaded_dataset(dataset_id: str):
+    """One upload by id, including one whose file retention has removed."""
+    dataset = datasets.get_dataset(dataset_id)
+    if dataset is None:
+        raise HTTPException(404, "No such dataset.")
+    return _validated_response(DatasetStateResponse, dataset)
 
 
 @app.get("/api/health", response_model=HealthResponse)

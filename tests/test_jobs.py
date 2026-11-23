@@ -195,6 +195,72 @@ def test_the_dataset_row_records_the_format_without_deciding_it(queued):
         assert dataset.size_bytes == len(body)
 
 
+def test_the_datasets_endpoint_lists_uploads_newest_first(queued):
+    client = TestClient(app)
+    _post(client)
+    job_id = _post(client, name="second.csv").json()["job_id"]
+    with session_scope() as session:
+        expected = session.get(AnalysisJob, job_id).dataset_id
+
+    listed = client.get("/api/datasets").json()["datasets"]
+
+    assert [d["name"] for d in listed] == ["second.csv", "d.csv"]
+    assert listed[0]["dataset_id"] == expected
+    assert listed[0]["original_filename"] == "second.csv"
+    assert listed[0]["file_format"] == "csv"
+    assert listed[0]["size_bytes"] == len(CSV)
+    assert listed[0]["deleted_at"] is None
+    # The stored URI names a path in the data directory; it stays internal.
+    assert "storage_uri" not in listed[0]
+
+
+def test_the_dataset_list_takes_a_bounded_limit(queued):
+    client = TestClient(app)
+    for name in ("a.csv", "b.csv", "c.csv"):
+        _post(client, name=name)
+
+    assert len(client.get("/api/datasets", params={"limit": 2}).json()["datasets"]) == 2
+    # Out-of-range values are refused rather than silently clamped.
+    assert client.get("/api/datasets", params={"limit": 0}).status_code == 422
+    assert client.get("/api/datasets", params={"limit": 10_000}).status_code == 422
+
+
+def test_an_uploaded_dataset_can_be_fetched_by_id(queued):
+    client = TestClient(app)
+    job_id = _post(client).json()["job_id"]
+    with session_scope() as session:
+        dataset_id = session.get(AnalysisJob, job_id).dataset_id
+
+    body = client.get(f"/api/datasets/{dataset_id}").json()
+
+    assert body["dataset_id"] == dataset_id
+    assert body["name"] == "d.csv"
+    assert body["row_count"] == 0 and body["column_count"] == 0
+    assert body["created_at"] and body["deleted_at"] is None
+
+    missing = client.get(f"/api/datasets/{uuid.uuid4()}")
+    assert missing.status_code == 404
+    assert "No such dataset" in missing.json()["detail"]
+
+
+def test_a_pruned_upload_is_hidden_from_the_list_but_still_fetchable(queued):
+    client = TestClient(app)
+    job_id = _post(client).json()["job_id"]
+    with session_scope() as session:
+        dataset_id = session.get(AnalysisJob, job_id).dataset_id
+
+    _backdate(job_id)
+    assert jobs.prune_finished_jobs()["pruned"] == [job_id]
+
+    # Its file is gone, so it is not offered as a usable upload...
+    assert client.get("/api/datasets").json()["datasets"] == []
+    # ...but an id the client already knows says the upload expired, rather than
+    # answering 404 as if it had never existed.
+    expired = client.get(f"/api/datasets/{dataset_id}").json()
+    assert expired["dataset_id"] == dataset_id
+    assert expired["deleted_at"] is not None
+
+
 def test_a_failed_publish_takes_its_dataset_row_with_it(queued, monkeypatch):
     def broker_down(job_id):
         raise RuntimeError("redis://broker is refusing connections")

@@ -753,9 +753,24 @@ The accepted upload now gets a `Dataset` row in the same commit as the job:
   `storage_uri` stays (the column is NOT NULL) as the record of what was stored,
   so `deleted_at` is the signal that the file is gone.
 
+The rows are readable over HTTP (`app/datasets.py`, metadata only — the storage
+URI stays internal):
+- `GET /api/datasets?limit=50` lists the live uploads newest first. A pruned
+  row is left out, because its file is gone. `limit` is documented and bounded
+  (1–200); out-of-range values are a 422 rather than a silent clamp.
+- `GET /api/datasets/{dataset_id}` returns one row, including a pruned one, so
+  an id the client already knows reports `deleted_at` instead of a misleading
+  404. An id that names no row is a 404.
+
+Until Phase 7 authentication all rows belong to the anonymous owner, so there is
+no owner filter yet; the endpoints get one with real accounts. `row_count` and
+`column_count` stay 0 for now: the queue does not parse the file and the worker
+never reports the shape back.
+
 Tests: `tests/test_jobs.py` covers the row's fields and file reference, the
-unsupported-format upload, the refused publish, and both deletion paths —
-**30 job tests**, full backend suite **532 passed**.
+unsupported-format upload, the refused publish, both deletion paths, the list
+order and limit, fetch by id, and a pruned upload — **34 job tests**, full
+backend suite **536 passed**.
 
 Not in this phase: cancelling or retrying a job, an owner check on the poll
 endpoint (job ids are uuid4 and unguessable, the same access model as share
@@ -784,6 +799,12 @@ onto job rows.
   abandoned rows and delete their uploads), `prune_finished_jobs` (delete a
   finished job's upload and result after retention), and the polling payload
   (including "completed but the result object is gone").
+- `app/datasets.py` (new): the read side of those dataset rows — `list_datasets`
+  (live rows, newest first, bounded limit) and `get_dataset` (one row, deleted or
+  not), with `dataset_state` shaping the API response.
+- `app/main.py`: also serves `GET /api/datasets` and
+  `GET /api/datasets/{dataset_id}` (declared in `DatasetListResponse` /
+  `DatasetStateResponse`).
 - `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
   inline functions against the stored upload; `sweep_stale_jobs` and
   `prune_finished_jobs`, the thin periodic wrappers around the matching `jobs`
