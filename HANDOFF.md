@@ -569,13 +569,41 @@ Deliberate choices:
 - docker compose sets the mode to `celery`; a deploy without a worker (Render)
   keeps the default and behaves exactly as before.
 
-Verified: `tests/test_jobs.py` (8 tests) exercises the whole path with Celery
+Verified: `tests/test_jobs.py` (10 tests) exercises the whole path with Celery
 eager mode (no broker needed) — 202 + job id + `Location`, poll to `completed`,
 result reference readable by SHA-256, the stored upload byte-identical to what
 was posted, a rejected file surfacing the inline 400 message, a 404 for an
-unknown id, one shared anonymous owner, and inline still the default. Frontend
-suite: 453 passed, including four tests for the 202/poll path. Full backend
-suite: 510 passed.
+unknown id, one shared anonymous owner, inline still the default, and the two
+publish-failure cases below. Frontend suite: 453 passed, including four tests
+for the 202/poll path. Full backend suite: 512 passed.
+
+##### Phase 4 review — a failed publish no longer strands a job
+`enqueue_analysis` commits the upload and a `queued` row *before* publishing,
+which is required (a worker can take the message instantly and must find both
+already there). But when the publish failed — broker down, Redis refusing a
+write, a dropped connection — the exception escaped as a 500 while the row
+stayed `queued` and the upload stayed in storage. The client had no job id to
+poll and no worker would ever claim the row, so every broker hiccup permanently
+stranded a job and leaked its file.
+
+A publish failure now:
+- discards the row with a **conditional `DELETE ... WHERE status = 'queued'`**,
+  removes the stored upload, and raises `QueueUnavailable`, which `/api/analyze`
+  answers as **503** with `Retry-After: 5` and a user-safe message. Nothing was
+  accepted, so the client can retry the same upload without creating a
+  duplicate job. The broker's error text stays in the log.
+- keeps the row and still answers **202** when a worker already claimed it
+  (`processing`). A publish can report an error *after* the message reached the
+  broker; deleting then would throw away work in progress, so the row is
+  returned as accepted and the client polls it normally.
+- deletes the row first and the object second. A worker that picks the message
+  up in that window finds no row, `claim` raises `LookupError`, and the task
+  drops without reading a file that is being removed.
+
+Still uncovered, and deliberately left to the retention/reconciliation work in
+"Next move": an API process killed between the row commit and the publish. No
+code can run in that window, so the residue has to be found by a sweep rather
+than prevented.
 
 Not in this phase: cancelling or retrying a job, cleaning up stored uploads and
 results (no retention job yet), an owner check on the poll endpoint (job ids are
@@ -596,8 +624,9 @@ uuid4 and unguessable, the same access model as share tokens), and moving
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
 - `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the
-  upload, inserting the row, the worker-side claim/complete/fail helpers, and the
-  polling payload (including "completed but the result object is gone").
+  upload, inserting the row, discarding a job the broker refused, the
+  worker-side claim/complete/fail helpers, and the polling payload (including
+  "completed but the result object is gone").
 - `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
   inline functions against the stored upload. No analysis logic lives here.
 - `tests/test_jobs.py` (new): the queued contract and the job rows, using Celery

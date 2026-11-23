@@ -151,6 +151,51 @@ def test_every_queued_job_shares_the_one_anonymous_owner(queued):
 
 
 # ---------------------------------------------------------------------------
+# a publish failure does not leave a job queued forever
+# ---------------------------------------------------------------------------
+def test_a_failed_publish_discards_the_row_and_the_upload(queued, monkeypatch):
+    def broker_down(job_id):
+        raise RuntimeError("redis://broker is refusing connections")
+
+    monkeypatch.setattr(jobs, "_enqueue", broker_down)
+    resp = _post(TestClient(app))
+
+    # 503, not 500: the queue is the problem, and the same upload can be retried.
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "5"
+    detail = resp.json()["detail"]
+    assert "not accepted" in detail
+    # The infrastructure detail stays in the log, not in a response.
+    assert "redis://" not in detail
+
+    # Nothing is left queued for a worker that will never receive it, and the
+    # bytes the request stored are gone too.
+    with session_scope() as session:
+        assert session.query(AnalysisJob).count() == 0
+    assert [p for p in (queued / "data").rglob("*") if p.is_file()] == []
+
+
+def test_a_publish_error_after_a_worker_claimed_the_job_still_answers_202(queued, monkeypatch):
+    """A dropped connection can report failure after the message was delivered.
+
+    The row is then `processing`, so it must be kept: deleting it would throw
+    away the analysis a worker is already running.
+    """
+    def delivered_but_errored(job_id):
+        jobs.claim(job_id)
+        raise RuntimeError("connection reset after the message was stored")
+
+    monkeypatch.setattr(jobs, "_enqueue", delivered_but_errored)
+    resp = _post(TestClient(app))
+
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["status"] == JobStatus.PROCESSING
+    with session_scope() as session:
+        assert session.get(AnalysisJob, body["job_id"]) is not None
+
+
+# ---------------------------------------------------------------------------
 # the default path is unchanged
 # ---------------------------------------------------------------------------
 def test_inline_is_the_default_so_nothing_changes_without_opting_in(client, monkeypatch):

@@ -20,6 +20,15 @@ the worker are separate processes, so the database is the only place both can
 see; the result backend also expires its entries and carries no progress or
 stage to report.
 
+Publishing can fail — the broker is down, Redis refuses a write, the connection
+drops. A row committed but never published would sit ``queued`` forever: no
+worker will pick it up and the client never received its id. So a publish error
+discards the row (only while it is still ``queued``) and its stored upload, and
+raises ``QueueUnavailable``, which ``/api/analyze`` answers as a 503: nothing was
+accepted, so retrying is safe. If a worker already claimed the row before the
+error surfaced, the publish did land; the job is returned as accepted instead of
+throwing work in progress away.
+
 ``AnalysisJob.owner_id`` is NOT NULL (the model was written before anonymous
 use was considered) and authentication is Phase 7. Until then every queued job
 is owned by one well-known local account whose password hash can never verify,
@@ -38,7 +47,7 @@ import os
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app import storage
 from app.database import session_scope
@@ -57,6 +66,16 @@ ANONYMOUS_EMAIL = "anonymous@datalens.local"
 _ANONYMOUS_PASSWORD_HASH = "!anonymous-no-login"
 
 RESULT_NAMESPACE = "results"
+
+
+class QueueUnavailable(RuntimeError):
+    """The job could not be handed to the queue; nothing was accepted.
+
+    Raised after the row and the upload have been removed again, so the caller
+    can answer 503 and the client can retry without leaving a stranded job or an
+    orphaned file behind.
+    """
+
 
 # What the client is told to wait between polls. One second is enough to feel
 # live without turning polling into a load source.
@@ -101,6 +120,44 @@ def _enqueue(job_id: str) -> None:
     run_analysis.delay(job_id)
 
 
+def _discard_unpublished(job_id: str, upload_uri: str) -> AnalysisJob | None:
+    """Undo an accepted job whose publish failed.
+
+    The delete is conditional on the row still being ``queued``: a publish can
+    report an error (a dropped connection) after the message actually reached
+    the broker, and in that case a worker has set ``processing`` and is the one
+    that must finish. Such a row is returned so the request can still answer
+    202; a row that is still queued is deleted, then its upload is removed.
+
+    The row goes before the file: a worker that picks the message up now finds
+    no row, ``claim`` raises ``LookupError`` and the task drops without ever
+    reading the upload.
+    """
+    with session_scope() as session:
+        removed = session.execute(
+            delete(AnalysisJob)
+            .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.QUEUED)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if not removed:
+            job = session.get(AnalysisJob, str(job_id))
+            if job is None:
+                return None
+            session.expunge(job)
+            return job
+
+    try:
+        storage.delete_object(upload_uri)
+    except Exception:  # noqa: BLE001 - the job is already gone; a stray file is not a 500
+        logger.warning(
+            "could not remove the upload %s for unpublishable job %s",
+            upload_uri,
+            job_id,
+            exc_info=True,
+        )
+    return None
+
+
 def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) -> AnalysisJob:
     """Store the upload, create the job row, and publish it to the worker.
 
@@ -130,7 +187,18 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
     with session_scope() as session:
         session.add(job)
 
-    _enqueue(job_id)
+    try:
+        _enqueue(job_id)
+    except Exception as exc:  # noqa: BLE001 - every publish failure means the same thing here
+        # Without this the committed row would stay queued forever: the client
+        # gets an error and never sees an id, and no worker ever claims it.
+        logger.warning("could not publish analysis job %s; discarding it", job_id, exc_info=True)
+        running = _discard_unpublished(job_id, upload_uri)
+        if running is not None:
+            return running
+        raise QueueUnavailable(
+            "The analysis queue is unavailable, so the upload was not accepted. Please try again."
+        ) from exc
     return job
 
 

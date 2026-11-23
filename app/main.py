@@ -1038,9 +1038,15 @@ async def analyze(file: UploadFile = File(...), column_overrides: str = Form(Non
         # before the task is published, so a worker that starts the instant the
         # task is queued cannot race a row that does not exist yet. The request
         # only says where to watch; the analysis itself runs in the worker.
-        job = await run_in_threadpool(
-            jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides
-        )
+        try:
+            job = await run_in_threadpool(
+                jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides
+            )
+        except jobs.QueueUnavailable as exc:
+            # The row and the upload were removed again, so nothing was accepted
+            # and a retry cannot duplicate a job. 503 rather than 500 says the
+            # failure is the queue, not this upload.
+            raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
         return SafeJSONResponse(
             jobs.job_state(job),
             status_code=202,
