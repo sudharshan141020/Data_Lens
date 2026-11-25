@@ -108,9 +108,10 @@ services:
     environment:
       <<: *db-env
       DATALENS_REDIS_URL: redis://redis:6379/0
-      # Not read yet: authentication (Phase 7) is the first consumer, and it
-      # will refuse this placeholder rather than sign with it.
-      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
+      # Master key for the encrypted secret store (app/secrets.py). Compose
+      # refuses to start without it: a placeholder would seal credentials
+      # under a guessable key. Generate one as .env.example shows.
+      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:?set DATALENS_SECRET_KEY to a 32-byte base64 secret}
       DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
       # Share links persist in PostgreSQL plus object storage in this stack.
@@ -152,7 +153,7 @@ services:
     environment:
       <<: *db-env
       DATALENS_REDIS_URL: redis://redis:6379/0
-      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:-change-me-in-production}
+      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:?set DATALENS_SECRET_KEY to a 32-byte base64 secret}
       DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
       DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
       DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}

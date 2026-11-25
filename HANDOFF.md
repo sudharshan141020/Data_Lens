@@ -829,6 +829,43 @@ sweep and retention of a multi-input job, unused export rows). Full backend
 suite **545 passed**; frontend suite **453 passed**; `app/static` rebuilt from
 the updated `frontend/src/api.js`.
 
+##### Secrets — a validated master key and an encrypted store
+Nothing in the repository was an API key: credentials came from the environment,
+share revoke tokens and quota keys were stored only as SHA-256 hashes, and
+`DATALENS_SECRET_KEY` was an unused `change-me-in-production` placeholder. The
+remaining gap was that the placeholder was committed twice and nothing validated
+it, so the first stored credential would have been sealed under a guessable key.
+
+- `app/secrets.py` (new) reads `DATALENS_SECRET_KEY` on every call and refuses
+  an empty, placeholder or too-short value: base64/hex must decode to at least
+  32 bytes, or a passphrase must be at least 32 characters, and HKDF-SHA256
+  derives the 32-byte AES key. Values are sealed with AES-256-GCM under a fresh
+  12-byte nonce; the envelope is `v1.<base64url(nonce||ciphertext||tag)>`.
+- `SecretEntry` (`secret_values`) stores only that envelope. The entry name is
+  authenticated as associated data, so a ciphertext copied to another row does
+  not open. A missing key, tampered value, wrong key or renamed row raises
+  (`SecretKeyError` / `SecretFormatError` / `SecretDecryptionError`) instead of
+  returning None or empty: an expired key must not look like an unset secret.
+- `python -m app.secrets set NAME` reads the value from stdin (no echo on a TTY,
+  never argv), and `list` / `delete` manage rows. No command prints a value.
+- API startup validates the key only when it is set: a deployment that stores no
+  secrets still boots, but a placeholder fails at boot instead of at the first
+  write. `docker-compose.yml` now uses `${DATALENS_SECRET_KEY:?...}` for api and
+  worker, so compose refuses to start without one, and `.env.example` explains
+  how to generate it instead of shipping a placeholder.
+- `cryptography>=42` added to `requirements.txt` (`requirements-dev.txt` already
+  chains it).
+
+Not done deliberately: changing the key makes existing rows unreadable (there is
+no rotation/re-encrypt path yet), and the local-dev PostgreSQL password still
+has a committed default because compose publishes it on 127.0.0.1 only.
+
+Verified: `tests/test_secrets.py` (38 tests: key rejection, deterministic
+derivation, nonce freshness, tamper/wrong-key/context/name binding, store CRUD,
+ciphertext-only rows, table creation). Full backend suite **583 passed**; the CLI
+was exercised end to end (`migrate init` -> `set` from stdin -> `list` -> read
+back -> `delete`).
+
 #### Next move
 1. Phase 4 remainder: cancellation and retry — a cancel should delete every
    stored input and mark each dataset deleted the way the sweep does — then
@@ -838,8 +875,17 @@ the updated `frontend/src/api.js`.
 2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
    owner on datasets and jobs; until then share links created without an account
    have a null `owner_id`, and the poll endpoint has no owner check.
+3. Secret store follow-ups: a key-rotation path that re-seals every row under a
+   new key, and per-owner secret names once authentication gives a secret a user
+   to belong to.
 
 ### Relevant files
+- `app/secrets.py` (new): master-key validation and AES-256-GCM sealing, the
+  `SecretEntry` store helpers, and the `python -m app.secrets` CLI.
+- `app/models.py`: `SecretEntry` (`secret_values`), the ciphertext-only row.
+- `app/main.py`: lifespan startup calls `secrets.validate_configured()`.
+- `docker-compose.yml`, `.env.example`: the master key is required by compose and
+  has no committed default.
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
 - `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the

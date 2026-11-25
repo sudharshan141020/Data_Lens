@@ -6,6 +6,8 @@ import pandas as pd
 import os
 from pathlib import Path
 import json
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
@@ -14,6 +16,7 @@ from pydantic import BaseModel, Field
 from app import datasets
 from app import jobs
 from app import rate_limit
+from app import secrets as secret_store
 from app.models import JobStatus, JobType
 from app.body_limit import BodySizeLimitMiddleware
 from app.column_detector import detect_columns
@@ -108,7 +111,19 @@ class SafeJSONResponse(_StarletteJSONResponse):
         return super().render(_sanitize_json(content))
 
 
-app = FastAPI(title="DataLens", default_response_class=SafeJSONResponse)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Fail at boot on a master key that is set but unusable.
+
+    An unset DATALENS_SECRET_KEY is fine: a deployment that stores no secrets
+    does not need one. A placeholder or too-short key is not -- the first write
+    would otherwise seal a credential under a guessable key.
+    """
+    secret_store.validate_configured()
+    yield
+
+
+app = FastAPI(title="DataLens", default_response_class=SafeJSONResponse, lifespan=_lifespan)
 
 # Refuse an oversized JSON body before any endpoint can parse it. The endpoints'
 # own limits (a share payload's 15MB, a recompute's cell count) are checked after
