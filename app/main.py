@@ -1301,6 +1301,48 @@ def download_job_artifact(job_id: str):
     )
 
 
+@app.post("/api/jobs/{job_id}/cancel", response_model=JobStateResponse)
+def cancel_analysis_job(job_id: str):
+    """Stop a queued or processing job and delete the inputs it was holding.
+
+    The poll then reports ``cancelled``, which the API client already treats as
+    terminal. Only a job that has not finished can be cancelled (409 once it
+    has); its upload is removed and its dataset is marked deleted with it, so
+    the row never promises a file that is no longer there.
+    """
+    try:
+        job = jobs.cancel_job(job_id)
+    except LookupError as exc:
+        raise HTTPException(404, "No such analysis job.") from exc
+    except jobs.JobConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _validated_response(JobStateResponse, jobs.job_state(job))
+
+
+@app.post(
+    "/api/jobs/{job_id}/retry",
+    response_model=JobStateResponse,
+    responses={202: {"description": "Queued again; poll /api/jobs/{job_id}."}},
+)
+def retry_analysis_job(job_id: str):
+    """Queue a failed job again with the upload it still holds.
+
+    Only a failed job can be retried, and only while its upload has not been
+    removed by retention or the stale sweep; either refusal is a 409. A broker
+    that refuses the publish is the same 503 the upload endpoints answer, and
+    the row is put back to failed rather than left queued.
+    """
+    try:
+        job = jobs.retry_job(job_id)
+    except LookupError as exc:
+        raise HTTPException(404, "No such analysis job.") from exc
+    except jobs.JobConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except jobs.QueueUnavailable as exc:
+        raise _queue_unavailable(exc) from exc
+    return _queued_response(job)
+
+
 @app.get("/api/datasets", response_model=DatasetListResponse)
 def list_uploaded_datasets(limit: int = Query(datasets.DEFAULT_LIST_LIMIT, ge=1, le=datasets.MAX_LIST_LIMIT)):
     """The uploads recorded by queued analyses, newest first.

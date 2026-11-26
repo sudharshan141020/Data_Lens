@@ -68,30 +68,18 @@ def test_the_error_names_the_variable_and_how_to_generate_a_key(monkeypatch):
     assert "token_bytes" in message
 
 
-def test_a_base64_key_is_accepted(monkeypatch):
-    monkeypatch.setenv(secrets.MASTER_KEY_ENV, VALID_KEY)
+@pytest.mark.parametrize(
+    "value",
+    [VALID_KEY, bytes(range(32)).hex(), "a passphrase long enough to be useful"],
+)
+def test_a_base64_hex_or_passphrase_key_is_accepted(monkeypatch, value):
+    monkeypatch.setenv(secrets.MASTER_KEY_ENV, value)
     assert len(secrets.master_key()) == 32
-
-
-def test_a_hex_key_is_accepted(monkeypatch):
-    monkeypatch.setenv(secrets.MASTER_KEY_ENV, bytes(range(32)).hex())
-    assert len(secrets.master_key()) == 32
-
-
-def test_a_long_passphrase_is_accepted(monkeypatch):
-    monkeypatch.setenv(secrets.MASTER_KEY_ENV, "a passphrase long enough to be useful")
-    assert len(secrets.master_key()) == 32
-
-
-def test_the_key_is_derived_deterministically(monkeypatch):
-    monkeypatch.setenv(secrets.MASTER_KEY_ENV, VALID_KEY)
-    assert secrets.master_key() == secrets.master_key()
 
 
 def test_startup_is_quiet_when_no_key_is_configured(monkeypatch):
     monkeypatch.delenv(secrets.MASTER_KEY_ENV, raising=False)
 
-    assert secrets.configured() is False
     secrets.validate_configured()          # no exception: the store is unused
 
 

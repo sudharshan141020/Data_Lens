@@ -52,6 +52,16 @@ stopped being runnable — the sweep failed it and deleted its upload, a duplica
 delivery arrived after the first worker finished, or it was cancelled — is
 dropped instead of turned into work against a file that may no longer exist.
 
+A job can also be stopped while it waits or runs (``cancel_job``): the row
+becomes ``cancelled``, every stored input is deleted and each dataset is marked
+deleted, exactly as the stale sweep does. ``complete`` and ``fail`` only apply
+to a row that is still ``processing``, so the worker that was running a
+cancelled job discards its result instead of resurrecting the row. A failed job
+can be queued again (``retry_job``) while it still holds its upload: the same
+row is reset and published, so one upload keeps one row and one owner. Once
+retention has removed a failed job's upload, a retry is refused and the client
+has to upload again.
+
 ``AnalysisJob.owner_id`` is NOT NULL (the model was written before anonymous
 use was considered) and authentication is Phase 7. Until then every queued job
 is owned by one well-known local account whose password hash can never verify,
@@ -527,7 +537,8 @@ def complete(job_id: str, result: dict) -> None:
         "size": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
-    _finish(job_id, reference)
+    if not _finish(job_id, reference):
+        _delete_objects([(str(job_id), uri)])
 
 
 def complete_artifact(
@@ -555,33 +566,217 @@ def complete_artifact(
     }
     if summary is not None:
         reference["summary"] = summary
-    _finish(job_id, reference)
+    if not _finish(job_id, reference):
+        _delete_objects([(str(job_id), uri)])
 
 
-def _finish(job_id: str, reference: dict) -> None:
+def _finish(job_id: str, reference: dict) -> bool:
+    """Record a result on a job that is still processing.
+
+    Returns whether the row was updated. Conditional on ``processing`` so a job
+    cancelled while its worker was running stays cancelled; the caller deletes
+    the result it just stored rather than resurrecting the row.
+    """
+    now = _now()
     with session_scope() as session:
-        job = session.get(AnalysisJob, str(job_id))
-        if job is None:
-            logger.warning("analysis job %s vanished before its result was recorded", job_id)
-            return
-        job.result_reference = reference
-        job.status = JobStatus.COMPLETED
-        job.progress = 100
-        job.current_stage = STAGES[JobStatus.COMPLETED]
-        job.completed_at = _now()
-        job.error_info = None
+        changed = session.execute(
+            update(AnalysisJob)
+            .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.PROCESSING)
+            .values(
+                result_reference=reference,
+                status=JobStatus.COMPLETED,
+                progress=100,
+                current_stage=STAGES[JobStatus.COMPLETED],
+                completed_at=now,
+                error_info=None,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+    if not changed:
+        logger.info("analysis job %s is no longer processing; discarding its result", job_id)
+    return bool(changed)
 
 
 def fail(job_id: str, message: str, status_code: int = 500) -> None:
-    """Record a user-safe failure. The worker logs the rest."""
+    """Record a user-safe failure. The worker logs the rest.
+
+    Only a row that is still ``processing`` is failed: a job cancelled while
+    its worker was running must stay cancelled, and a late failure must not
+    overwrite the state the client was already told.
+    """
+    now = _now()
+    with session_scope() as session:
+        changed = session.execute(
+            update(AnalysisJob)
+            .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.PROCESSING)
+            .values(
+                status=JobStatus.FAILED,
+                error_info={"message": message, "status_code": int(status_code)},
+                current_stage=STAGES[JobStatus.FAILED],
+                completed_at=now,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+    if not changed:
+        logger.info("analysis job %s is no longer processing; not failing it", job_id)
+
+
+# ---------------------------------------------------------------------------
+# Cancelling and retrying
+# ---------------------------------------------------------------------------
+
+CANCELLABLE_STATUSES = (JobStatus.QUEUED, JobStatus.PROCESSING)
+CANCEL_MESSAGE = "This job was cancelled."
+RETRY_UPLOAD_GONE = "This job's upload is no longer available, so it cannot be retried."
+
+
+class JobConflict(RuntimeError):
+    """The job is in no state for the requested transition (answered as a 409)."""
+
+
+def cancel_job(job_id: str) -> AnalysisJob:
+    """Stop a queued or processing job and free everything it is holding.
+
+    Only a row this call actually cancelled has its inputs removed: a job that
+    already finished is refused with ``JobConflict``. The conditional update is
+    what makes the two racing workers safe -- a worker that claims the row a
+    moment earlier turns it ``processing`` (still cancellable), and one that
+    finishes first turns it terminal (refused).
+
+    The dataset rows are marked deleted in the same write as the status, the
+    way the stale sweep does it, so no row keeps promising a file that is gone.
+    The objects themselves go afterwards: a worker still reading its upload is
+    discarded by ``complete``/``fail``, which only apply to a ``processing``
+    row, and a queued message that arrives later is dropped by ``claim``.
+    """
+    now = _now()
     with session_scope() as session:
         job = session.get(AnalysisJob, str(job_id))
         if job is None:
-            return
-        job.status = JobStatus.FAILED
-        job.error_info = {"message": message, "status_code": int(status_code)}
-        job.current_stage = STAGES[JobStatus.FAILED]
-        job.completed_at = _now()
+            raise LookupError(f"No analysis job {job_id}")
+        changed = session.execute(
+            update(AnalysisJob)
+            .where(
+                AnalysisJob.id == str(job_id),
+                AnalysisJob.status.in_(CANCELLABLE_STATUSES),
+            )
+            .values(
+                status=JobStatus.CANCELLED,
+                error_info={"message": CANCEL_MESSAGE},
+                current_stage=STAGES[JobStatus.CANCELLED],
+                completed_at=now,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if not changed:
+            raise JobConflict(f"This job is already {job.status}.")
+        inputs = _job_inputs(job)
+        for _uri, dataset_id in inputs:
+            _mark_dataset_deleted(session, dataset_id, now)
+
+    removed = _delete_objects([(str(job_id), uri) for uri, _dataset_id in inputs])
+    logger.info("cancelled analysis job %s and removed %d stored input(s)", job_id, removed)
+    return _existing_job(str(job_id))
+
+
+def retry_job(job_id: str) -> AnalysisJob:
+    """Queue a failed job again with the upload it still holds.
+
+    A failed job keeps its input until retention removes it, so retrying works
+    only while the file is there; after that the client must upload again, which
+    is what the conflict says. The row is reset rather than copied: a second row
+    would name the same upload, and whichever row retention pruned first would
+    delete the other's input.
+
+    The reset and the publish cannot be one transaction (the worker needs the
+    committed row), so a publish the broker refuses restores the failure and
+    ``retry_count``, instead of leaving a queued row the client was told was not
+    accepted.
+    """
+    with session_scope() as session:
+        job = session.get(AnalysisJob, str(job_id))
+        if job is None:
+            raise LookupError(f"No analysis job {job_id}")
+        if job.status != JobStatus.FAILED:
+            raise JobConflict(f"Only a failed job can be retried; this one is {job.status}.")
+        job_type = job.job_type
+        inputs = _job_inputs(job)
+        previous = {
+            "config": dict(job.config or {}),
+            "error_info": dict(job.error_info) if job.error_info else None,
+            "completed_at": job.completed_at,
+            "retry_count": job.retry_count,
+        }
+
+    if not inputs:
+        raise JobConflict(RETRY_UPLOAD_GONE)
+    for uri, _dataset_id in inputs:
+        if not storage.object_exists(uri):
+            raise JobConflict(RETRY_UPLOAD_GONE)
+
+    config = dict(previous["config"])
+    config.pop(PUBLISHED_CONFIG_KEY, None)
+    now = _now()
+    with session_scope() as session:
+        changed = session.execute(
+            update(AnalysisJob)
+            .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.FAILED)
+            .values(
+                status=JobStatus.QUEUED,
+                progress=0,
+                current_stage=STAGES[JobStatus.QUEUED],
+                error_info=None,
+                result_reference=None,
+                started_at=None,
+                completed_at=None,
+                retry_count=AnalysisJob.retry_count + 1,
+                config=config,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if not changed:
+            raise JobConflict("This job is no longer failed, so it was not retried.")
+
+    logger.info("retrying analysis job %s", job_id)
+    try:
+        _enqueue(str(job_id), job_type)
+    except Exception as exc:  # noqa: BLE001 - the retry was not accepted
+        logger.warning("could not publish the retry of job %s", job_id, exc_info=True)
+        _restore_failed(str(job_id), previous)
+        raise QueueUnavailable(
+            "The analysis queue is unavailable, so the job was not retried. Please try again."
+        ) from exc
+    _mark_published(str(job_id))
+    return _existing_job(str(job_id))
+
+
+def _restore_failed(job_id: str, previous: dict) -> None:
+    """Undo a retry reset whose publish was refused (see ``retry_job``).
+
+    Conditional on the row still being the queued copy this request made: if a
+    worker already claimed it, the task did reach the broker and is running, so
+    the failure is not restored.
+    """
+    try:
+        with session_scope() as session:
+            session.execute(
+                update(AnalysisJob)
+                .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.QUEUED)
+                .values(
+                    status=JobStatus.FAILED,
+                    error_info=previous["error_info"],
+                    completed_at=previous["completed_at"],
+                    retry_count=previous["retry_count"],
+                    config=previous["config"],
+                )
+                .execution_options(synchronize_session=False)
+            )
+    except Exception:  # noqa: BLE001 - the 503 is the answer either way
+        logger.warning("could not restore the failure of job %s", job_id, exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +1023,14 @@ def get_job(job_id: str) -> AnalysisJob | None:
             return None
         session.expunge(job)
         return job
+
+
+def _existing_job(job_id: str) -> AnalysisJob:
+    """``get_job`` for a row a caller has just written, so it cannot be None."""
+    job = get_job(job_id)
+    if job is None:
+        raise LookupError(f"No analysis job {job_id}")
+    return job
 
 
 def _read_result(reference: dict) -> dict:

@@ -163,14 +163,9 @@ def master_key() -> bytes:
     ).derive(material)
 
 
-def configured() -> bool:
-    """Whether a master key is set at all."""
-    return bool(os.environ.get(MASTER_KEY_ENV, "").strip())
-
-
 def validate_configured() -> None:
     """Refuse an unusable key at startup; allow no key when nothing is stored."""
-    if configured():
+    if os.environ.get(MASTER_KEY_ENV, "").strip():
         master_key()
 
 
@@ -219,11 +214,6 @@ def decrypt(token: str, *, context: str = "") -> str:
         return plain.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise SecretDecryptionError("decrypted bytes are not UTF-8 text") from exc
-
-
-def is_sealed(value: object) -> bool:
-    """Whether ``value`` already looks like this module's envelope."""
-    return isinstance(value, str) and value.startswith(PREFIX)
 
 
 # ---------------------------------------------------------------------------

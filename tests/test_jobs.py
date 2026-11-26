@@ -671,6 +671,224 @@ def test_the_scheduled_task_prunes_finished_jobs(queued):
 
 
 # ---------------------------------------------------------------------------
+# cancelling a job
+# ---------------------------------------------------------------------------
+def _failed_job(**kwargs) -> tuple[str, str]:
+    """A job the worker already failed, still holding its upload."""
+    job_id, uri = _stranded_job(status=JobStatus.FAILED, age_minutes=5, **kwargs)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.error_info = {"message": "The analysis failed unexpectedly.", "status_code": 500}
+        job.completed_at = jobs._now()
+    return job_id, uri
+
+
+def _queued_multi_input() -> tuple[str, list[dict]]:
+    """A queued comparison-shaped job holding two stored inputs."""
+    owner_id = jobs._anonymous_owner_id()
+    job_id = str(uuid.uuid4())
+    uploads, datasets = [], []
+    for index, name in enumerate(("a.csv", "b.csv")):
+        uri = storage.storage_uri_for_upload(name, owner_id, f"{job_id}-{index}")
+        storage.write_dataset_file(uri, CSV, len(CSV))
+        dataset_id = str(uuid.uuid4())
+        datasets.append(Dataset(
+            id=dataset_id,
+            owner_id=owner_id,
+            name=name,
+            original_filename=name,
+            file_format="csv",
+            storage_uri=uri,
+            size_bytes=len(CSV),
+        ))
+        uploads.append({"uri": uri, "dataset_id": dataset_id, "filename": name})
+    with session_scope() as session:
+        session.add_all(datasets)
+        session.add(AnalysisJob(
+            id=job_id,
+            owner_id=owner_id,
+            dataset_id=uploads[0]["dataset_id"],
+            job_type=JobType.COMPARE,
+            status=JobStatus.QUEUED,
+            progress=0,
+            current_stage=STAGES[JobStatus.QUEUED],
+            config={"uploads": uploads, "filenames": ["a.csv", "b.csv"]},
+        ))
+    return job_id, uploads
+
+
+def test_cancelling_a_queued_job_deletes_its_upload_and_marks_the_dataset(queued):
+    client = TestClient(app)
+    job_id, uri = _stranded_job(age_minutes=5, with_dataset=True)
+    with session_scope() as session:
+        dataset_id = session.get(AnalysisJob, job_id).dataset_id
+
+    resp = client.post(f"/api/jobs/{job_id}/cancel")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == JobStatus.CANCELLED
+    # The file the queued job was holding is gone, and its dataset says so.
+    assert not storage.object_exists(uri)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.CANCELLED
+        assert job.completed_at is not None
+        assert session.get(Dataset, dataset_id).deleted_at is not None
+
+    # The poll the client is already running reaches a terminal answer.
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.CANCELLED
+    assert state["result"] is None
+    assert "cancelled" in state["error"]["message"]
+
+
+def test_cancelling_a_comparison_removes_both_inputs(queued):
+    job_id, uploads = _queued_multi_input()
+
+    resp = TestClient(app).post(f"/api/jobs/{job_id}/cancel")
+
+    assert resp.json()["status"] == JobStatus.CANCELLED
+    with session_scope() as session:
+        for upload in uploads:
+            assert not storage.object_exists(upload["uri"])
+            assert session.get(Dataset, upload["dataset_id"]).deleted_at is not None
+
+
+def test_a_message_for_a_cancelled_job_is_dropped(queued):
+    from app.tasks import run_analysis
+
+    job_id, _uri = _stranded_job(age_minutes=5)
+    assert TestClient(app).post(f"/api/jobs/{job_id}/cancel").status_code == 200
+
+    # The message may still be in the broker; it must not run the job again.
+    with pytest.raises(LookupError):
+        jobs.claim(job_id)
+    assert run_analysis.delay(job_id).get()["status"] == "missing"
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.CANCELLED
+
+
+def test_cancelling_a_processing_job_discards_what_its_worker_produces(queued):
+    job_id, _uri = _stranded_job(
+        age_minutes=5, status=JobStatus.PROCESSING, with_dataset=True
+    )
+
+    assert TestClient(app).post(f"/api/jobs/{job_id}/cancel").status_code == 200
+
+    # The worker that was already running finishes and tries to report: the row
+    # is cancelled, so neither a result nor a failure may overwrite that.
+    jobs.complete(job_id, {"kpis": {}})
+    jobs.fail(job_id, "The analysis failed unexpectedly.")
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.CANCELLED
+        assert job.result_reference is None
+        assert job.error_info["message"] == jobs.CANCEL_MESSAGE
+    # Not even the result object is left behind.
+    assert [p for p in (queued / "data").rglob("*") if p.is_file()] == []
+
+
+def test_a_finished_job_cannot_be_cancelled(queued):
+    client = TestClient(app)
+    job_id = _post(client).json()["job_id"]
+    with session_scope() as session:
+        result_uri = session.get(AnalysisJob, job_id).result_reference["uri"]
+
+    resp = client.post(f"/api/jobs/{job_id}/cancel")
+
+    assert resp.status_code == 409
+    assert "completed" in resp.json()["detail"]
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.COMPLETED
+    # Cancelling a finished job may not delete what the client came for.
+    assert storage.object_exists(result_uri)
+
+
+def test_cancelling_an_unknown_job_is_a_404(queued):
+    assert TestClient(app).post(f"/api/jobs/{uuid.uuid4()}/cancel").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# retrying a failed job
+# ---------------------------------------------------------------------------
+def test_retrying_a_failed_job_runs_it_again(queued):
+    client = TestClient(app)
+    job_id, uri = _failed_job(with_dataset=True)
+    with session_scope() as session:
+        dataset_id = session.get(AnalysisJob, job_id).dataset_id
+
+    resp = client.post(f"/api/jobs/{job_id}/retry")
+
+    # 202 + Location, exactly like a fresh upload: the client polls the same id.
+    assert resp.status_code == 202
+    assert resp.headers["location"] == f"/api/jobs/{job_id}"
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+    assert state["error"] is None
+    assert isinstance(state["result"]["kpis"], dict)
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.retry_count == 1
+        assert job.result_reference is not None
+        # The retry reused the upload it already held rather than storing a copy.
+        assert job.config["upload_uri"] == uri
+        assert session.get(Dataset, dataset_id).deleted_at is None
+    assert storage.object_exists(uri)
+
+
+def test_a_retry_the_broker_refuses_is_restored_to_failed(queued, monkeypatch):
+    job_id, uri = _failed_job(with_dataset=True)
+    with session_scope() as session:
+        before = dict(session.get(AnalysisJob, job_id).error_info)
+
+    def broker_down(job_id, job_type):
+        raise RuntimeError("redis://broker is refusing connections")
+
+    monkeypatch.setattr(jobs, "_enqueue", broker_down)
+    resp = TestClient(app).post(f"/api/jobs/{job_id}/retry")
+
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "5"
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        # Not left queued for a worker that will never receive it...
+        assert job.status == JobStatus.FAILED
+        assert job.error_info == before
+        # ...and the refused attempt does not count as a retry.
+        assert job.retry_count == 0
+    assert storage.object_exists(uri)
+
+
+def test_retrying_a_job_whose_upload_expired_is_a_conflict(queued):
+    job_id, uri = _failed_job()
+    assert storage.delete_object(uri)
+
+    resp = TestClient(app).post(f"/api/jobs/{job_id}/retry")
+
+    assert resp.status_code == 409
+    assert "no longer available" in resp.json()["detail"]
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.FAILED
+
+
+def test_only_a_failed_job_can_be_retried(queued):
+    client = TestClient(app)
+    completed_id = _post(client).json()["job_id"]
+
+    resp = client.post(f"/api/jobs/{completed_id}/retry")
+    assert resp.status_code == 409
+    assert "Only a failed job" in resp.json()["detail"]
+
+    cancelled_id, _uri = _stranded_job(age_minutes=5)
+    assert client.post(f"/api/jobs/{cancelled_id}/cancel").status_code == 200
+    # A cancelled job lost its upload with it, so it cannot be retried either.
+    assert client.post(f"/api/jobs/{cancelled_id}/retry").status_code == 409
+
+    assert client.post(f"/api/jobs/{uuid.uuid4()}/retry").status_code == 404
+
+
+# ---------------------------------------------------------------------------
 # compare runs as a job too
 # ---------------------------------------------------------------------------
 def _compare(client):

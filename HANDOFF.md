@@ -772,10 +772,11 @@ unsupported-format upload, the refused publish, both deletion paths, the list
 order and limit, fetch by id, and a pruned upload — **34 job tests**, full
 backend suite **536 passed**. (Counts below include the compare/export work.)
 
-Not in this phase: cancelling or retrying a job, an owner check on the poll
-endpoint (job ids are uuid4 and unguessable, the same access model as share
-tokens), and moving `compare` / `analyze-combined` / `analyze-joined` / exports
-onto job rows.
+Not in that phase, and picked up below: cancelling and retrying a job, and
+moving `compare` / the exports onto job rows. Still open: an owner check on the
+poll endpoint (job ids are uuid4 and unguessable, the same access model as share
+tokens), and `analyze-combined` / `analyze-joined`, which still run inline even
+in `celery` mode.
 
 ##### Datasets API review — state each rule once
 `app/datasets.py` carried two things that were not earning their keep:
@@ -860,18 +861,64 @@ Not done deliberately: changing the key makes existing rows unreadable (there is
 no rotation/re-encrypt path yet), and the local-dev PostgreSQL password still
 has a committed default because compose publishes it on 127.0.0.1 only.
 
-Verified: `tests/test_secrets.py` (38 tests: key rejection, deterministic
-derivation, nonce freshness, tamper/wrong-key/context/name binding, store CRUD,
-ciphertext-only rows, table creation). Full backend suite **583 passed**; the CLI
-was exercised end to end (`migrate init` -> `set` from stdin -> `list` -> read
-back -> `delete`).
+A review pass over the module afterwards removed the two things that were not
+carrying their weight, with no behaviour change: `is_sealed` had no caller, and
+the `configured()` predicate existed only to be called once from
+`validate_configured`, which now tests the variable itself. The three
+key-format tests became one parametrized test, and the determinism test went:
+every round trip already calls `master_key()` twice and would fail if the
+derivation varied.
+
+Verified: `tests/test_secrets.py` (37 tests: key rejection, nonce freshness,
+tamper/wrong-key/context/name binding, store CRUD, ciphertext-only rows, table
+creation). Full backend suite **592 passed**; the CLI was exercised end to end
+(`migrate init` -> `set` from stdin -> `list` -> read back -> `delete`).
+
+##### Phase 4 — cancelling and retrying a job
+A queued job could not be stopped: its upload stayed until the stale sweep, its
+poll had no terminal answer, and a failed job could only be re-uploaded from
+scratch although its file was still stored.
+
+- **`POST /api/jobs/{id}/cancel`** (200 with the poll payload) stops a `queued`
+  or `processing` row. The conditional update is what makes the race safe: a
+  worker that claims the row a moment earlier leaves it cancellable, one that
+  finishes first leaves it terminal. The same write marks every dataset
+  `deleted_at` — exactly what the sweep does, so no row promises a file that is
+  gone — and the stored inputs are deleted afterwards. An unknown id is 404; a
+  finished job is 409, so cancelling a completed job cannot delete the result
+  the client came for.
+- **The worker cannot resurrect a cancelled job.** `complete` and `fail` now
+  update only a row that is still `processing`; when a result arrives for a row
+  that is no longer processing, the object `complete` just stored is deleted
+  instead of leaking. A message still in the broker for a cancelled job is
+  dropped by `claim`, as for any row that is no longer queued. The API client
+  already treats `cancelled` as terminal, so **no frontend change was needed**
+  (and `app/static` was not rebuilt).
+- **`POST /api/jobs/{id}/retry`** (202 + `Location`) queues a failed job again:
+  the same row is reset (queued, progress 0, no error or result, `retry_count +`
+  1) and published. One row, one owner, one upload — a copied row would name the
+  same upload, and whichever row retention pruned first would delete the other's
+  input. Only a failed job can be retried (409), and only while every input
+  still exists (409 once retention or the sweep removed the file; a cancelled
+  job lost its upload with it, so it is refused too).
+- **A refused retry publish is undone.** The reset and the publish cannot share a
+  transaction because the worker needs the committed row, so a broker error
+  restores the previous `error_info`, `completed_at`, `retry_count` and config
+  under a `WHERE status = queued` guard and answers the usual 503 with
+  `Retry-After: 5`. If a worker already claimed the retry, the message did land
+  and the row is left running.
+
+Verified: `tests/test_jobs.py` grew to **53 tests** — cancelling a queued job
+(its upload and dataset), a two-input job, a late message, a processing job
+whose worker still tries to finish, a finished job, an unknown id, plus retry
+success, a refused publish, an expired upload, and the wrong-state 404/409s.
+Full backend suite **592 passed**.
 
 #### Next move
-1. Phase 4 remainder: cancellation and retry — a cancel should delete every
-   stored input and mark each dataset deleted the way the sweep does — then
-   move `analyze-combined` and `analyze-joined` onto job rows; they still run
-   inline even in `celery` mode. Finished rows themselves are still never
-   deleted; deleting old rows (not just their objects) is a later policy.
+1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
+   rows; they still run inline even in `celery` mode. Finished rows themselves
+   are still never deleted; deleting old rows (not just their objects) is a
+   later policy.
 2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
    owner on datasets and jobs; until then share links created without an account
    have a null `owner_id`, and the poll endpoint has no owner check.
@@ -892,16 +939,17 @@ back -> `delete`).
   upload with the `Dataset` row that names it, inserting both rows, discarding a
   job (and dataset) the broker refused, recording a
   successful publish in the row's config, the worker-side claim/complete/fail
-  helpers (`claim` accepts only a queued row), `sweep_stale_jobs` (fail
+  helpers (`claim` accepts only a queued row; `complete`/`fail` only a
+  `processing` one), `cancel_job` and `retry_job`, `sweep_stale_jobs` (fail
   abandoned rows and delete their uploads), `prune_finished_jobs` (delete a
   finished job's upload and result after retention), and the polling payload
   (including "completed but the result object is gone").
 - `app/datasets.py` (new): the read side of those dataset rows — `list_datasets`
   (live rows, newest first, bounded limit) and `get_dataset` (one row, deleted or
   not), with `dataset_state` shaping the API response.
-- `app/main.py`: also serves `GET /api/datasets` and
-  `GET /api/datasets/{dataset_id}` (declared in `DatasetListResponse` /
-  `DatasetStateResponse`).
+- `app/main.py`: also serves `GET /api/datasets`, `GET /api/datasets/{dataset_id}`
+  (declared in `DatasetListResponse` / `DatasetStateResponse`), and
+  `POST /api/jobs/{id}/cancel` / `POST /api/jobs/{id}/retry`.
 - `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
   inline functions against the stored upload; `sweep_stale_jobs` and
   `prune_finished_jobs`, the thin periodic wrappers around the matching `jobs`
