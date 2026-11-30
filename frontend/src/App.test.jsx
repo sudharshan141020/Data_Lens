@@ -335,6 +335,95 @@ describe('App (integration, real backend response)', () => {
     expect(screen.queryByText(/Couldn't analyze/)).not.toBeInTheDocument();
   });
 
+  describe('one polling run per session', () => {
+    // A queued backend whose jobs never finish, so where the requests go and how
+    // many arrive is the whole observable behavior. Every job waits 500 ms, the floor.
+    function stubQueuedBackend() {
+      const polls = {}; // job id -> number of polls
+      let queued = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url) => {
+        if (url === '/api/analyze') {
+          queued += 1;
+          const jobId = `job-${queued}`;
+          polls[jobId] = 0;
+          return { ok: true, status: 202, json: async () => ({ job_id: jobId, status: 'queued' }) };
+        }
+        const jobId = url.replace('/api/jobs/', '');
+        if (polls[jobId] !== undefined) {
+          polls[jobId] += 1;
+          return { ok: true, status: 200, json: async () => ({ job_id: jobId, status: 'processing', poll_after_seconds: 0.5 }) };
+        }
+        return { ok: false, status: 404, json: async () => ({ detail: `unexpected request in test: ${url}` }) };
+      }));
+      return polls;
+    }
+
+    // Two uploads at once: sales.csv is shown, costs.csv polls with no view.
+    async function uploadTwoFiles(polls) {
+      render(<App />);
+      const input = document.querySelector('input[type="file"]');
+      const files = [
+        new File(['a,b\n1,2'], 'sales.csv', { type: 'text/csv' }),
+        new File(['c,d\n3,4'], 'costs.csv', { type: 'text/csv' }),
+      ];
+      fireEvent.change(input, { target: { files } });
+
+      await screen.findByText(/Reading sales\.csv/);
+      await vi.waitFor(() => {
+        expect(polls['job-1']).toBeGreaterThan(0);
+        expect(polls['job-2']).toBeGreaterThan(0);
+      });
+      await new Promise((r) => setTimeout(r, 100)); // let a request already in flight land
+    }
+
+    it('removing a session that is still loading stops its polling and no other', async () => {
+      const polls = stubQueuedBackend();
+      await uploadTwoFiles(polls);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Remove costs.csv' }));
+      expect(screen.queryByText('costs.csv')).not.toBeInTheDocument();
+      await new Promise((r) => setTimeout(r, 100));
+
+      const removedWhenDropped = polls['job-2'];
+      const keptWhenDropped = polls['job-1'];
+      await new Promise((r) => setTimeout(r, 1300)); // room for two more 500 ms polls
+
+      // No view, and no session left to show again: nothing keeps asking about job-2.
+      expect(polls['job-2']).toBe(removedWhenDropped);
+      // The session on screen is not affected by another one going away.
+      expect(polls['job-1']).toBeGreaterThan(keptWhenDropped);
+    });
+
+    it('switching sessions stops only the one you left, and coming back resumes it once', async () => {
+      const polls = stubQueuedBackend();
+      await uploadTwoFiles(polls);
+
+      const sidebar = screen.getByRole('complementary');
+      fireEvent.click(within(sidebar).getByText('costs.csv'));
+      await screen.findByText(/Reading costs\.csv/);
+      await new Promise((r) => setTimeout(r, 100));
+
+      const leftWhenSwitched = polls['job-1'];
+      const shownWhenSwitched = polls['job-2'];
+      await new Promise((r) => setTimeout(r, 1300));
+
+      expect(polls['job-1']).toBe(leftWhenSwitched); // the session no longer on screen
+      expect(polls['job-2']).toBeGreaterThan(shownWhenSwitched); // the one that is
+
+      // Back to sales.csv: the job id stored at 202 is picked up again, from one run.
+      fireEvent.click(within(sidebar).getByText('sales.csv'));
+      await screen.findByText(/Reading sales\.csv/);
+      await vi.waitFor(() => expect(polls['job-1']).toBeGreaterThan(leftWhenSwitched));
+
+      const resumedAt = polls['job-1'];
+      await new Promise((r) => setTimeout(r, 1300));
+      const growth = polls['job-1'] - resumedAt;
+      // One poller asks twice in this window; polling the same job twice would ask four times.
+      expect(growth).toBeGreaterThanOrEqual(1);
+      expect(growth).toBeLessThanOrEqual(3);
+    });
+  });
+
   describe('the reports that follow the filter bar', () => {
     const rows = analysis.v2.filterable_data.rows;
     const westRows = rows.filter((r) => r.Region === 'West');

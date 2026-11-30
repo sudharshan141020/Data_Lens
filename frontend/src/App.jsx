@@ -220,6 +220,9 @@ export default function App() {
   };
 
   const handleRemove = (id) => {
+    // A removed session has no view and can never be shown again, so leaving the
+    // analyzing view is not the only way its polling should end.
+    stopAnalysisPolling(id);
     setSessions((prev) => {
       const next = prev.filter((s) => s.id !== id);
       if (id === activeId) {

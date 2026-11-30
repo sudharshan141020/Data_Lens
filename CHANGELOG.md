@@ -1842,3 +1842,20 @@ that the polling requests stop, with the session still shown as "Analyzing…". 
 **Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `frontend/src/App.jsx`, `frontend/src/App.test.jsx`,
 `frontend/src/components/AnalyzingView.jsx` (new), `frontend/src/components/AnalyzingView.test.jsx` (new),
 `app/static` (rebuilt), `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-11-30 — Removing a session stops its polling too
+
+**Why.** Leaving the analyzing view stopped the polling, but a session could also disappear without its view being
+left: removing it from the sidebar while it was still queued. That run had no view left and no session to come back
+to, so it kept asking about the job until the server reported a terminal state.
+
+**What changed.** `frontend/src/App.jsx`: `handleRemove` asks for that session's polling to stop, the same call the
+analyzing view's unmount already makes. Nothing else changes — the job keeps running on the server, no cancellation
+request is sent, and every other session's polling is untouched.
+
+**Tests.** `frontend/src/App.test.jsx` (16 → **18**) adds two that drive the whole app against a queued backend that
+never finishes: removing a loading session stops its requests while the session still on screen keeps polling, and
+switching between two loading sessions polls only the one on screen and then resumes the stored job once — not
+twice — on return. Full frontend suite **483 passed**.
+
+**Files:** `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `app/static` (rebuilt), `CHANGELOG.md`, `HANDOFF.md`.

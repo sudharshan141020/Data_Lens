@@ -1133,8 +1133,9 @@ message for it.
 abort anything. `App` keeps one `AbortController` per session in `analysisRuns`; the upload hands its signal to
 `analyzeFile`, which reports the job id through `onJobQueued` as soon as the server accepts it (202), so a session
 left mid-poll can be picked up again. Showing that session calls the new `resumeAnalysisJob(jobId, { signal })`, and
-a live run is never doubled. Aborting stops only this browser's GETs — no cancellation request is sent, the job keeps
-running, and its row stays the only authority on the outcome.
+a live run is never doubled. Removing a loading session from the sidebar stops its run as well (`handleRemove`),
+since that session has no view left and can never be shown again. Aborting stops only this browser's GETs — no
+cancellation request is sent, the job keeps running, and its row stays the only authority on the outcome.
 
 The upload POST itself is not abortable: the server may already have accepted it, and its response carries the job id
 a resume needs. Combine, join, compare and export requests are unchanged (they have no resume path yet). Unchanged:
@@ -1146,9 +1147,11 @@ ten more minutes), aborting during a pending 30 s wait (no extra request, timer 
 signal (no job request, job id still reported), resuming the same job from its id, and a genuine five-failure run with
 a signal attached still ending with the existing message. `AnalyzingView.test.jsx` (**6 tests**) covers the lifecycle:
 unmount asks for polling to stop, a stored job id resumes, and a re-render with fresh callbacks neither aborts nor
-restarts. `App.test.jsx` (15 → **16**) drives the real component: a 202 upload polls, Escape unmounts the view, the
-request count stops growing, and the session is still "Analyzing…" rather than an error. Full frontend suite **481
-passed**. `app/static` was rebuilt (`index-_DJCsTjv.js`); no backend, API contract or job-lifecycle change.
+restarts. `App.test.jsx` (15 → **18**) drives the real component: a 202 upload polls, Escape unmounts the view, the
+request count stops growing, and the session is still "Analyzing…" rather than an error; removing a loading session
+stops only its own requests; and switching between two loading sessions polls only the one on screen, then resumes
+the stored job once on return. Full frontend suite **483 passed**. `app/static` was rebuilt
+(`index-BU_6FA7k.js`); no backend, API contract or job-lifecycle change.
 
 #### Next move
 1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
