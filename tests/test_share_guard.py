@@ -12,6 +12,7 @@ import time
 
 import pytest
 
+from app import share_guard
 from app.share_guard import scan_share_payload, blocking_findings, contains_email, refusal_message
 
 SECRET_EMAIL = "zebra.unique@secret-corp.example"
@@ -336,3 +337,97 @@ def test_ordinary_row_text_is_still_not_flagged():
         filterable_data={"available": True, "rows": rows, "dimension_columns": ["Region"], "measure_columns": ["Sales"]},
     )
     assert scan_share_payload(v2) == []
+
+
+# ---------------------------------------------------------------------------
+# the rest of the snapshot: file_name and kpis
+# ---------------------------------------------------------------------------
+def test_an_address_in_the_file_name_is_found_as_text():
+    findings = scan_share_payload(_v2(), {"file_name": f"{SECRET_EMAIL}.csv", "kpis": {}})
+    assert [(f["kind"], f["source"]) for f in findings] == [("email", "text")]
+    assert findings[0]["column"] is None and findings[0]["maskable"] is False
+
+
+def test_an_address_in_a_kpi_is_found_as_text():
+    findings = scan_share_payload(_v2(), {"file_name": "d.csv", "kpis": {"top_customer": SECRET_EMAIL}})
+    assert [(f["kind"], f["source"]) for f in findings] == [("email", "text")]
+
+
+def test_the_endpoint_refuses_personal_data_in_the_file_name(client):
+    """`file_name` is stored in the snapshot and served to whoever opens the link, so
+    it is scanned with the result. It used to be published without being examined."""
+    resp = client.post("/api/share", json={"file_name": f"{SECRET_EMAIL}.csv", "kpis": {}, "v2": _v2()})
+    assert resp.status_code == 409
+    body = resp.json()
+    assert set(body) == {"detail", "code", "findings"}          # the contract is unchanged
+    assert body["code"] == "personal_data"
+    assert {f["kind"] for f in body["findings"]} == {"email"}
+    assert SECRET_EMAIL not in resp.text and "secret-corp" not in resp.text
+
+
+def test_the_endpoint_refuses_personal_data_in_the_kpis(client):
+    resp = client.post("/api/share", json={"file_name": "d.csv", "kpis": {"top_customer": SECRET_EMAIL}, "v2": _v2()})
+    assert resp.status_code == 409
+    assert {f["kind"] for f in resp.json()["findings"]} == {"email"}
+    assert SECRET_EMAIL not in resp.text
+
+
+def test_a_clean_file_name_and_clean_kpis_are_accepted_and_stored_unchanged(client):
+    kpis = {"Revenue": 1234.5, "Top region": "West", "Growth": "12%"}
+    resp = client.post("/api/share", json={"file_name": "q3-sales-report.csv", "kpis": kpis, "v2": _v2()})
+    assert resp.status_code == 200
+    stored = client.get(f"/api/share/{resp.json()['token']}").json()
+    assert stored["file_name"] == "q3-sales-report.csv"
+    assert stored["kpis"] == kpis
+
+
+def test_acknowledging_still_accepts_a_sensitive_file_name(client):
+    """The explicit "share it as is" decision still bypasses the refusal, and what is
+    stored is still exactly what the caller sent."""
+    resp = client.post("/api/share", json={"file_name": f"{SECRET_EMAIL}.csv", "kpis": {},
+                                           "v2": _v2(), "acknowledge_personal_data": True})
+    assert resp.status_code == 200
+    stored = client.get(f"/api/share/{resp.json()['token']}").json()
+    assert stored["file_name"] == f"{SECRET_EMAIL}.csv"
+
+
+# ---------------------------------------------------------------------------
+# nesting depth
+# ---------------------------------------------------------------------------
+def _nested(depth):
+    node = {"leaf": "ok"}
+    for _ in range(depth):
+        node = {"child": node}
+    return node
+
+
+def test_a_payload_nested_past_the_depth_limit_raises_a_refusal_not_a_recursion_error():
+    with pytest.raises(share_guard.PayloadTooDeep):
+        scan_share_payload(_nested(share_guard.MAX_NESTING_DEPTH + 1))
+
+
+def test_a_payload_within_the_depth_limit_is_scanned_normally():
+    deep_but_fine = _nested(20)
+    assert scan_share_payload(_v2(notes=[deep_but_fine])) == []
+    assert [f["kind"] for f in scan_share_payload(_v2(notes=[deep_but_fine, SECRET_EMAIL]))] == ["email"]
+
+
+def test_check_depth_rejects_the_whole_snapshot_without_recursing():
+    with pytest.raises(share_guard.PayloadTooDeep):
+        share_guard.check_depth({"file_name": "d.csv", "kpis": {}, "v2": _nested(500)})
+    share_guard.check_depth({"file_name": "d.csv", "kpis": {}, "v2": _v2()})      # a real shape passes
+
+
+def test_one_value_sitting_between_sampled_leaves_is_missed(monkeypatch):
+    """MAX_LEAVES bounds cost by checking every step-th string across the whole
+    payload, so a value on a skipped index is reported as nothing found. The
+    large-payload test above passes because one of the last rows happens to land
+    on a checked index, not because every string is inspected."""
+    v2 = {"profile": {"columns": []}, "notes": ["a", "b", "c", "d", "e", f"write to {SECRET_EMAIL}"]}
+    assert sum(1 for _ in share_guard._text_sources(v2)) == 6
+
+    monkeypatch.setattr(share_guard, "MAX_LEAVES", 2)        # step = 3: index 5 is skipped
+    assert scan_share_payload(v2) == []
+
+    monkeypatch.setattr(share_guard, "MAX_LEAVES", 200_000)  # with no sampling it is found
+    assert [f["kind"] for f in scan_share_payload(v2)] == ["email"]

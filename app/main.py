@@ -51,7 +51,8 @@ from app.robustness import analyze_robustness
 from app.code_export import generate_script
 from app.hypothesis import run_hypothesis_test
 from app.filtered_reports import recompute_reports, RECOMPUTE_MAX_ROWS, RECOMPUTE_MAX_CELLS
-from app.share_guard import scan_share_payload, blocking_findings, refusal_message
+from app.share_guard import (scan_share_payload, blocking_findings, refusal_message,
+                             check_depth, PayloadTooDeep)
 from app.filtering import MAX_ROWS_FOR_FILTERING
 from app.segment_forecast import forecast_top_segments
 from app.filtering import build_filterable_data
@@ -1461,6 +1462,14 @@ def create_share_link(payload: ShareRequest, request: Request):
         raise HTTPException(400, "No analysis data provided.")
 
     shared = {"file_name": payload.file_name, "kpis": payload.kpis, "v2": payload.v2}
+    # A payload nested thousands of levels deep is not an analysis: the size measurement
+    # below serialises the whole thing and the guard walks it, and either would reach
+    # Python's recursion limit and answer 500. Refuse it here, with a plain 400, before
+    # anything reads it.
+    try:
+        check_depth(shared)
+    except PayloadTooDeep as e:
+        raise HTTPException(400, str(e))
     # Refuse an oversized request before inspecting it, not after -- and keep the
     # size that was measured, so storing the entry does not serialise it again.
     try:
@@ -1468,7 +1477,11 @@ def create_share_link(payload: ShareRequest, request: Request):
     except ValueError as e:
         raise HTTPException(400, str(e))
     if not payload.acknowledge_personal_data:
-        findings = blocking_findings(scan_share_payload(payload.v2))
+        # The whole snapshot is scanned: file_name and kpis are stored and served to
+        # whoever opens the link, so a value in either is just as public as one in v2.
+        findings = blocking_findings(
+            scan_share_payload(payload.v2, {"file_name": payload.file_name, "kpis": payload.kpis})
+        )
         if findings:
             return SafeJSONResponse(
                 status_code=409,
