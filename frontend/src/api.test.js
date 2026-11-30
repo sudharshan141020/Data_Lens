@@ -131,62 +131,36 @@ describe('transient polling failures and the polling interval', () => {
     try { await run(); } finally { vi.useRealTimers(); }
   }
 
-  it('retries a dropped connection and still resolves when the job completes', () => withFakeTimers(async () => {
-    let polls = 0;
-    const fetchFn = vi.fn(async (url) => {
-      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-net' } });
-      polls += 1;
-      if (polls === 1) throw new TypeError('Failed to fetch');
-      if (polls === 2) return reply({ body: { job_id: 'job-net', status: 'processing', poll_after_seconds: 1 } });
-      return reply({ body: { job_id: 'job-net', status: 'completed', result: { ok: true } } });
-    });
-    vi.stubGlobal('fetch', fetchFn);
+  // Each of these is one failed poll, followed by a good one and then completion.
+  const transientFailure = {
+    'a dropped connection': () => { throw new TypeError('Failed to fetch'); },
+    'an HTTP 5xx response': () => reply({ ok: false, status: 503, body: {} }),
+    'a body that is not the job row': () => ({
+      ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); },
+    }),
+  };
 
-    const analysis = analyzeFile(csv('a.csv'));
-    await vi.advanceTimersByTimeAsync(60_000);
+  it.each(Object.entries(transientFailure))(
+    'retries %s and still resolves when the job completes',
+    (_label, failOnce) => withFakeTimers(async () => {
+      let polls = 0;
+      const fetchFn = vi.fn(async (url) => {
+        if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-retry' } });
+        polls += 1;
+        if (polls === 1) return failOnce();
+        if (polls === 2) return reply({ body: { job_id: 'job-retry', status: 'queued', poll_after_seconds: 1 } });
+        return reply({ body: { job_id: 'job-retry', status: 'completed', result: { ok: true } } });
+      });
+      vi.stubGlobal('fetch', fetchFn);
 
-    await expect(analysis).resolves.toEqual({ ok: true });
-    expect(polls).toBe(3);
-    expect(fetchFn).toHaveBeenCalledTimes(4);
-  }));
+      const analysis = analyzeFile(csv('a.csv'));
+      await vi.advanceTimersByTimeAsync(60_000);
 
-  it('retries an HTTP 5xx and still resolves when the job completes', () => withFakeTimers(async () => {
-    let polls = 0;
-    const fetchFn = vi.fn(async (url) => {
-      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-5xx' } });
-      polls += 1;
-      if (polls === 1) return reply({ ok: false, status: 503, body: {} });
-      if (polls === 2) return reply({ body: { job_id: 'job-5xx', status: 'queued', poll_after_seconds: 1 } });
-      return reply({ body: { job_id: 'job-5xx', status: 'completed', result: { ok: true } } });
-    });
-    vi.stubGlobal('fetch', fetchFn);
-
-    const analysis = analyzeFile(csv('a.csv'));
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    await expect(analysis).resolves.toEqual({ ok: true });
-    expect(polls).toBe(3);
-  }));
-
-  it('retries a body that is not the job row (an HTML error page, say) and recovers', () => withFakeTimers(async () => {
-    let polls = 0;
-    const fetchFn = vi.fn(async (url) => {
-      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-html' } });
-      polls += 1;
-      if (polls === 1) {
-        return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
-      }
-      if (polls === 2) return reply({ body: { job_id: 'job-html', status: 'queued', poll_after_seconds: 1 } });
-      return reply({ body: { job_id: 'job-html', status: 'completed', result: { ok: true } } });
-    });
-    vi.stubGlobal('fetch', fetchFn);
-
-    const analysis = analyzeFile(csv('a.csv'));
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    await expect(analysis).resolves.toEqual({ ok: true });
-    expect(polls).toBe(3);
-  }));
+      await expect(analysis).resolves.toEqual({ ok: true });
+      expect(polls).toBe(3);
+      expect(fetchFn).toHaveBeenCalledTimes(4);
+    }),
+  );
 
   it('stops after five consecutive transient failures without calling the job failed', () => withFakeTimers(async () => {
     let polls = 0;

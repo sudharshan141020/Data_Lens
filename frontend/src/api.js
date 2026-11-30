@@ -62,26 +62,23 @@ async function pollJob(jobId, failureMessage) {
   let waitMs = null;
   let consecutiveFailures = 0;
   for (;;) {
+    // One poll attempt. A dropped connection and a body that is not the job row
+    // (an HTML error page, say) both leave `body` null: a transient failure below.
+    let res = null;
     let body = null;
-    let jobError = null;
     try {
-      const res = await fetch(url);
-      if (res.status >= 400 && res.status < 500) {
-        // The server gave a definite answer about this job (gone, forbidden, ...).
-        let detail = null;
-        try { detail = await res.json(); } catch (e) { /* non-JSON error body */ }
-        jobError = typeof detail?.detail === 'string' ? detail.detail : 'The job could not be read.';
-      } else if (res.ok) {
-        // A body this cannot parse leaves `body` null: a transient failure.
-        body = await res.json();
-      }
+      res = await fetch(url);
+      body = await res.json();
     } catch (e) {
-      // fetch itself threw (offline, DNS, connection reset): transient.
+      // Offline, DNS failure, reset connection, or a body that is not JSON.
     }
 
-    if (jobError !== null) throw new Error(jobError);
+    // A 4xx is a definite answer about this job (gone, forbidden, ...), not a hiccup.
+    if (res !== null && res.status >= 400 && res.status < 500) {
+      throw new Error(typeof body?.detail === 'string' ? body.detail : 'The job could not be read.');
+    }
 
-    if (body !== null) {
+    if (res !== null && res.ok && body !== null) {
       consecutiveFailures = 0;
       if (body.status === 'completed') {
         return body;
@@ -95,6 +92,8 @@ async function pollJob(jobId, failureMessage) {
       continue;
     }
 
+    // A network error, an HTTP 5xx, or a body that was not the job row: retry,
+    // because none of those say the job failed.
     consecutiveFailures += 1;
     if (consecutiveFailures >= JOB_POLL_MAX_CONSECUTIVE_FAILURES) {
       throw new Error(

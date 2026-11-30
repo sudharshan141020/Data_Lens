@@ -1115,7 +1115,7 @@ an HTML body each recovering to a real result; five failures in a row producing 
 request count stops growing); a good poll resetting the count; a `0` hint and `undefined` / `-5` / `0.001` / `"1"` /
 `Infinity` / `NaN` hints each waiting at least 500 ms; the measured 10 s → 15 s → 22.5 s → 30 s schedule; and a 4xx
 reported immediately. Full frontend suite **468 passed**. `app/static` was rebuilt with `npm run build:static`
-(`index-BYlq6bup.js`); no backend, API contract or lifecycle change.
+(`index-DRMWR3lD.js`); no backend, API contract or lifecycle change.
 
 #### Next move
 1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
