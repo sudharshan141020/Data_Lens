@@ -1115,7 +1115,40 @@ an HTML body each recovering to a real result; five failures in a row producing 
 request count stops growing); a good poll resetting the count; a `0` hint and `undefined` / `-5` / `0.001` / `"1"` /
 `Infinity` / `NaN` hints each waiting at least 500 ms; the measured 10 s → 15 s → 22.5 s → 30 s schedule; and a 4xx
 reported immediately. Full frontend suite **468 passed**. `app/static` was rebuilt with `npm run build:static`
-(`index-DRMWR3lD.js`); no backend, API contract or lifecycle change.
+(`index-_DJCsTjv.js`); no backend, API contract or lifecycle change.
+
+##### F-1 follow-up — leaving the analyzing view stops the polling
+`pollJob` polled until the server reported a terminal state, which is right, but nothing stopped it when the person
+left the analyzing view: opening another session, going home (Escape or the logo) or closing the tab kept the browser
+asking about a job nobody was looking at.
+
+`pollJob(jobId, failureMessage, { signal })` now takes an `AbortSignal`. An already-aborted signal sends no request
+at all; one that fires later cancels the request in flight (`fetch(url, { signal })`) and the wait before the next
+poll (an interruptible `pollDelay` that always clears its timer). Both end in an `AbortError`, which is deliberately
+not a polling failure: it never touches the five-failure counter, and the UI never shows the "may still be running"
+message for it.
+
+`frontend/src/components/AnalyzingView.jsx` (new) is the loading view, and it owns that lifecycle: its unmount is
+"the view was left", and the callbacks are read through a ref so a re-render with new function identities cannot
+abort anything. `App` keeps one `AbortController` per session in `analysisRuns`; the upload hands its signal to
+`analyzeFile`, which reports the job id through `onJobQueued` as soon as the server accepts it (202), so a session
+left mid-poll can be picked up again. Showing that session calls the new `resumeAnalysisJob(jobId, { signal })`, and
+a live run is never doubled. Aborting stops only this browser's GETs — no cancellation request is sent, the job keeps
+running, and its row stays the only authority on the outcome.
+
+The upload POST itself is not abortable: the server may already have accepted it, and its response carries the job id
+a resume needs. Combine, join, compare and export requests are unchanged (they have no resume path yet). Unchanged:
+five consecutive transient failures, the reset on a readable row, immediate 4xx, terminal states, no client deadline,
+×1.5 backoff, the 500 ms/30 s bounds, and the user-safe message.
+
+Tested: `frontend/src/api.test.js` (61 → **66**) adds aborting during a request in flight (one poll, then nothing for
+ten more minutes), aborting during a pending 30 s wait (no extra request, timer count back to 0), an already-aborted
+signal (no job request, job id still reported), resuming the same job from its id, and a genuine five-failure run with
+a signal attached still ending with the existing message. `AnalyzingView.test.jsx` (**6 tests**) covers the lifecycle:
+unmount asks for polling to stop, a stored job id resumes, and a re-render with fresh callbacks neither aborts nor
+restarts. `App.test.jsx` (15 → **16**) drives the real component: a 202 upload polls, Escape unmounts the view, the
+request count stops growing, and the session is still "Analyzing…" rather than an error. Full frontend suite **481
+passed**. `app/static` was rebuilt (`index-_DJCsTjv.js`); no backend, API contract or job-lifecycle change.
 
 #### Next move
 1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job

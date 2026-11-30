@@ -39,6 +39,29 @@ function nextPollWaitMs(waitMs, suggestedMs) {
   return Math.min(JOB_POLL_MAX_INTERVAL_MS, Math.max(suggestedMs, waitMs * 1.5));
 }
 
+// A deliberate abort (the analyzing view was left) is not a polling failure: it
+// is never counted towards the retry limit and never becomes a user-facing
+// error. It also never asks the server to cancel anything -- aborting a GET only
+// closes this browser's end of it, and the job keeps running.
+function pollAbortError() {
+  return new DOMException('The job polling was stopped.', 'AbortError');
+}
+
+// The wait before the next poll, interruptible: leaving the view during a 30 s
+// wait must not still send one more request. The timer is always cleared, so an
+// aborted poll leaves nothing pending.
+function pollDelay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(pollAbortError()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(pollAbortError()); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // Polls one job row to a terminal state and resolves with the whole poll body,
 // because an analysis job carries `result` while an export job carries
 // `download_url` instead. Components never see this: each caller below turns
@@ -57,19 +80,28 @@ function nextPollWaitMs(waitMs, suggestedMs) {
 // HTML error page, say). Only JOB_POLL_MAX_CONSECUTIVE_FAILURES in a row is a
 // reason to stop, and even then the message says the job may still be running.
 // An ordinary 4xx is a real answer about this job and is reported immediately.
-async function pollJob(jobId, failureMessage) {
+//
+// An optional `signal` stops the loop when the view that started it goes away:
+// the request in flight and the wait before the next one are both interruptible,
+// and the rejection is an AbortError rather than a failure of the job.
+async function pollJob(jobId, failureMessage, { signal } = {}) {
   const url = `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`;
   let waitMs = null;
   let consecutiveFailures = 0;
   for (;;) {
+    // An already-aborted signal never sends a request at all.
+    if (signal?.aborted) throw pollAbortError();
+
     // One poll attempt. A dropped connection and a body that is not the job row
     // (an HTML error page, say) both leave `body` null: a transient failure below.
     let res = null;
     let body = null;
     try {
-      res = await fetch(url);
+      res = await fetch(url, { signal });
       body = await res.json();
     } catch (e) {
+      // A poll cancelled from here is not a failure of the job or of the link.
+      if (signal?.aborted) throw pollAbortError();
       // Offline, DNS failure, reset connection, or a body that is not JSON.
     }
 
@@ -88,7 +120,7 @@ async function pollJob(jobId, failureMessage) {
         throw new Error(body.error?.message || failureMessage);
       }
       waitMs = nextPollWaitMs(waitMs, suggestedPollMs(body));
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      await pollDelay(waitMs, signal);
       continue;
     }
 
@@ -101,12 +133,12 @@ async function pollJob(jobId, failureMessage) {
       );
     }
     waitMs = nextPollWaitMs(waitMs, JOB_POLL_FALLBACK_MS);
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    await pollDelay(waitMs, signal);
   }
 }
 
-async function pollAnalysisJob(jobId) {
-  const body = await pollJob(jobId, 'The analysis failed.');
+async function pollAnalysisJob(jobId, options) {
+  const body = await pollJob(jobId, 'The analysis failed.', options);
   if (!body.result) throw new Error('The analysis finished, but its result is no longer available.');
   return body.result;
 }
@@ -121,13 +153,16 @@ async function fetchJobArtifact(jobId, failureMessage) {
   return res;
 }
 
-export async function analyzeFile(file, columnOverrides) {
+export async function analyzeFile(file, columnOverrides, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   formData.append('file', file);
   if (columnOverrides && Object.keys(columnOverrides).length > 0) {
     formData.append('column_overrides', JSON.stringify(columnOverrides));
   }
 
+  // The upload itself is deliberately not abortable: the server may already have
+  // accepted it, and its response is what carries the job id the polling (and a
+  // later resume) needs. Only the polling that follows stops with the view.
   const res = await fetch(`${API_BASE}/api/analyze`, {
     method: 'POST',
     body: formData,
@@ -137,7 +172,10 @@ export async function analyzeFile(file, columnOverrides) {
 
   if (res.status === 202) {
     if (!body.job_id) throw new Error('The server queued this analysis but returned no job id.');
-    return pollAnalysisJob(body.job_id);
+    // Reported as soon as the server accepts the job, so a view that is left
+    // before the result can pick the same job up again instead of starting over.
+    if (onJobQueued) onJobQueued(body.job_id);
+    return pollAnalysisJob(body.job_id, { signal });
   }
 
   if (!res.ok) {
@@ -148,6 +186,13 @@ export async function analyzeFile(file, columnOverrides) {
   }
 
   return body;
+}
+
+// Re-attaches to a queued analysis whose browser-side polling was stopped because
+// its view was left. The job never stopped: this only resumes checking the same
+// job id, so a result that arrived meanwhile is returned instead of lost.
+export async function resumeAnalysisJob(jobId, options) {
+  return pollAnalysisJob(jobId, options);
 }
 
 export async function analyzeCombined(files) {

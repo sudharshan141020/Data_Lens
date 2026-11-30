@@ -1807,3 +1807,38 @@ request count stops growing); a good poll resetting the count; a `0` hint and `u
 reported immediately. Full frontend suite **468 passed**.
 
 **Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `app/static` (rebuilt), `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-11-30 — Leaving the analyzing view stops the polling, not the job
+
+**Why.** The client waits for an analysis for as long as the server needs it, which is right, but nothing stopped the
+wait when the person left the analyzing view: switching to another session, going home with Escape or the logo, or
+closing the tab left the browser polling a job nobody was looking at. On a long queue that is minutes of pointless
+requests from a page the person is no longer reading.
+
+**What changed.**
+- `frontend/src/api.js`: `pollJob` takes an optional `AbortSignal`. An already-aborted signal sends no request at all;
+  one that fires later cancels both the request in flight and the wait before the next poll. Either way the loop ends
+  with an `AbortError`, which is not a polling failure: it never counts towards the five-failure limit and never shows
+  the "may still be running" message. `analyzeFile` gains an `onJobQueued` callback that reports the job id as soon as
+  the server accepts it, and a new `resumeAnalysisJob(jobId, { signal })` keeps checking that same job later.
+- `frontend/src/components/AnalyzingView.jsx` (new): the analyzing view now owns the polling lifecycle — its unmount
+  stops the polling, and a session that carries a job id resumes checking when it is shown again.
+- `frontend/src/App.jsx`: one `AbortController` per session; an abort leaves the session exactly as it was (still
+  running) instead of turning it into an error.
+- Nothing is sent to the server to stop anything: aborting only closes this browser's own requests, and the job keeps
+  running and stays readable as before.
+
+**Not changed:** the five consecutive transient failures, the reset after a readable row, immediate 4xx handling,
+server-reported terminal states, the absence of a client deadline, the ×1.5 backoff, the 500 ms/30 s interval bounds,
+the user-safe message, and the API contract.
+
+**Tests.** `frontend/src/api.test.js` grew from 61 to **66 tests**: aborting during a request in flight, aborting
+during a pending 30-second wait (no extra request and no timer left behind), an already-aborted signal (no job request,
+job id still reported), resuming from the stored job id, and a genuine five-failure run with a signal attached still
+ending with the existing message. `AnalyzingView.test.jsx` adds **6** lifecycle tests (unmount stops polling, a job id
+resumes, a re-render does neither). `App.test.jsx` (15 → **16**) uploads to a 202 backend, presses Escape, and checks
+that the polling requests stop, with the session still shown as "Analyzing…". Full frontend suite **481 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `frontend/src/App.jsx`, `frontend/src/App.test.jsx`,
+`frontend/src/components/AnalyzingView.jsx` (new), `frontend/src/components/AnalyzingView.test.jsx` (new),
+`app/static` (rebuilt), `HANDOFF.md`, `CHANGELOG.md`.

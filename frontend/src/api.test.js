@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  analyzeFile, analyzeCombined, analyzeJoined, compareFiles, loadSampleFile, SAMPLE_DATASETS,
+  analyzeFile, resumeAnalysisJob, analyzeCombined, analyzeJoined, compareFiles, loadSampleFile, SAMPLE_DATASETS,
   createShareLink, revokeShareLink, fetchSharedAnalysis, exportPdf, exportHtml, exportCode, serializeFilters, runHypothesisTest, PersonalDataError, downloadCleanedCsv,
 } from './api';
 
@@ -293,6 +293,126 @@ describe('transient polling failures and the polling interval', () => {
     await expect(analyzeFile(csv('a.csv'))).rejects.toThrow('Job not found.');
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
+});
+
+// Leaving the analyzing view stops the browser-side polling without touching the
+// job: the request in flight and the wait before the next one both end, and the
+// rejection is an AbortError the UI ignores, not a "job failed" message.
+describe('stopping polling when the analyzing view is left', () => {
+  async function withFakeTimers(run) {
+    vi.useFakeTimers();
+    try { await run(); } finally { vi.useRealTimers(); }
+  }
+
+  it('aborts the request in flight and stops the loop', () => withFakeTimers(async () => {
+    const controller = new AbortController();
+    let polls = 0;
+    const fetchFn = vi.fn((url, init) => {
+      if (url === '/api/analyze') return Promise.resolve(reply({ status: 202, body: { job_id: 'job-abort' } }));
+      polls += 1;
+      // A real fetch rejects with an AbortError once its signal fires mid-request.
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'), undefined, { signal: controller.signal });
+    const settled = analysis.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(polls).toBe(1);
+    expect(fetchFn.mock.calls[1][1].signal).toBe(controller.signal);
+
+    controller.abort();
+    const error = await settled;
+
+    // Not the polling-failure message: the job was never asked about and never failed.
+    expect(error.name).toBe('AbortError');
+    expect(error.message).not.toMatch(/may still be running|failed/i);
+    expect(polls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(polls).toBe(1);
+  }));
+
+  it('interrupts the wait before the next poll so no extra request is sent', () => withFakeTimers(async () => {
+    const controller = new AbortController();
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-wait' } });
+      polls += 1;
+      return reply({ body: { job_id: 'job-wait', status: 'processing', poll_after_seconds: 30 } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'), undefined, { signal: controller.signal });
+    const settled = analysis.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000); // the 30 s wait is now pending
+
+    expect(polls).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    controller.abort();
+    const error = await settled;
+
+    expect(error.name).toBe('AbortError');
+    expect(vi.getTimerCount()).toBe(0); // the wait was cleared, not left dangling
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(polls).toBe(1);
+  }));
+
+  it('sends no request at all when the signal was already aborted', () => withFakeTimers(async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const onJobQueued = vi.fn();
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-early' } });
+      polls += 1;
+      return reply({ body: { job_id: 'job-early', status: 'processing' } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'), undefined, { signal: controller.signal, onJobQueued });
+
+    await expect(analysis).rejects.toMatchObject({ name: 'AbortError' });
+    expect(polls).toBe(0);
+    // The upload was still accepted, so its id is remembered for a later visit.
+    expect(onJobQueued).toHaveBeenCalledWith('job-early');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  }));
+
+  it('resumes the same job from its id when the view comes back', async () => {
+    const fetchFn = vi.fn(async () => reply({
+      body: { job_id: 'job-resume', status: 'completed', result: { ok: true } },
+    }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(resumeAnalysisJob('job-resume', {})).resolves.toEqual({ ok: true });
+    expect(fetchFn.mock.calls[0][0]).toBe('/api/jobs/job-resume');
+  });
+
+  it('still reports a genuine polling failure when the signal never fires', () => withFakeTimers(async () => {
+    const controller = new AbortController(); // never aborted
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-sick' } });
+      polls += 1;
+      return reply({ ok: false, status: 503, body: {} });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'), undefined, { signal: controller.signal });
+    const settled = analysis.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const error = await settled;
+
+    // The signal only changes what an abort does, not the retry rules.
+    expect(error.name).not.toBe('AbortError');
+    expect(error.message).toMatch(/may still be running/i);
+    expect(polls).toBe(5);
+  }));
 });
 
 describe('multi-file endpoints', () => {

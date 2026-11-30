@@ -302,6 +302,39 @@ describe('App (integration, real backend response)', () => {
     expect(screen.queryByRole('menuitem', { name: /revoke share link/i })).not.toBeInTheDocument();
   });
 
+  it('leaving the analyzing view stops polling without calling the job failed', async () => {
+    const jobPolls = [];
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (url === '/api/analyze') {
+        return { ok: true, status: 202, json: async () => ({ job_id: 'job-quiet', status: 'queued' }) };
+      }
+      if (url === '/api/jobs/job-quiet') {
+        jobPolls.push(url);
+        return { ok: true, status: 200, json: async () => ({ job_id: 'job-quiet', status: 'processing', poll_after_seconds: 0.5 }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ detail: `unexpected request in test: ${url}` }) };
+    }));
+
+    render(<App />);
+    const input = document.querySelector('input[type="file"]');
+    fireEvent.change(input, { target: { files: [new File(['a,b\n1,2'], 'sales.csv', { type: 'text/csv' })] } });
+
+    // The analyzing view is up and its polling has started.
+    await screen.findByText(/Reading sales\.csv/);
+    await vi.waitFor(() => expect(jobPolls.length).toBeGreaterThan(0));
+
+    escape(); // home: the analyzing view unmounts
+    expect(screen.queryByText(/Reading sales\.csv/)).not.toBeInTheDocument();
+
+    const pollsWhenLeft = jobPolls.length;
+    await new Promise((r) => setTimeout(r, 1300)); // room for two 500 ms polls, if it kept going
+
+    expect(jobPolls).toHaveLength(pollsWhenLeft);
+    // Still running, not failed: leaving the view never becomes an error.
+    expect(screen.getByText('Analyzing…')).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn't analyze/)).not.toBeInTheDocument();
+  });
+
   describe('the reports that follow the filter bar', () => {
     const rows = analysis.v2.filterable_data.rows;
     const westRows = rows.filter((r) => r.Region === 'West');
