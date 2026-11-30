@@ -10,14 +10,23 @@ const API_BASE = import.meta.env.VITE_API_BASE || '';
 // resolves to exactly one analysis object, whether the server ran it inline or
 // queued it.
 const JOB_POLL_FALLBACK_MS = 1000;
-const JOB_POLL_TIMEOUT_MS = 15 * 60 * 1000;
+// Between polls the wait grows from the server's hint up to this ceiling, so a
+// job waiting in a long queue is not polled thousands of times while it waits.
+const JOB_POLL_MAX_INTERVAL_MS = 30 * 1000;
 
 // Polls one job row to a terminal state and resolves with the whole poll body,
 // because an analysis job carries `result` while an export job carries
 // `download_url` instead. Components never see this: each caller below turns
 // the body back into the value its inline (non-queued) counterpart returns.
+//
+// There is deliberately no client-side deadline. A worker's hard limit is one
+// hour and an accepted job can wait behind others, so a browser that gave up
+// early would report a failure for work that is still running. Only the server
+// ends this loop: a completed job, a genuine failure from the worker or the
+// stale-job sweep, or a cancelled job. Until then it keeps polling, backing off
+// to JOB_POLL_MAX_INTERVAL_MS.
 async function pollJob(jobId, failureMessage) {
-  const deadline = Date.now() + JOB_POLL_TIMEOUT_MS;
+  let waitMs = null;
   for (;;) {
     const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`);
     const body = await res.json();
@@ -31,10 +40,10 @@ async function pollJob(jobId, failureMessage) {
       // The worker reports the same message the inline path would have returned.
       throw new Error(body.error?.message || failureMessage);
     }
-    if (Date.now() >= deadline) {
-      throw new Error('The job is taking longer than expected. Please try again.');
-    }
-    const waitMs = body.poll_after_seconds ? body.poll_after_seconds * 1000 : JOB_POLL_FALLBACK_MS;
+    const suggestedMs = body.poll_after_seconds ? body.poll_after_seconds * 1000 : JOB_POLL_FALLBACK_MS;
+    waitMs = waitMs === null
+      ? Math.min(suggestedMs, JOB_POLL_MAX_INTERVAL_MS)
+      : Math.min(JOB_POLL_MAX_INTERVAL_MS, Math.max(suggestedMs, waitMs * 1.5));
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 }

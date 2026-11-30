@@ -119,6 +119,14 @@ recorded in the Phase 2 note is the count before PR #3's nine trailing-slash tes
 (Vitest, 29 files). Both were run locally. The Playwright smoke test passed in CI for PR #3's head `5927d08`; it was not
 run in the local Linux sandbox (missing browser system libraries), so that result is CI, not local.
 
+**Merge into the feature branch (2026-11-30).** `origin/develop` (`e30bffe`, PR #4) was merged locally into
+`freebuff/fa7e4c05bc3af02e76b2284c` as merge commit `3dff878` (parents `ffb91de` and `e30bffe`); nothing was pushed.
+The merge keeps both lines: develop's rate-limit middleware and documentation, and this branch's share guard, async
+jobs, datasets, secrets, and job-based compare/exports. Conflicts were limited to this file and
+`tests/test_rate_limit.py`; the removed "body is parsed and validated before the budget is spent" test asserted the
+ordering the middleware deliberately reversed, so develop's rewrite replaced it. Test counts after the merge: 625
+backend (626 with the F-1 fix below), 454 frontend, 11 pre-existing pandas warnings.
+
 ## What it is
 A universal, rule-based data analytics platform (originally "Sales Insights
 Ledger," renamed to **DataLens**). Upload any CSV/Excel file → it detects
@@ -1065,6 +1073,27 @@ whose worker still tries to finish, a finished job, an unknown id, plus retry
 success, a refused publish, an expired upload, and the wrong-state 404/409s.
 Full backend suite **592 passed**.
 
+##### Phase 4 review — the poll outlives the task, the job row outlives the poll
+The API client gave up after **15 minutes** (`JOB_POLL_TIMEOUT_MS`) and threw "The job is taking longer than expected.
+Please try again." A worker's hard limit is **3600 s** (`CELERY_TASK_TIME_LIMIT`) and an accepted job can wait behind
+others until the published-queue cutoff (**72 h**), so the browser could report a failure for an analysis that was
+still running — and the user never saw the result that arrived.
+
+`frontend/src/api.js` now has no client-side deadline. `pollJob` keeps polling until the server reports a terminal
+state: `completed`, `failed` (a worker error, or a stale row the sweep failed with its user-safe message and status
+504), or `cancelled`. The row is the only authority on failure, which is what keeps a genuine task failure and a stale
+job distinguishable from a poll that merely outlived the old window. The wait between polls backs off from the
+server's `poll_after_seconds` hint to at most **30 s**, so a one-hour job is about 120 requests rather than 3,600.
+Inline mode is untouched, and no API contract, response field or privacy rule changed.
+
+Tests: `frontend/src/api.test.js` polls a job for 20 minutes at 30 s intervals and resolves with its real result
+(full frontend suite **454 passed**); `tests/test_jobs.py` keeps a 16-minute-old `processing` row `processing` through
+a sweep and a poll (54 job tests, full backend suite **626 passed**, 11 pre-existing pandas warnings). `app/static`
+was rebuilt from the changed source.
+
+Known limitation: without Celery beat, a job stranded before publish is never swept, so a client that no longer times
+out will poll it indefinitely; beat (part of `docker-compose.yml`) is what turns that into a terminal 504.
+
 #### Next move
 1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
    rows; they still run inline even in `celery` mode. Finished rows themselves
@@ -1076,6 +1105,11 @@ Full backend suite **592 passed**.
 3. Secret store follow-ups: a key-rotation path that re-seals every row under a
    new key, and per-owner secret names once authentication gives a secret a user
    to belong to.
+4. Outstanding review findings, not yet fixed: no cap on the number of
+   outstanding jobs a client can create (F-2); `GET /api/datasets` is
+   unauthenticated and unfiltered (F-3); a queued job's object is written before
+   its row is committed (F-4); and `create_all` still cannot add a column to an
+   existing table, so models need Alembic before the next schema change (F-7).
 
 ### Relevant files
 - `app/secrets.py` (new): master-key validation and AES-256-GCM sealing, the
@@ -1149,9 +1183,10 @@ Full backend suite **592 passed**.
 - Workspace
   `/workspace/chats/fa7e4c05bc3af02e76b2284c`,
   branch `freebuff/fa7e4c05bc3af02e76b2284c`.
-  HEAD adds the Phase 3 wiring on top of `79ecdf3` (Phase 3 persistence),
-  `e9d80b5` (Phase 2),
-  `7f768e1`, `a3b6b1c`, `a240baf`.
+  HEAD is the local merge of `origin/develop` (`e30bffe`) into the Phase 4 line
+  (`ffb91de`), plus the Phase 4 polling-client fix, on top of `79ecdf3`
+  (Phase 3 persistence), `e9d80b5` (Phase 2), `7f768e1`, `a3b6b1c`, `a240baf`.
+  Nothing is pushed.
 - `venv/` and `frontend/node_modules` are gitignored/lost on restore; rebuild
   with `python3 -m venv venv && venv/bin/pip install -q -r requirements-dev.txt`
   and frontend `npm ci`.
@@ -1177,5 +1212,7 @@ Full backend suite **592 passed**.
 - 30MB text/plain body → **413**.
 - 30MB multipart upload → 400.
 - `Content-Length: 100` lie on a streamed body → 400 from uvicorn.
-- 141 share/guard/rate/body/api tests pass after the Phase 3 wiring, and
-  `tests/test_persistence.py` (11 tests) passes against SQLite.
+- Post-merge full-suite check: **626 backend tests** pass (11 pre-existing
+  pandas/`dateutil` warnings) and **454 frontend tests** pass;
+  `tests/test_jobs.py` (54 tests) runs with Celery eager mode and
+  `tests/test_persistence.py` (11 tests) against SQLite.

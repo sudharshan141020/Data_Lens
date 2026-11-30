@@ -1756,3 +1756,27 @@ drains the rest of the body instead — so no code changed for it.
 
 **Files:** `app/rate_limit.py`, `app/main.py`, `tests/test_rate_limit.py`, `HANDOFF.md`, `PROJECT_STATUS.md`,
 `CHANGELOG.md`.
+
+## 2026-11-30 — A still-running job is no longer reported as failed by the browser
+
+**Why.** The API client stopped polling after 15 minutes and threw "The job is taking longer than expected. Please try
+again." But a queued job's real limits are elsewhere: `CELERY_TASK_TIME_LIMIT` is one hour, and a published job may
+legitimately wait behind others (the server's published-queue cutoff is 72 hours). So the browser could tell the user an
+analysis had failed while a worker was still running it — and the finished result was never shown.
+
+**What changed.**
+- `frontend/src/api.js`: the client-side deadline is gone. Polling continues until the server reports a terminal state:
+  `completed`, a genuine `failed` (a worker error, or a stale row the server-side sweep failed with its user-safe
+  message and status 504), or `cancelled`. The job row is the only authority on whether an analysis failed.
+- The wait between polls now backs off from the server's `poll_after_seconds` hint to at most 30 seconds, so a long
+  wait does not become thousands of requests.
+- No backend, API-contract or inline-mode change: a deployment without a worker still answers with the analysis and
+  never polls.
+
+**Tests.** `frontend/src/api.test.js` polls a job for 20 minutes at 30-second intervals and resolves with its real
+result instead of failing at the old 15-minute mark (47 tests in that file; full frontend suite 454 passed).
+`tests/test_jobs.py` keeps a 16-minute-old `processing` row `processing` through a sweep and a poll (54 job tests;
+full backend suite 626 passed, 11 pre-existing pandas warnings).
+
+**Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `app/static` (rebuilt), `tests/test_jobs.py`,
+`HANDOFF.md`, `CHANGELOG.md`.

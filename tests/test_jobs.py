@@ -452,6 +452,24 @@ def test_fresh_and_finished_jobs_are_left_alone(queued):
     assert storage.object_exists(queued_uri) and storage.object_exists(processing_uri)
 
 
+def test_a_job_running_past_the_old_client_poll_window_is_still_running(queued):
+    """The API client used to give up after 15 minutes and report a failure. A job
+    running longer than that, but still inside the worker's one-hour limit, must
+    stay ``processing``: the row -- not the browser -- decides whether an
+    analysis failed."""
+    job_id, uri = _stranded_job(age_minutes=16, status=JobStatus.PROCESSING)
+
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.PROCESSING
+        state = jobs.job_state(job)
+    assert state["status"] == JobStatus.PROCESSING
+    assert state["error"] is None
+    assert storage.object_exists(uri)
+
+
 def test_the_cutoffs_are_configurable_and_ignore_unusable_values(queued, monkeypatch):
     monkeypatch.setenv(jobs.STALE_QUEUED_ENV, "5")
     job_id, _uri = _stranded_job(age_minutes=6)

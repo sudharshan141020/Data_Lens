@@ -84,6 +84,33 @@ describe('queued analysis (202, job id, polling)', () => {
     await expect(analyzeFile(csv('a.csv'))).rejects.toThrow('returned no job id');
   });
 
+  it('keeps polling a long-running job instead of reporting a failure when the old window expired', async () => {
+    // A job can run for an hour (the worker's hard limit) and wait behind others
+    // before that. The browser used to give up after 15 minutes and report the
+    // still-running job as a failure; only the server's terminal state may do that.
+    vi.useFakeTimers();
+    try {
+      const fetchFn = vi.fn()
+        .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-slow' } }));
+      for (let i = 0; i < 40; i += 1) {
+        fetchFn.mockResolvedValueOnce(reply({
+          body: { job_id: 'job-slow', status: 'processing', progress: 50, poll_after_seconds: 30 },
+        }));
+      }
+      fetchFn.mockResolvedValueOnce(reply({ body: { job_id: 'job-slow', status: 'completed', result: { ok: true } } }));
+      vi.stubGlobal('fetch', fetchFn);
+
+      const analysis = analyzeFile(csv('a.csv'));
+      // 40 polls 30 s apart is 20 minutes, well past the removed 15-minute cap.
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+
+      await expect(analysis).resolves.toEqual({ ok: true });
+      expect(fetchFn.mock.calls.filter(([url]) => url === '/api/jobs/job-slow')).toHaveLength(41);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('says the result is gone instead of resolving with nothing', async () => {
     const fetchFn = vi.fn()
       .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-3' } }))
