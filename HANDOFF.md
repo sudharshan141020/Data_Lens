@@ -1094,6 +1094,29 @@ was rebuilt from the changed source.
 Known limitation: without Celery beat, a job stranded before publish is never swept, so a client that no longer times
 out will poll it indefinitely; beat (part of `docker-compose.yml`) is what turns that into a terminal 504.
 
+##### Phase 4 review follow-up — a polling hiccup is not a failed job
+`pollJob` treated any poll that did not produce a job row as a verdict: `fetch` rejecting (offline, DNS, a reset
+connection), an HTTP 5xx from a proxy or a restarting API, and a body that was not the row (an HTML error page) all
+threw out of the loop, so the UI reported the analysis as failed while its row was still `processing`. The gap
+existed before, but removing the deadline made long waits ordinary rather than rare.
+
+Those three are now retried on the same backoff: up to **5 consecutive** failures, after which the client stops with
+"This job may still be running, but its status could not be checked. Reload the page to check again." A valid
+`queued`/`processing` row resets the count. An ordinary 4xx is still answered at once from its `detail`, and a
+terminal `failed`/`cancelled` row still ends the loop with the worker's message. There is still no client deadline,
+and a polling problem is never converted into a server-side job failure.
+
+The interval is also bounded from below now: the hint is used only when it is a positive finite number (missing,
+zero, negative, string, `NaN`, `Infinity` → 1 s) and is clamped to **500 ms … 30 s**; growth stays ×1.5 with the 30 s
+ceiling, so a `0` or malformed hint cannot become a tight loop.
+
+Verified: `frontend/src/api.test.js` grew from 47 to **61 tests** under fake timers — a dropped connection, a 5xx and
+an HTML body each recovering to a real result; five failures in a row producing the new message and stopping (the
+request count stops growing); a good poll resetting the count; a `0` hint and `undefined` / `-5` / `0.001` / `"1"` /
+`Infinity` / `NaN` hints each waiting at least 500 ms; the measured 10 s → 15 s → 22.5 s → 30 s schedule; and a 4xx
+reported immediately. Full frontend suite **468 passed**. `app/static` was rebuilt with `npm run build:static`
+(`index-BYlq6bup.js`); no backend, API contract or lifecycle change.
+
 #### Next move
 1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
    rows; they still run inline even in `celery` mode. Finished rows themselves

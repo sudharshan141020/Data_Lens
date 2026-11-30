@@ -1780,3 +1780,30 @@ full backend suite 626 passed, 11 pre-existing pandas warnings).
 
 **Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `app/static` (rebuilt), `tests/test_jobs.py`,
 `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-11-30 — A polling hiccup is no longer reported as a failed job
+
+**Why.** The client above now waits for a job as long as the server takes, which makes individual polls worth retrying.
+Before this, any poll that did not produce a job row threw straight out of the loop: a dropped connection
+(`fetch` rejecting), an HTTP 5xx from a proxy or a restarting API, or a response body that was not the row at all (an
+HTML error page). The user saw "The analysis failed" while the job row was still `processing` and a worker was still
+running it. Long waits were rare when the browser gave up after 15 minutes; without that deadline they are ordinary.
+
+**What changed.**
+- `frontend/src/api.js`: those three failures are retried on the existing polling backoff, up to **5 consecutive**
+  times. A valid `queued`/`processing` row resets the count. After five in a row the client stops and says
+  "This job may still be running, but its status could not be checked. Reload the page to check again." — a polling
+  problem is never turned into a server-side job failure.
+- An ordinary 4xx is still reported at once from its `detail`, and a terminal `failed`/`cancelled` row still ends the
+  loop with the worker's message. There is still no client-side deadline.
+- The interval now has a floor: the server hint is used only when it is a positive finite number (missing, zero,
+  negative, string, `NaN` and `Infinity` fall back to 1 s) and is clamped to **500 ms … 30 s**. Growth is unchanged
+  (×1.5, 30 s ceiling), so a `0` or malformed hint can no longer produce a tight request loop.
+
+**Tests.** `frontend/src/api.test.js` grew from 47 to **61 tests** under fake timers: a dropped connection, a 5xx and
+an HTML body each recovering to the real result; five failures in a row producing the new message and stopping (the
+request count stops growing); a good poll resetting the count; a `0` hint and `undefined` / `-5` / `0.001` / `"1"` /
+`Infinity` / `NaN` hints each waiting at least 500 ms; the measured 10 s → 15 s → 22.5 s → 30 s schedule; and a 4xx
+reported immediately. Full frontend suite **468 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `app/static` (rebuilt), `HANDOFF.md`, `CHANGELOG.md`.

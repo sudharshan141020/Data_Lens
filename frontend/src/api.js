@@ -10,9 +10,34 @@ const API_BASE = import.meta.env.VITE_API_BASE || '';
 // resolves to exactly one analysis object, whether the server ran it inline or
 // queued it.
 const JOB_POLL_FALLBACK_MS = 1000;
+// A newly accepted job can come back with a tiny or nonsensical hint; nothing
+// may poll the server faster than this, so a bad value cannot become a tight loop.
+const JOB_POLL_MIN_INTERVAL_MS = 500;
 // Between polls the wait grows from the server's hint up to this ceiling, so a
 // job waiting in a long queue is not polled thousands of times while it waits.
 const JOB_POLL_MAX_INTERVAL_MS = 30 * 1000;
+// How many polls in a row may fail to produce a job row (a dropped connection, a
+// 5xx, a body that is not the row) before the browser stops asking. None of those
+// say the job failed: it may still be running on the server.
+const JOB_POLL_MAX_CONSECUTIVE_FAILURES = 5;
+
+// The server's suggested wait, in milliseconds, held inside a sane range. A hint
+// that is missing, zero, negative, not a number or infinite is not a schedule, so
+// the default is used instead; a valid hint is never allowed below the floor.
+function suggestedPollMs(body) {
+  const hint = body && body.poll_after_seconds;
+  const hintedMs = typeof hint === 'number' && Number.isFinite(hint) && hint > 0
+    ? hint * 1000
+    : JOB_POLL_FALLBACK_MS;
+  return Math.max(JOB_POLL_MIN_INTERVAL_MS, Math.min(hintedMs, JOB_POLL_MAX_INTERVAL_MS));
+}
+
+// The first wait is the server's hint; after that each wait grows by half again,
+// never below the hint and never past the ceiling.
+function nextPollWaitMs(waitMs, suggestedMs) {
+  if (waitMs === null) return suggestedMs;
+  return Math.min(JOB_POLL_MAX_INTERVAL_MS, Math.max(suggestedMs, waitMs * 1.5));
+}
 
 // Polls one job row to a terminal state and resolves with the whole poll body,
 // because an analysis job carries `result` while an export job carries
@@ -25,25 +50,58 @@ const JOB_POLL_MAX_INTERVAL_MS = 30 * 1000;
 // ends this loop: a completed job, a genuine failure from the worker or the
 // stale-job sweep, or a cancelled job. Until then it keeps polling, backing off
 // to JOB_POLL_MAX_INTERVAL_MS.
+//
+// A poll that fails for a reason that says nothing about the job is retried on
+// the same backoff instead of being reported as a failed job: a dropped
+// connection, an HTTP 5xx, or a response body that is not the job row (a proxy's
+// HTML error page, say). Only JOB_POLL_MAX_CONSECUTIVE_FAILURES in a row is a
+// reason to stop, and even then the message says the job may still be running.
+// An ordinary 4xx is a real answer about this job and is reported immediately.
 async function pollJob(jobId, failureMessage) {
+  const url = `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`;
   let waitMs = null;
+  let consecutiveFailures = 0;
   for (;;) {
-    const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`);
-    const body = await res.json();
-    if (!res.ok) {
-      throw new Error(typeof body.detail === 'string' ? body.detail : 'The job could not be read.');
+    let body = null;
+    let jobError = null;
+    try {
+      const res = await fetch(url);
+      if (res.status >= 400 && res.status < 500) {
+        // The server gave a definite answer about this job (gone, forbidden, ...).
+        let detail = null;
+        try { detail = await res.json(); } catch (e) { /* non-JSON error body */ }
+        jobError = typeof detail?.detail === 'string' ? detail.detail : 'The job could not be read.';
+      } else if (res.ok) {
+        // A body this cannot parse leaves `body` null: a transient failure.
+        body = await res.json();
+      }
+    } catch (e) {
+      // fetch itself threw (offline, DNS, connection reset): transient.
     }
-    if (body.status === 'completed') {
-      return body;
+
+    if (jobError !== null) throw new Error(jobError);
+
+    if (body !== null) {
+      consecutiveFailures = 0;
+      if (body.status === 'completed') {
+        return body;
+      }
+      if (body.status === 'failed' || body.status === 'cancelled') {
+        // The worker reports the same message the inline path would have returned.
+        throw new Error(body.error?.message || failureMessage);
+      }
+      waitMs = nextPollWaitMs(waitMs, suggestedPollMs(body));
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
     }
-    if (body.status === 'failed' || body.status === 'cancelled') {
-      // The worker reports the same message the inline path would have returned.
-      throw new Error(body.error?.message || failureMessage);
+
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= JOB_POLL_MAX_CONSECUTIVE_FAILURES) {
+      throw new Error(
+        'This job may still be running, but its status could not be checked. Reload the page to check again.',
+      );
     }
-    const suggestedMs = body.poll_after_seconds ? body.poll_after_seconds * 1000 : JOB_POLL_FALLBACK_MS;
-    waitMs = waitMs === null
-      ? Math.min(suggestedMs, JOB_POLL_MAX_INTERVAL_MS)
-      : Math.min(JOB_POLL_MAX_INTERVAL_MS, Math.max(suggestedMs, waitMs * 1.5));
+    waitMs = nextPollWaitMs(waitMs, JOB_POLL_FALLBACK_MS);
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 }

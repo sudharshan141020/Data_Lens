@@ -120,6 +120,207 @@ describe('queued analysis (202, job id, polling)', () => {
   });
 });
 
+// A poll can fail for reasons that say nothing about the job: a dropped network,
+// an HTTP 5xx, or a body that is not the job row at all (a proxy's error page).
+// Those are retried; only the job row may report the analysis as failed.
+describe('transient polling failures and the polling interval', () => {
+  const jobPolls = (fetchFn, id) => fetchFn.mock.calls.filter(([url]) => url === `/api/jobs/${id}`).length;
+
+  async function withFakeTimers(run) {
+    vi.useFakeTimers();
+    try { await run(); } finally { vi.useRealTimers(); }
+  }
+
+  it('retries a dropped connection and still resolves when the job completes', () => withFakeTimers(async () => {
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-net' } });
+      polls += 1;
+      if (polls === 1) throw new TypeError('Failed to fetch');
+      if (polls === 2) return reply({ body: { job_id: 'job-net', status: 'processing', poll_after_seconds: 1 } });
+      return reply({ body: { job_id: 'job-net', status: 'completed', result: { ok: true } } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await expect(analysis).resolves.toEqual({ ok: true });
+    expect(polls).toBe(3);
+    expect(fetchFn).toHaveBeenCalledTimes(4);
+  }));
+
+  it('retries an HTTP 5xx and still resolves when the job completes', () => withFakeTimers(async () => {
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-5xx' } });
+      polls += 1;
+      if (polls === 1) return reply({ ok: false, status: 503, body: {} });
+      if (polls === 2) return reply({ body: { job_id: 'job-5xx', status: 'queued', poll_after_seconds: 1 } });
+      return reply({ body: { job_id: 'job-5xx', status: 'completed', result: { ok: true } } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await expect(analysis).resolves.toEqual({ ok: true });
+    expect(polls).toBe(3);
+  }));
+
+  it('retries a body that is not the job row (an HTML error page, say) and recovers', () => withFakeTimers(async () => {
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-html' } });
+      polls += 1;
+      if (polls === 1) {
+        return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+      }
+      if (polls === 2) return reply({ body: { job_id: 'job-html', status: 'queued', poll_after_seconds: 1 } });
+      return reply({ body: { job_id: 'job-html', status: 'completed', result: { ok: true } } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await expect(analysis).resolves.toEqual({ ok: true });
+    expect(polls).toBe(3);
+  }));
+
+  it('stops after five consecutive transient failures without calling the job failed', () => withFakeTimers(async () => {
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-down' } });
+      polls += 1;
+      return reply({ ok: false, status: 500, body: {} });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+    const settled = analysis.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/may still be running/i);
+    expect(error.message).toMatch(/could not be checked/i);
+    expect(error.message).not.toMatch(/analysis failed/i);
+    expect(polls).toBe(5);
+    expect(fetchFn).toHaveBeenCalledTimes(6);
+
+    // It stopped asking rather than polling for ever.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(polls).toBe(5);
+  }));
+
+  it('a valid job row resets the consecutive-failure count', () => withFakeTimers(async () => {
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-flaky' } });
+      polls += 1;
+      // Four failures, a good poll, four more failures, a good poll: never five in a row.
+      if (polls === 5 || polls === 10) {
+        return reply({ body: { job_id: 'job-flaky', status: 'processing', poll_after_seconds: 1 } });
+      }
+      if (polls === 11) return reply({ body: { job_id: 'job-flaky', status: 'completed', result: { ok: true } } });
+      return reply({ ok: false, status: 500, body: {} });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    await expect(analysis).resolves.toEqual({ ok: true });
+    expect(polls).toBe(11);
+  }));
+
+  it('does not poll faster than the 500 ms floor when the server hint is zero', () => withFakeTimers(async () => {
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-floor' } });
+      polls += 1;
+      if (polls === 1) return reply({ body: { job_id: 'job-floor', status: 'queued', poll_after_seconds: 0 } });
+      return reply({ body: { job_id: 'job-floor', status: 'completed', result: { ok: true } } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(polls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(501); // t = 1000 ms: the fallback, not a 0 ms loop
+    await expect(analysis).resolves.toEqual({ ok: true });
+    expect(polls).toBe(2);
+  }));
+
+  it.each([undefined, -5, 0.001, '1', Infinity, NaN])(
+    'a %s polling hint cannot cause rapid polling',
+    (hint) => withFakeTimers(async () => {
+      let polls = 0;
+      const queued = { job_id: 'job-hint', status: 'queued' };
+      if (hint !== undefined) queued.poll_after_seconds = hint;
+      const fetchFn = vi.fn(async (url) => {
+        if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-hint' } });
+        polls += 1;
+        if (polls === 1) return reply({ body: queued });
+        return reply({ body: { job_id: 'job-hint', status: 'completed', result: { ok: true } } });
+      });
+      vi.stubGlobal('fetch', fetchFn);
+
+      const analysis = analyzeFile(csv('a.csv'));
+      await vi.advanceTimersByTimeAsync(499);
+      expect(polls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(analysis).resolves.toEqual({ ok: true });
+      expect(polls).toBe(2);
+    }),
+  );
+
+  it('keeps the ×1.5 growth and the 30-second ceiling', () => withFakeTimers(async () => {
+    let complete = false;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze') return reply({ status: 202, body: { job_id: 'job-growth' } });
+      if (complete) return reply({ body: { job_id: 'job-growth', status: 'completed', result: { ok: true } } });
+      return reply({ body: { job_id: 'job-growth', status: 'processing', poll_after_seconds: 10 } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const analysis = analyzeFile(csv('a.csv'));
+
+    // Waits: 10 s, 15 s (1.5 ×), 22.5 s, then 30 s (1.5 × 22.5 s would be 33.75 s).
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(1);
+    await vi.advanceTimersByTimeAsync(1); // t = 10 s
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(2);
+    await vi.advanceTimersByTimeAsync(14_999); // t = 24.999 s
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(2);
+    await vi.advanceTimersByTimeAsync(1); // t = 25 s
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(3);
+    await vi.advanceTimersByTimeAsync(22_500); // t = 47.5 s
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(4);
+    await vi.advanceTimersByTimeAsync(30_000); // t = 77.5 s, capped
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(5);
+    await vi.advanceTimersByTimeAsync(30_000); // t = 107.5 s, still capped
+    expect(jobPolls(fetchFn, 'job-growth')).toBe(6);
+
+    complete = true;
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(analysis).resolves.toEqual({ ok: true });
+  }));
+
+  it('reports an ordinary 4xx poll response at once instead of retrying it', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-gone' } }))
+      .mockResolvedValueOnce(reply({ ok: false, status: 404, body: { detail: 'Job not found.' } }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(analyzeFile(csv('a.csv'))).rejects.toThrow('Job not found.');
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('multi-file endpoints', () => {
   it('analyzeCombined sends every file under "files"', async () => {
     const fetchFn = stubFetch(reply());
