@@ -451,6 +451,96 @@ describe('multi-file endpoints', () => {
   });
 });
 
+// /api/compare is the only other endpoint that answers 202 in queued mode
+// (/api/analyze-combined and /api/analyze-joined always answer inline), so it
+// inherits the same job lifecycle: a job id, the same /api/jobs/{id} row and the
+// same `result` field, and therefore the same abort-and-resume treatment.
+describe('a queued comparison (202, job id, polling)', () => {
+  async function withFakeTimers(run) {
+    vi.useFakeTimers();
+    try { await run(); } finally { vi.useRealTimers(); }
+  }
+
+  it('follows the job id to /api/jobs/{id} and returns that job\'s result', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-cmp', status: 'queued' } }))
+      .mockResolvedValueOnce(reply({
+        body: { job_id: 'job-cmp', status: 'completed', result: { result_a: {}, result_b: {}, diff: { name_a: 'jan.csv' } } },
+      }));
+    vi.stubGlobal('fetch', fetchFn);
+    const onJobQueued = vi.fn();
+
+    const out = await compareFiles(csv('jan.csv'), csv('feb.csv'), { onJobQueued });
+
+    expect(out).toEqual({ result_a: {}, result_b: {}, diff: { name_a: 'jan.csv' } });
+    expect(fetchFn.mock.calls.map((call) => call[0])).toEqual(['/api/compare', '/api/jobs/job-cmp']);
+    // Remembered before the first poll, so a view left immediately can resume it.
+    expect(onJobQueued).toHaveBeenCalledWith('job-cmp');
+  });
+
+  it('sends no poll at all when its signal was already aborted, and the upload still hands over the job id', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const onJobQueued = vi.fn();
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/compare') return reply({ status: 202, body: { job_id: 'job-cmp-early' } });
+      polls += 1;
+      return reply({ body: { job_id: 'job-cmp-early', status: 'processing' } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const comparison = compareFiles(csv('jan.csv'), csv('feb.csv'), { signal: controller.signal, onJobQueued });
+
+    await expect(comparison).rejects.toMatchObject({ name: 'AbortError' });
+    expect(polls).toBe(0);
+    expect(onJobQueued).toHaveBeenCalledWith('job-cmp-early');
+  });
+
+  it('stops on a mid-poll abort instead of reporting a failed comparison', () => withFakeTimers(async () => {
+    const controller = new AbortController();
+    const fetchFn = vi.fn((url, init) => {
+      if (url === '/api/compare') return Promise.resolve(reply({ status: 202, body: { job_id: 'job-cmp-abort' } }));
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const comparison = compareFiles(csv('jan.csv'), csv('feb.csv'), { signal: controller.signal });
+    const settled = comparison.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchFn.mock.calls[1][1].signal).toBe(controller.signal);
+    controller.abort();
+    const error = await settled;
+
+    expect(error.name).toBe('AbortError');
+    expect(error.message).not.toMatch(/could not be compared/i);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchFn.mock.calls.filter(([url]) => url.startsWith('/api/jobs/'))).toHaveLength(1);
+  }));
+
+  it('names the comparison when a queued one fails with no message of its own', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-cmp-bad' } }))
+      .mockResolvedValueOnce(reply({ body: { job_id: 'job-cmp-bad', status: 'failed' } }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(compareFiles(csv('jan.csv'), csv('feb.csv'))).rejects.toThrow('The files could not be compared.');
+  });
+
+  it('is resumed by the same helper and job endpoint as any other queued analysis', async () => {
+    const fetchFn = vi.fn(async () => reply({
+      body: { job_id: 'job-cmp', status: 'completed', result: { result_a: {}, result_b: {}, diff: { name_a: 'a' } } },
+    }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(resumeAnalysisJob('job-cmp', {})).resolves.toEqual({ result_a: {}, result_b: {}, diff: { name_a: 'a' } });
+    expect(fetchFn.mock.calls[0][0]).toBe('/api/jobs/job-cmp');
+  });
+});
+
 describe('sample datasets', () => {
   it('each sample has a unique id and a .csv filename', () => {
     const ids = SAMPLE_DATASETS.map((s) => s.id);

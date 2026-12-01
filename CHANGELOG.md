@@ -1859,3 +1859,30 @@ switching between two loading sessions polls only the one on screen and then res
 twice — on return. Full frontend suite **483 passed**.
 
 **Files:** `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `app/static` (rebuilt), `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-01 — A queued comparison stops polling when its view is left
+
+**Why.** The abort-and-resume lifecycle was written for single-file analysis. Auditing the other three multi-file
+flows showed that only one of them can be asynchronous: `/api/compare` answers `202` with a job id in worker mode
+(its row is a normal analysis row, so the poll returns the comparison under `result`), while `/api/analyze-combined`
+and `/api/analyze-joined` always run inline and never poll. A queued comparison therefore kept asking about its job
+after the comparing view was left, with no way to pick it up again — the same gap ordinary analysis had.
+
+**What changed.** `frontend/src/api.js`: `compareFiles(fileA, fileB, { signal, onJobQueued })` accepts the same
+options as `analyzeFile` — it reports the job id as soon as the server accepts it and passes the signal to the
+existing `pollJob`. `frontend/src/App.jsx`: `handleCompare` uses the existing `trackAnalysis` / `rememberJob` pair
+instead of its own promise handling, so one `AbortController` per session, stopping on leave or removal, and
+resuming the stored job on return all come from the same helpers. No new controller map, no change to `pollJob`,
+the retry rules, the error messages or the backend. Combine and join are deliberately left alone: they have no job
+id and nothing to abort.
+
+**Tests.** `frontend/src/api.test.js` (66 → **71**): a queued comparison follows its job id to `/api/jobs/{id}` and
+returns the result, remembers the id before the first poll, sends no poll when the signal was already aborted, stops
+on a mid-poll abort without the comparison failure message, keeps "The files could not be compared." for a failed row
+with no message, and resumes through `resumeAnalysisJob` like any other job. `frontend/src/App.test.jsx` (18 → **21**):
+leaving a queued comparison stops its requests and leaves it "Analyzing…", returning resumes the same job once
+(bounded growth), and removing it while loading stops polling. All three fail with the source change reverted.
+Full frontend suite **491 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/src/api.test.js`, `frontend/src/App.test.jsx`,
+`app/static` (rebuilt), `CHANGELOG.md`, `HANDOFF.md`.

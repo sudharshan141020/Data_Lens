@@ -1138,7 +1138,9 @@ since that session has no view left and can never be shown again. Aborting stops
 cancellation request is sent, the job keeps running, and its row stays the only authority on the outcome.
 
 The upload POST itself is not abortable: the server may already have accepted it, and its response carries the job id
-a resume needs. Combine, join, compare and export requests are unchanged (they have no resume path yet). Unchanged:
+a resume needs. Combine, join and export requests are unchanged (they have no resume path); a queued
+comparison, which is the one multi-file flow that gets a job id, was given the same path afterwards (next section).
+Unchanged:
 five consecutive transient failures, the reset on a readable row, immediate 4xx, terminal states, no client deadline,
 ×1.5 backoff, the 500 ms/30 s bounds, and the user-safe message.
 
@@ -1152,6 +1154,32 @@ request count stops growing, and the session is still "Analyzing…" rather than
 stops only its own requests; and switching between two loading sessions polls only the one on screen, then resumes
 the stored job once on return. Full frontend suite **483 passed**. `app/static` was rebuilt
 (`index-BU_6FA7k.js`); no backend, API contract or job-lifecycle change.
+
+##### Queued comparisons take the same path (combine and join do not)
+Audited the other three multi-file flows against the same lifecycle. Only one of them is asynchronous:
+`/api/compare` answers `202` in `celery` mode (`jobs.enqueue_compare`) and its job row is an ordinary analysis row
+(`job_type="compare"`, not an export type), so `job_state` returns the whole compare payload under `result` — exactly
+the `/api/jobs/{id}` contract `resumeAnalysisJob` already reads. `/api/analyze-combined` and `/api/analyze-joined`
+never queue (`main.py`: no `202` branch, `_analyze_combined_sync` / `_analyze_joined_sync` run in the threadpool), so
+they have no job id and nothing to stop: introducing a controller there would only add machinery for a request that
+must finish anyway.
+
+`compareFiles(fileA, fileB, { signal, onJobQueued })` now takes the same options as `analyzeFile`, reports the job id
+as soon as the server accepts it, and hands the signal to `pollJob`. `App.handleCompare` therefore uses the existing
+`trackAnalysis` / `rememberJob` pair instead of its own `.then/.catch`, so leaving the comparing view aborts only
+this browser's GETs, removing the session stops its run, returning resumes the stored job through `resumeAnalysis`
+(one run per session, guarded by `analysisRuns`), and an `AbortError` is never shown as a failed comparison. No new
+controller map, no new API, no change to `pollJob` itself; the comparison's own failure and missing-result messages
+are unchanged.
+
+Tested: `api.test.js` (66 → **71**) — a queued comparison follows its job id to `/api/jobs/{id}` and returns its
+result, reports the id before the first poll, sends no poll when the signal was already aborted, stops on a
+mid-poll abort without the comparison failure message, still falls back to "The files could not be compared." for a
+failed row with no message, and is resumed by `resumeAnalysisJob` like any other analysis. `App.test.jsx` (18 →
+**21**) adds a queued-compare scenario: leaving the comparing view stops the requests and leaves the session
+"Analyzing…", returning resumes the same job once (bounded request growth), and removing it while loading stops
+polling. All three fail with the source change reverted (3 failed / 18 skipped). Full frontend suite **491 passed**;
+no test for combine or join was added, because those calls never poll.
 
 #### Next move
 1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job

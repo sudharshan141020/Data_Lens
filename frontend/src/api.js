@@ -238,7 +238,7 @@ export async function analyzeJoined(fileA, fileB) {
   return body;
 }
 
-export async function compareFiles(fileA, fileB) {
+export async function compareFiles(fileA, fileB, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   formData.append('file_a', fileA);
   formData.append('file_b', fileB);
@@ -252,7 +252,13 @@ export async function compareFiles(fileA, fileB) {
 
   if (res.status === 202) {
     if (!body.job_id) throw new Error('The server queued this comparison but returned no job id.');
-    const state = await pollJob(body.job_id, 'The files could not be compared.');
+    // A queued comparison is an ordinary analysis job row (job_type "compare"),
+    // polled through the same /api/jobs/{id} and carrying the same `result`
+    // field, so it takes the same signal and the same resume path as
+    // analyzeFile: leaving the comparing view stops this loop, and the job id
+    // is what lets the view resume checking it.
+    if (onJobQueued) onJobQueued(body.job_id);
+    const state = await pollJob(body.job_id, 'The files could not be compared.', { signal });
     if (!state.result) throw new Error('The comparison finished, but its result is no longer available.');
     return state.result;
   }

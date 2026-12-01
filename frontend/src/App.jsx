@@ -371,6 +371,8 @@ export default function App() {
     setCombineMode(false);
     setSelectedForCombine([]);
 
+    // Deliberately not trackAnalysis: /api/analyze-combined answers inline
+    // (no 202, no job id), so there is no polling loop to stop or resume.
     analyzeCombined(chosen.map((s) => s.sourceFile))
       .then((data) => {
         setSessions((prev) => prev.map((s) => (
@@ -420,17 +422,14 @@ export default function App() {
     setCompareMode(false);
     setSelectedForCompare([]);
 
-    compareFiles(chosen[0].sourceFile, chosen[1].sourceFile)
-      .then((data) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === compareId ? { ...s, status: 'ready', result: data } : s
-        )));
-      })
-      .catch((e) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === compareId ? { ...s, status: 'error', error: e.message } : s
-        )));
-      });
+    // A queued comparison polls like any other analysis: leaving the comparing
+    // view stops the browser-side loop, and the stored job id resumes it.
+    const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+      s.id === compareId ? { ...s, jobId } : s
+    )));
+    trackAnalysis(compareId, (signal) => compareFiles(
+      chosen[0].sourceFile, chosen[1].sourceFile, { signal, onJobQueued: rememberJob },
+    ));
   };
 
   const handleToggleJoinMode = () => {
@@ -469,6 +468,7 @@ export default function App() {
     setJoinMode(false);
     setSelectedForJoin([]);
 
+    // Inline like combine: nothing is queued, so nothing needs a controller.
     analyzeJoined(chosen[0].sourceFile, chosen[1].sourceFile)
       .then((data) => {
         setSessions((prev) => prev.map((s) => (

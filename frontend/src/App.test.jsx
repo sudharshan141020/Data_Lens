@@ -424,6 +424,106 @@ describe('App (integration, real backend response)', () => {
     });
   });
 
+  // /api/compare is queued in worker mode, unlike /api/analyze-combined and
+  // /api/analyze-joined, which always answer inline. So a comparing session is
+  // the one multi-file flow that has a browser-side polling loop to stop.
+  describe('a comparison that is queued', () => {
+    // Uploads answer inline (two ready sessions to compare); only /api/compare queues.
+    function stubCompareBackend() {
+      let polls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url) => {
+        if (url === '/api/analyze') return { ok: true, status: 200, json: async () => analysis };
+        if (url === '/api/compare') {
+          return { ok: true, status: 202, json: async () => ({ job_id: 'job-cmp', status: 'queued' }) };
+        }
+        if (url === '/api/jobs/job-cmp') {
+          polls += 1;
+          return { ok: true, status: 200, json: async () => ({ job_id: 'job-cmp', status: 'processing', poll_after_seconds: 0.5 }) };
+        }
+        return { ok: false, status: 404, json: async () => ({ detail: `unexpected request in test: ${url}` }) };
+      }));
+      return () => polls;
+    }
+
+    async function startComparison(polls) {
+      render(<App />);
+      const input = document.querySelector('input[type="file"]');
+      fireEvent.change(input, {
+        target: {
+          files: [
+            new File(['a,b\n1,2'], 'jan.csv', { type: 'text/csv' }),
+            new File(['a,b\n3,4'], 'feb.csv', { type: 'text/csv' }),
+          ],
+        },
+      });
+      await screen.findByText('Ask Your Own Question', {}, { timeout: 8000 });
+
+      fireEvent.click(screen.getByRole('button', { name: /compare two files/i }));
+      const boxes = screen.getAllByRole('checkbox');
+      fireEvent.click(boxes[0]);
+      fireEvent.click(boxes[1]);
+      fireEvent.click(screen.getByRole('button', { name: /compare selected \(2\/2\)/i }));
+
+      await screen.findByText(/Comparing files…/);
+      await vi.waitFor(() => expect(polls()).toBeGreaterThan(0));
+      await new Promise((r) => setTimeout(r, 100)); // let a request in flight land
+    }
+
+    const compareName = 'Compare: jan.csv vs feb.csv';
+
+    it('stops polling when the comparing view is left, without failing it', async () => {
+      const polls = stubCompareBackend();
+      await startComparison(polls);
+
+      escape(); // home: the comparing view unmounts
+      expect(screen.queryByText(/Comparing files…/)).not.toBeInTheDocument();
+
+      const whenLeft = polls();
+      await new Promise((r) => setTimeout(r, 1300)); // room for two 500 ms polls
+
+      expect(polls()).toBe(whenLeft);
+      // Still running, not failed: leaving a view is never an error.
+      expect(screen.getByText('Analyzing…')).toBeInTheDocument();
+      expect(screen.queryByText('Failed')).not.toBeInTheDocument();
+    });
+
+    it('resumes the same comparison job once when the session is shown again', async () => {
+      const polls = stubCompareBackend();
+      await startComparison(polls);
+
+      escape();
+      const whenLeft = polls();
+      await new Promise((r) => setTimeout(r, 700));
+      expect(polls()).toBe(whenLeft); // stopped while away
+
+      fireEvent.click(within(screen.getByRole('complementary')).getByText(compareName));
+      await screen.findByText(/Comparing files…/);
+      await vi.waitFor(() => expect(polls()).toBeGreaterThan(whenLeft));
+
+      const resumedAt = polls();
+      await new Promise((r) => setTimeout(r, 1300));
+      const growth = polls() - resumedAt;
+      // One poller asks once or twice here; polling the same job twice would ask more.
+      expect(growth).toBeGreaterThanOrEqual(1);
+      expect(growth).toBeLessThanOrEqual(3);
+      expect(screen.getByText(/Comparing files…/)).toBeInTheDocument(); // no error state
+    });
+
+    it('stops polling when the comparing session is removed while loading', async () => {
+      const polls = stubCompareBackend();
+      await startComparison(polls);
+
+      fireEvent.click(screen.getByRole('button', { name: `Remove ${compareName}` }));
+      expect(screen.queryByText(compareName)).not.toBeInTheDocument();
+      await new Promise((r) => setTimeout(r, 100));
+
+      const whenRemoved = polls();
+      await new Promise((r) => setTimeout(r, 1300));
+
+      expect(polls()).toBe(whenRemoved);
+    });
+  });
+
   describe('the reports that follow the filter bar', () => {
     const rows = analysis.v2.filterable_data.rows;
     const westRows = rows.filter((r) => r.Region === 'West');
