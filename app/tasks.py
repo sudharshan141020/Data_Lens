@@ -92,6 +92,67 @@ def run_compare(self, job_id: str) -> dict:
 
 
 @app.task(bind=True, max_retries=0)
+def run_combined(self, job_id: str) -> dict:
+    """Run one combined analysis job (see ``jobs.enqueue_combined``)."""
+    from app import jobs, storage
+
+    try:
+        config = jobs.claim(job_id)
+    except LookupError:
+        logger.warning("combined job %s is not claimable; dropping the task", job_id)
+        return {"job_id": job_id, "status": "missing"}
+
+    try:
+        from fastapi import HTTPException
+
+        from app.main import _analyze_combined_sync, _sanitize_json
+
+        uploads = [
+            (item["filename"], storage.read_dataset_file(item["uri"]))
+            for item in config["uploads"]
+        ]
+        jobs.complete(job_id, _sanitize_json(_analyze_combined_sync(uploads)))
+        return {"job_id": job_id, "status": "completed"}
+    except HTTPException as exc:
+        jobs.fail(job_id, str(exc.detail), status_code=int(exc.status_code))
+        return {"job_id": job_id, "status": "failed"}
+    except Exception:
+        jobs.fail(job_id, "The combined analysis failed unexpectedly. Please try again.")
+        raise
+
+
+@app.task(bind=True, max_retries=0)
+def run_joined(self, job_id: str) -> dict:
+    """Run one joined analysis job (see ``jobs.enqueue_joined``)."""
+    from app import jobs, storage
+
+    try:
+        config = jobs.claim(job_id)
+    except LookupError:
+        logger.warning("joined job %s is not claimable; dropping the task", job_id)
+        return {"job_id": job_id, "status": "missing"}
+
+    try:
+        from fastapi import HTTPException
+
+        from app.main import _analyze_joined_sync, _sanitize_json
+
+        (name_a, uri_a), (name_b, uri_b) = [
+            (item["filename"], item["uri"]) for item in config["uploads"]
+        ]
+        upload_a = (name_a, storage.read_dataset_file(uri_a))
+        upload_b = (name_b, storage.read_dataset_file(uri_b))
+        jobs.complete(job_id, _sanitize_json(_analyze_joined_sync(upload_a, upload_b)))
+        return {"job_id": job_id, "status": "completed"}
+    except HTTPException as exc:
+        jobs.fail(job_id, str(exc.detail), status_code=int(exc.status_code))
+        return {"job_id": job_id, "status": "failed"}
+    except Exception:
+        jobs.fail(job_id, "The joined analysis failed unexpectedly. Please try again.")
+        raise
+
+
+@app.task(bind=True, max_retries=0)
 def run_export(self, job_id: str) -> dict:
     """Render one queued export (PDF, HTML, cleaned CSV or code) to an artifact."""
     from app import jobs, storage

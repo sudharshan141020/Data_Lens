@@ -1155,7 +1155,7 @@ stops only its own requests; and switching between two loading sessions polls on
 the stored job once on return. Full frontend suite **483 passed**. `app/static` was rebuilt
 (`index-BU_6FA7k.js`); no backend, API contract or job-lifecycle change.
 
-##### Queued comparisons take the same path (combine and join do not)
+##### Queued comparisons take the same path (combine and join followed later)
 Audited the other three multi-file flows against the same lifecycle. Only one of them is asynchronous:
 `/api/compare` answers `202` in `celery` mode (`jobs.enqueue_compare`) and its job row is an ordinary analysis row
 (`job_type="compare"`, not an export type), so `job_state` returns the whole compare payload under `result` — exactly
@@ -1181,11 +1181,38 @@ failed row with no message, and is resumed by `resumeAnalysisJob` like any other
 polling. All three fail with the source change reverted (3 failed / 18 skipped). Full frontend suite **491 passed**;
 no test for combine or join was added, because those calls never poll.
 
+##### Combine and join run as jobs too (backend)
+`enqueue_compare`'s body became `jobs.enqueue_multi(job_type, files)`, and `enqueue_compare`, `enqueue_combined` and
+`enqueue_joined` are thin wrappers around it, so comparison behaviour could not drift. The helper stores one dataset
+per input under the job's owner, keeps the first input in the single `dataset_id` column, lists every input in
+`config["uploads"]` in request order, commits the job and datasets together, and publishes with the existing
+`_publish` — a refused publish deletes every row and object, exactly as for compare. `_enqueue` maps
+`analyze_combined` to `run_combined` and `analyze_joined` to `run_joined`; retrying a failed row republishes the same
+job type with the inputs it still holds, and a missing input is the existing 409.
+
+`run_combined` and `run_joined` copy the `run_compare` lifecycle: claim (a second message is dropped), read each
+stored input, call the existing `_analyze_combined_sync` / `_analyze_joined_sync` so no analysis logic is
+duplicated, then `jobs.complete` with the sanitised payload. An expected `HTTPException` is recorded through
+`jobs.fail` with its status and message; anything else uses the generic user-safe message and re-raises for the
+queue log. Both endpoints keep every guard on the request path (two-file minimum, `MAX_COMBINED_FILES`, the combined
+total-byte cap, the joined exactly-two check and the per-file cap) and only then branch on `jobs.analyze_mode()`:
+`celery` enqueues and returns the existing 202 envelope (`job_state` under `result` once completed), inline runs the
+same function and returns the unchanged 200 payload. The analysis payload itself is unchanged, including
+`source_files` for combine and `join_info` for join. A missing filename now falls back to `upload.csv`, fixing the
+`Path(None)` failure the Phase A audit found in the combined path.
+
+Tested: `tests/test_jobs.py` (43 → **69**) covers dispatch, dataset/owner/order per input, the unchanged compare
+enqueue path, both completed payload contracts, a preserved 400 join message, the generic 500 path, duplicate
+messages, publish-failure cleanup, cancel, retention, the stale sweep, retry (same type and inputs), the
+missing-input conflict, and the filename fallback. Full backend suite **641 passed**. No frontend change.
+
+**Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) and F-3
+(unauthenticated, unfiltered `GET /api/datasets`) remain open, and F-4/F-7 are unchanged.
+
 #### Next move
-1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
-   rows; they still run inline even in `celery` mode. Finished rows themselves
-   are still never deleted; deleting old rows (not just their objects) is a
-   later policy.
+1. Phase 4 remainder: finished rows themselves are still never deleted; deleting
+   old rows (not just their objects) is a later policy. Frontend combine/join
+   still has no job id or resume path — that is Phase C, not started.
 2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
    owner on datasets and jobs; until then share links created without an account
    have a null `owner_id`, and the poll endpoint has no owner check.

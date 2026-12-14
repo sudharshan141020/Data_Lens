@@ -1886,3 +1886,32 @@ Full frontend suite **491 passed**.
 
 **Files:** `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/src/api.test.js`, `frontend/src/App.test.jsx`,
 `app/static` (rebuilt), `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-14 — Combined and joined analyses run as jobs too
+
+**Why.** `/api/compare` already answered `202` with a job id in worker mode, but `/api/analyze-combined` and
+`/api/analyze-joined` still ran entirely inside the request even when `DATALENS_ANALYZE_MODE=celery`. That left two
+multi-file flows that could hold an API process for the whole analysis. The job types (`analyze_combined`,
+`analyze_joined`) already existed in the model; nothing new was needed.
+
+**What changed.** `app/jobs.py`: `enqueue_compare`'s body moved into `enqueue_multi(job_type, files)`, which stores one
+dataset per input, associates all of them with the job's owner, keeps the first input in the single `dataset_id`
+column, records every input in `config["uploads"]` in request order, commits the rows together and publishes through
+the existing `_publish` (so a refused publish still deletes every row and object). `enqueue_compare`,
+`enqueue_combined` and `enqueue_joined` are thin wrappers, so comparison behaviour is unchanged. `_enqueue` now
+dispatches `analyze_combined` and `analyze_joined` to their tasks. `app/tasks.py`: `run_combined` and `run_joined`
+follow `run_compare` exactly — claim, read every stored input, call the existing `_analyze_combined_sync` /
+`_analyze_joined_sync` (the source of truth), sanitise and complete; an `HTTPException` becomes the inline status and
+message through `jobs.fail`, anything else the generic failure message plus a re-raise. `app/main.py`: both endpoints
+keep every request-shape and size guard before storage, and add a `celery` branch that returns the existing
+`_queued_response` (`202` + `Location`); inline mode still returns the unchanged `200` payload. A missing filename now
+falls back to `upload.csv` instead of reaching `Path(None)` in the combined path.
+
+**Tests.** `tests/test_jobs.py` (43 → **69**): job-type dispatch for all five task kinds; one dataset per upload with
+the job's owner and request order; combined and joined payloads (including `source_files` and `join_info`) equal to
+the inline contract; a rejected join keeps its 400 message; an unexpected combined failure uses the generic 500;
+a duplicate message drops; publish failure removes every row and object; cancel, retention and the stale sweep each
+handle both inputs; retry republishes `analyze_combined` with the original inputs; a retry with one expired input is a
+409; and a missing filename falls back. Full backend suite **641 passed**. No frontend change.
+
+**Files:** `app/jobs.py`, `app/tasks.py`, `app/main.py`, `tests/test_jobs.py`, `CHANGELOG.md`, `HANDOFF.md`.

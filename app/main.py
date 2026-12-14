@@ -1200,7 +1200,11 @@ def _analyze_combined_sync(uploads: list) -> dict:
     return result
 
 
-@app.post("/api/analyze-combined", response_model=AnalyzeResponse)
+@app.post(
+    "/api/analyze-combined",
+    response_model=AnalyzeResponse,
+    responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
+)
 async def analyze_combined(files: list[UploadFile] = File(...)):
     if len(files) < 2:
         raise HTTPException(400, "Select at least two files to combine.")
@@ -1208,7 +1212,9 @@ async def analyze_combined(files: list[UploadFile] = File(...)):
     if len(files) > MAX_COMBINED_FILES:
         raise HTTPException(400, f"Combine at most {MAX_COMBINED_FILES} files at once.")
 
-    uploads = [(f.filename, await _read_upload(f)) for f in files]
+    # The fallback matches /api/analyze: a file with no filename is loaded as a
+    # plain CSV rather than reaching Path(None) in the analysis.
+    uploads = [(f.filename or "upload.csv", await _read_upload(f)) for f in files]
     total_bytes = sum(len(raw) for _name, raw in uploads)
     if total_bytes > MAX_COMBINED_UPLOAD_BYTES:
         raise HTTPException(
@@ -1217,6 +1223,8 @@ async def analyze_combined(files: list[UploadFile] = File(...)):
             f"{MAX_COMBINED_UPLOAD_BYTES / (1024 * 1024):.0f} MB limit for a combined analysis. "
             "Try combining fewer or smaller files.",
         )
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(await _enqueue_in_thread(jobs.enqueue_combined, uploads))
     result = await run_in_threadpool(_analyze_combined_sync, uploads)
     return _validated_response(AnalyzeResponse, result)
 
@@ -1249,7 +1257,11 @@ def _analyze_joined_sync(upload_a: tuple, upload_b: tuple) -> dict:
     return result
 
 
-@app.post("/api/analyze-joined", response_model=AnalyzeResponse)
+@app.post(
+    "/api/analyze-joined",
+    response_model=AnalyzeResponse,
+    responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
+)
 async def analyze_joined(files: list[UploadFile] = File(...)):
     """The relational counterpart to /api/analyze-combined: that one
     stacks two same-shaped files' ROWS on top of each other; this one
@@ -1262,8 +1274,12 @@ async def analyze_joined(files: list[UploadFile] = File(...)):
     if len(files) != 2:
         raise HTTPException(400, "Select exactly two files to join.")
 
-    upload_a = (files[0].filename, await _read_upload(files[0]))
-    upload_b = (files[1].filename, await _read_upload(files[1]))
+    upload_a = (files[0].filename or "upload.csv", await _read_upload(files[0]))
+    upload_b = (files[1].filename or "upload.csv", await _read_upload(files[1]))
+    if jobs.analyze_mode() == jobs.CELERY:
+        return _queued_response(
+            await _enqueue_in_thread(jobs.enqueue_joined, [upload_a, upload_b])
+        )
     result = await run_in_threadpool(_analyze_joined_sync, upload_a, upload_b)
     return _validated_response(AnalyzeResponse, result)
 
