@@ -195,7 +195,7 @@ export async function resumeAnalysisJob(jobId, options) {
   return pollAnalysisJob(jobId, options);
 }
 
-export async function analyzeCombined(files) {
+export async function analyzeCombined(files, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   files.forEach((f) => formData.append('files', f));
 
@@ -205,6 +205,17 @@ export async function analyzeCombined(files) {
   });
 
   const body = await res.json();
+
+  // A worker deployment queues the combination like any other analysis: the
+  // same /api/jobs/{id} row and `result` field, so it takes the same signal and
+  // resume path. Leaving the combining view stops this loop; the job does not.
+  if (res.status === 202) {
+    if (!body.job_id) throw new Error('The server queued this combination but returned no job id.');
+    if (onJobQueued) onJobQueued(body.job_id);
+    const state = await pollJob(body.job_id, 'The files could not be combined.', { signal });
+    if (!state.result) throw new Error('The combination finished, but its result is no longer available.');
+    return state.result;
+  }
 
   if (!res.ok) {
     const message = typeof body.detail === 'string'
@@ -216,7 +227,7 @@ export async function analyzeCombined(files) {
   return body;
 }
 
-export async function analyzeJoined(fileA, fileB) {
+export async function analyzeJoined(fileA, fileB, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   formData.append('files', fileA);
   formData.append('files', fileB);
@@ -227,6 +238,16 @@ export async function analyzeJoined(fileA, fileB) {
   });
 
   const body = await res.json();
+
+  // Same queued-job contract as the combined endpoint: poll the job id, and
+  // stop polling (never the job) when the joining view is left.
+  if (res.status === 202) {
+    if (!body.job_id) throw new Error('The server queued this join but returned no job id.');
+    if (onJobQueued) onJobQueued(body.job_id);
+    const state = await pollJob(body.job_id, 'The files could not be joined.', { signal });
+    if (!state.result) throw new Error('The join finished, but its result is no longer available.');
+    return state.result;
+  }
 
   if (!res.ok) {
     const message = typeof body.detail === 'string'

@@ -371,19 +371,14 @@ export default function App() {
     setCombineMode(false);
     setSelectedForCombine([]);
 
-    // Deliberately not trackAnalysis: /api/analyze-combined answers inline
-    // (no 202, no job id), so there is no polling loop to stop or resume.
-    analyzeCombined(chosen.map((s) => s.sourceFile))
-      .then((data) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === combinedId ? { ...s, status: 'ready', result: data } : s
-        )));
-      })
-      .catch((e) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === combinedId ? { ...s, status: 'error', error: e.message } : s
-        )));
-      });
+    // A queued combination polls like any other analysis: leaving the combining
+    // view stops the browser-side loop, and the stored job id resumes it.
+    const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+      s.id === combinedId ? { ...s, jobId } : s
+    )));
+    trackAnalysis(combinedId, (signal) => analyzeCombined(
+      chosen.map((s) => s.sourceFile), { signal, onJobQueued: rememberJob },
+    ));
   };
 
   const handleToggleCompareMode = () => {
@@ -468,18 +463,14 @@ export default function App() {
     setJoinMode(false);
     setSelectedForJoin([]);
 
-    // Inline like combine: nothing is queued, so nothing needs a controller.
-    analyzeJoined(chosen[0].sourceFile, chosen[1].sourceFile)
-      .then((data) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === joinId ? { ...s, status: 'ready', result: data } : s
-        )));
-      })
-      .catch((e) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === joinId ? { ...s, status: 'error', error: e.message } : s
-        )));
-      });
+    // Same queued-job lifecycle as a combination: one controller per session,
+    // stopped when the joining view is left and resumed from the stored job id.
+    const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+      s.id === joinId ? { ...s, jobId } : s
+    )));
+    trackAnalysis(joinId, (signal) => analyzeJoined(
+      chosen[0].sourceFile, chosen[1].sourceFile, { signal, onJobQueued: rememberJob },
+    ));
   };
 
   const handleTrySample = (sample) => {

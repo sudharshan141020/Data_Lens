@@ -1209,10 +1209,37 @@ missing-input conflict, and the filename fallback. Full backend suite **641 pass
 **Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) and F-3
 (unauthenticated, unfiltered `GET /api/datasets`) remain open, and F-4/F-7 are unchanged.
 
+##### Combine and join keep their queued jobs in the browser (Phase C, complete)
+`analyzeCombined(files, { signal, onJobQueued })` and `analyzeJoined(a, b, { signal, onJobQueued })` now behave like
+`compareFiles`: an inline `200` returns the same payload as before, and a `202` reports the job id through
+`onJobQueued` before the first poll, then reads `/api/jobs/{id}` through the existing `pollJob` with the caller's
+signal. The combined and joined failure messages, missing-result messages and result payloads are unchanged, so one
+frontend still serves both inline and `celery` modes.
+
+`App.handleCombine` and `App.handleJoin` dropped their own `.then/.catch` for the shared lifecycle: `rememberJob`
+stores the id on the session, and `trackAnalysis` adds the one controller per session to the existing `analysisRuns`
+map. `AnalyzingView` already calls `stopAnalysisPolling` on unmount and `resumeAnalysis` when a stored id is shown
+again, so leaving either view stops only this browser's GETs (the job keeps running), removing the session stops its
+run, returning resumes the same job through `resumeAnalysisJob`, a second mount on a live run does nothing, and an
+`AbortError` is never shown as a failed session. No cancellation request is sent to the backend, and no second
+controller map, poller or lifecycle was added.
+
+Tested: `frontend/src/api.test.js` (71 → **81**) and `frontend/src/App.test.jsx` (21 → **31**) cover, for both
+flows, inline `200` with no poll, a `202` that reports the id before the first poll and follows it to the result,
+an already-aborted signal (no poll, id still reported), a mid-poll abort without the flow's failure message, a
+failed row keeping its existing message, leaving/returning/removing/repeated-resume, switching to another session,
+and inline `200` still rendering its dashboard. Full frontend suite **511 passed**. `npm run build:static`
+succeeded; `app/static/index.html` now points at `index-C-0O7LlE.js` (the old `index-BK3JH_Yk.js` is gone), the CSS
+file is unchanged (`index-D10C31By.css`), and a second build was byte-identical under `sha256sum`.
+
+Phase C is complete. Phase D is still a final documentation/build review; the static build and these notes are
+already updated. Production `celery` rollout is still gated by F-2 and F-3 — frontend support is not approval.
+
 #### Next move
 1. Phase 4 remainder: finished rows themselves are still never deleted; deleting
-   old rows (not just their objects) is a later policy. Frontend combine/join
-   still has no job id or resume path — that is Phase C, not started.
+   old rows (not just their objects) is a later policy. Frontend combine/join now
+   keep a queued job's id, stop polling when its view is left and resume it on
+   return (Phase C, complete); Phase D remains a final docs/build wrap-up.
 2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
    owner on datasets and jobs; until then share links created without an account
    have a null `owner_id`, and the poll endpoint has no owner check.

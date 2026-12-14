@@ -451,10 +451,10 @@ describe('multi-file endpoints', () => {
   });
 });
 
-// /api/compare is the only other endpoint that answers 202 in queued mode
-// (/api/analyze-combined and /api/analyze-joined always answer inline), so it
-// inherits the same job lifecycle: a job id, the same /api/jobs/{id} row and the
-// same `result` field, and therefore the same abort-and-resume treatment.
+// /api/compare answers 202 in queued mode and inherits the same job lifecycle:
+// a job id, the same /api/jobs/{id} row and the same `result` field, and
+// therefore the same abort-and-resume treatment. Combined and joined take the
+// same path below.
 describe('a queued comparison (202, job id, polling)', () => {
   async function withFakeTimers(run) {
     vi.useFakeTimers();
@@ -538,6 +538,176 @@ describe('a queued comparison (202, job id, polling)', () => {
 
     await expect(resumeAnalysisJob('job-cmp', {})).resolves.toEqual({ result_a: {}, result_b: {}, diff: { name_a: 'a' } });
     expect(fetchFn.mock.calls[0][0]).toBe('/api/jobs/job-cmp');
+  });
+});
+
+// /api/analyze-combined and /api/analyze-joined answer inline by default and
+// 202 in worker mode. Both shapes must keep working from the same client.
+describe('a queued combination (202, job id, polling)', () => {
+  async function withFakeTimers(run) {
+    vi.useFakeTimers();
+    try { await run(); } finally { vi.useRealTimers(); }
+  }
+
+  const combinedResult = { source_files: ['a.csv', 'b.csv'], kpis: { rows: 2 } };
+
+  it('returns an inline 200 payload unchanged, with no poll', async () => {
+    const fetchFn = stubFetch(reply({ body: combinedResult }));
+
+    await expect(analyzeCombined([csv('a.csv'), csv('b.csv')])).resolves.toEqual(combinedResult);
+    expect(fetchFn.mock.calls.map((call) => call[0])).toEqual(['/api/analyze-combined']);
+  });
+
+  it('follows the job id to /api/jobs/{id} and remembers it before the first poll', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-mix', status: 'queued' } }))
+      .mockResolvedValueOnce(reply({
+        body: { job_id: 'job-mix', status: 'completed', result: combinedResult },
+      }));
+    vi.stubGlobal('fetch', fetchFn);
+    const onJobQueued = vi.fn();
+
+    const out = await analyzeCombined([csv('a.csv'), csv('b.csv')], { onJobQueued });
+
+    expect(out).toEqual(combinedResult);
+    expect(fetchFn.mock.calls.map((call) => call[0])).toEqual(['/api/analyze-combined', '/api/jobs/job-mix']);
+    expect(onJobQueued).toHaveBeenCalledWith('job-mix');
+  });
+
+  it('sends no poll at all when its signal was already aborted, and still hands over the job id', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const onJobQueued = vi.fn();
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze-combined') return reply({ status: 202, body: { job_id: 'job-mix-early' } });
+      polls += 1;
+      return reply({ body: { job_id: 'job-mix-early', status: 'processing' } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const combination = analyzeCombined([csv('a.csv'), csv('b.csv')], { signal: controller.signal, onJobQueued });
+
+    await expect(combination).rejects.toMatchObject({ name: 'AbortError' });
+    expect(polls).toBe(0);
+    expect(onJobQueued).toHaveBeenCalledWith('job-mix-early');
+  });
+
+  it('stops on a mid-poll abort instead of reporting a failed combination', () => withFakeTimers(async () => {
+    const controller = new AbortController();
+    const fetchFn = vi.fn((url, init) => {
+      if (url === '/api/analyze-combined') return Promise.resolve(reply({ status: 202, body: { job_id: 'job-mix-abort' } }));
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const combination = analyzeCombined([csv('a.csv'), csv('b.csv')], { signal: controller.signal });
+    const settled = combination.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchFn.mock.calls[1][1].signal).toBe(controller.signal);
+    controller.abort();
+    const error = await settled;
+
+    expect(error.name).toBe('AbortError');
+    expect(error.message).not.toMatch(/could not be combined/i);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchFn.mock.calls.filter(([url]) => url.startsWith('/api/jobs/'))).toHaveLength(1);
+  }));
+
+  it('keeps the combined failure message when a queued job fails with none of its own', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-mix-bad' } }))
+      .mockResolvedValueOnce(reply({ body: { job_id: 'job-mix-bad', status: 'failed' } }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(analyzeCombined([csv('a.csv'), csv('b.csv')])).rejects.toThrow('The files could not be combined.');
+  });
+});
+
+describe('a queued join (202, job id, polling)', () => {
+  async function withFakeTimers(run) {
+    vi.useFakeTimers();
+    try { await run(); } finally { vi.useRealTimers(); }
+  }
+
+  const joinedResult = { join_info: { key: 'Customer ID' }, kpis: { rows: 4 } };
+
+  it('returns an inline 200 payload unchanged, with no poll', async () => {
+    const fetchFn = stubFetch(reply({ body: joinedResult }));
+
+    await expect(analyzeJoined(csv('orders.csv'), csv('customers.csv'))).resolves.toEqual(joinedResult);
+    expect(fetchFn.mock.calls.map((call) => call[0])).toEqual(['/api/analyze-joined']);
+  });
+
+  it('follows the job id to /api/jobs/{id} and remembers it before the first poll', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-join', status: 'queued' } }))
+      .mockResolvedValueOnce(reply({
+        body: { job_id: 'job-join', status: 'completed', result: joinedResult },
+      }));
+    vi.stubGlobal('fetch', fetchFn);
+    const onJobQueued = vi.fn();
+
+    const out = await analyzeJoined(csv('orders.csv'), csv('customers.csv'), { onJobQueued });
+
+    expect(out).toEqual(joinedResult);
+    expect(fetchFn.mock.calls.map((call) => call[0])).toEqual(['/api/analyze-joined', '/api/jobs/job-join']);
+    expect(onJobQueued).toHaveBeenCalledWith('job-join');
+  });
+
+  it('sends no poll at all when its signal was already aborted, and still hands over the job id', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const onJobQueued = vi.fn();
+    let polls = 0;
+    const fetchFn = vi.fn(async (url) => {
+      if (url === '/api/analyze-joined') return reply({ status: 202, body: { job_id: 'job-join-early' } });
+      polls += 1;
+      return reply({ body: { job_id: 'job-join-early', status: 'processing' } });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const joined = analyzeJoined(csv('orders.csv'), csv('customers.csv'), { signal: controller.signal, onJobQueued });
+
+    await expect(joined).rejects.toMatchObject({ name: 'AbortError' });
+    expect(polls).toBe(0);
+    expect(onJobQueued).toHaveBeenCalledWith('job-join-early');
+  });
+
+  it('stops on a mid-poll abort instead of reporting a failed join', () => withFakeTimers(async () => {
+    const controller = new AbortController();
+    const fetchFn = vi.fn((url, init) => {
+      if (url === '/api/analyze-joined') return Promise.resolve(reply({ status: 202, body: { job_id: 'job-join-abort' } }));
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+
+    const joined = analyzeJoined(csv('orders.csv'), csv('customers.csv'), { signal: controller.signal });
+    const settled = joined.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchFn.mock.calls[1][1].signal).toBe(controller.signal);
+    controller.abort();
+    const error = await settled;
+
+    expect(error.name).toBe('AbortError');
+    expect(error.message).not.toMatch(/could not be joined/i);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchFn.mock.calls.filter(([url]) => url.startsWith('/api/jobs/'))).toHaveLength(1);
+  }));
+
+  it('keeps the joined failure message when a queued job fails with none of its own', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-join-bad' } }))
+      .mockResolvedValueOnce(reply({ body: { job_id: 'job-join-bad', status: 'failed' } }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(analyzeJoined(csv('orders.csv'), csv('customers.csv'))).rejects.toThrow('The files could not be joined.');
   });
 });
 

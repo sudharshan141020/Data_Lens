@@ -1915,3 +1915,31 @@ handle both inputs; retry republishes `analyze_combined` with the original input
 409; and a missing filename falls back. Full backend suite **641 passed**. No frontend change.
 
 **Files:** `app/jobs.py`, `app/tasks.py`, `app/main.py`, `tests/test_jobs.py`, `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-14 — Combine and join follow their queued jobs in the browser
+
+**Why.** Phase B made `/api/analyze-combined` and `/api/analyze-joined` answer `202` with a job id in worker mode.
+The browser still treated both calls as inline-only: it had no job id to store, no polling loop to stop when the
+view was left, and no way back to a job that finished while the person was elsewhere.
+
+**What changed.** `frontend/src/api.js`: `analyzeCombined(files, { signal, onJobQueued })` and
+`analyzeJoined(a, b, { signal, onJobQueued })` now follow the existing `compareFiles` pattern. A `200` returns the
+same payload as before; a `202` reports the job id through `onJobQueued` before the first poll, then reads the same
+`/api/jobs/{id}` row through `pollJob` with the caller's signal. The combined and joined failure messages, the
+missing-result messages and the result payloads are unchanged. `frontend/src/App.jsx`: `handleCombine` and
+`handleJoin` now use the shared `trackAnalysis` / `rememberJob` lifecycle instead of their own `.then/.catch`, so a
+queued job is stored on its session, polling stops when the analyzing view is left or the session is removed,
+returning resumes the same job through `resumeAnalysis` (one run per session), and an intentional abort never
+becomes a failed session. Inline mode behaves exactly as before.
+
+**Tests.** `frontend/src/api.test.js` (71 → **81**): for each of combine and join — an inline `200` returns the
+payload with no poll, a `202` follows the job id and reports it before the first poll, an already-aborted signal
+sends no poll (the job id is still reported), a mid-poll abort stops without the flow's failure message, and a
+failed row with no message keeps "The files could not be combined." / "The files could not be joined.".
+`frontend/src/App.test.jsx` (21 → **31**): leaving either view stops its polling and leaves the session
+"Analyzing…", returning resumes the same job once, removing the loading session stops it, a repeated resume does
+not add a second poller, switching to another session leaves the combined polling stopped and the other session
+polling, and inline `200` still shows the dashboard with no job request. Full frontend suite **511 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/src/api.test.js`, `frontend/src/App.test.jsx`,
+`app/static` (rebuilt: `index-C-0O7LlE.js`, CSS unchanged), `CHANGELOG.md`, `HANDOFF.md`.
