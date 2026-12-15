@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from app import jobs, storage
+from app import client_session, jobs, storage
 from app.database import create_all, reset_engine, session_scope
 from app.main import app
 from app.models import STAGES, AnalysisJob, Dataset, JobStatus, JobType, User
@@ -55,6 +55,23 @@ def queued(tmp_path, monkeypatch):
 
 def _post(client, name="d.csv", data=None):
     return client.post("/api/analyze", files={"file": (name, data if data is not None else CSV, "text/csv")})
+
+
+def _session_client() -> tuple[TestClient, str]:
+    """A client with a known session, for fixtures created outside a request."""
+    token = client_session.new_token()
+    owner_id = client_session.owner_id_for_token(token)
+    client_session.ensure_owner(owner_id)
+    client = TestClient(app)
+    client.cookies.set(client_session.COOKIE_NAME, token)
+    return client, owner_id
+
+
+def _owner_of(client: TestClient) -> str:
+    """The owner a client has after it queued something."""
+    token = client.cookies.get(client_session.COOKIE_NAME)
+    assert token
+    return client_session.owner_id_for_token(token)
 
 
 # ---------------------------------------------------------------------------
@@ -139,17 +156,21 @@ def test_an_unknown_job_id_is_a_404(queued):
     assert "No such analysis job" in resp.json()["detail"]
 
 
-def test_every_queued_job_shares_the_one_anonymous_owner(queued):
-    client = TestClient(app)
-    first, second = _post(client).json()["job_id"], _post(client).json()["job_id"]
+def test_each_session_owns_the_jobs_it_queues(queued):
+    """One browser session shares one owner; another session gets its own."""
+    alice = TestClient(app)
+    first, second = _post(alice).json()["job_id"], _post(alice).json()["job_id"]
+    bob = TestClient(app)
+    other = _post(bob).json()["job_id"]
 
     with session_scope() as session:
         owners = {session.get(AnalysisJob, j).owner_id for j in (first, second)}
         assert len(owners) == 1
-        anonymous = session.query(User).filter(User.email == jobs.ANONYMOUS_EMAIL).all()
-        assert len(anonymous) == 1
-        # Nothing can authenticate as the anonymous bucket.
-        assert anonymous[0].password_hash == jobs._ANONYMOUS_PASSWORD_HASH
+        assert session.get(AnalysisJob, other).owner_id not in owners
+        # The legacy shared owner is never used by a request path any more.
+        assert session.query(User).filter(User.email == jobs.ANONYMOUS_EMAIL).count() == 0
+        # One owner row per session, not one per job.
+        assert session.query(User).filter(User.email.like("anon-%@anonymous.invalid")).count() == 2
 
 
 # ---------------------------------------------------------------------------
@@ -344,11 +365,12 @@ def _stranded_job(
     filename: str = "stranded.csv",
     published: bool = False,
     with_dataset: bool = False,
+    owner_id: str | None = None,
 ) -> tuple[str, str]:
     """A row and upload left as a crash leaves them: nothing will ever claim the
     row or read the file again. ``published`` marks a row whose task did reach
     the broker and is only waiting."""
-    owner_id = jobs._anonymous_owner_id()
+    owner_id = owner_id or jobs._anonymous_owner_id()
     job_id = str(uuid.uuid4())
     uri = storage.storage_uri_for_upload(filename, owner_id, job_id)
     storage.write_dataset_file(uri, CSV, len(CSV))
@@ -385,7 +407,8 @@ def _stranded_job(
 
 def test_a_queued_job_the_api_never_published_is_failed_and_its_upload_removed(queued):
     """The crash window: the row was committed, the process died, no task exists."""
-    job_id, uri = _stranded_job(age_minutes=120)
+    client, owner_id = _session_client()
+    job_id, uri = _stranded_job(age_minutes=120, owner_id=owner_id)
 
     report = jobs.sweep_stale_jobs()
 
@@ -399,7 +422,7 @@ def test_a_queued_job_the_api_never_published_is_failed_and_its_upload_removed(q
     # The file the stranded job was holding is gone with it.
     assert not storage.object_exists(uri)
     # The client polling that id now gets a terminal state, not "queued" forever.
-    state = TestClient(app).get(f"/api/jobs/{job_id}").json()
+    state = client.get(f"/api/jobs/{job_id}").json()
     assert state["status"] == JobStatus.FAILED
     assert state["result"] is None
     assert "never reached a worker" in state["error"]["message"]
@@ -703,9 +726,10 @@ def _failed_job(**kwargs) -> tuple[str, str]:
 
 def _queued_multi_input(
     job_type: str = JobType.COMPARE,
+    owner_id: str | None = None,
 ) -> tuple[str, list[dict]]:
     """A queued multi-input job holding two stored inputs."""
-    owner_id = jobs._anonymous_owner_id()
+    owner_id = owner_id or jobs._anonymous_owner_id()
     job_id = str(uuid.uuid4())
     uploads, datasets = [], []
     for index, name in enumerate(("a.csv", "b.csv")):
@@ -738,8 +762,8 @@ def _queued_multi_input(
 
 
 def test_cancelling_a_queued_job_deletes_its_upload_and_marks_the_dataset(queued):
-    client = TestClient(app)
-    job_id, uri = _stranded_job(age_minutes=5, with_dataset=True)
+    client, owner_id = _session_client()
+    job_id, uri = _stranded_job(age_minutes=5, with_dataset=True, owner_id=owner_id)
     with session_scope() as session:
         dataset_id = session.get(AnalysisJob, job_id).dataset_id
 
@@ -763,9 +787,10 @@ def test_cancelling_a_queued_job_deletes_its_upload_and_marks_the_dataset(queued
 
 
 def test_cancelling_a_comparison_removes_both_inputs(queued):
-    job_id, uploads = _queued_multi_input()
+    client, owner_id = _session_client()
+    job_id, uploads = _queued_multi_input(owner_id=owner_id)
 
-    resp = TestClient(app).post(f"/api/jobs/{job_id}/cancel")
+    resp = client.post(f"/api/jobs/{job_id}/cancel")
 
     assert resp.json()["status"] == JobStatus.CANCELLED
     with session_scope() as session:
@@ -777,8 +802,9 @@ def test_cancelling_a_comparison_removes_both_inputs(queued):
 def test_a_message_for_a_cancelled_job_is_dropped(queued):
     from app.tasks import run_analysis
 
-    job_id, _uri = _stranded_job(age_minutes=5)
-    assert TestClient(app).post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    client, owner_id = _session_client()
+    job_id, _uri = _stranded_job(age_minutes=5, owner_id=owner_id)
+    assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
 
     # The message may still be in the broker; it must not run the job again.
     with pytest.raises(LookupError):
@@ -789,11 +815,12 @@ def test_a_message_for_a_cancelled_job_is_dropped(queued):
 
 
 def test_cancelling_a_processing_job_discards_what_its_worker_produces(queued):
+    client, owner_id = _session_client()
     job_id, _uri = _stranded_job(
-        age_minutes=5, status=JobStatus.PROCESSING, with_dataset=True
+        age_minutes=5, status=JobStatus.PROCESSING, with_dataset=True, owner_id=owner_id
     )
 
-    assert TestClient(app).post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
 
     # The worker that was already running finishes and tries to report: the row
     # is cancelled, so neither a result nor a failure may overwrite that.
@@ -832,8 +859,8 @@ def test_cancelling_an_unknown_job_is_a_404(queued):
 # retrying a failed job
 # ---------------------------------------------------------------------------
 def test_retrying_a_failed_job_runs_it_again(queued):
-    client = TestClient(app)
-    job_id, uri = _failed_job(with_dataset=True)
+    client, owner_id = _session_client()
+    job_id, uri = _failed_job(with_dataset=True, owner_id=owner_id)
     with session_scope() as session:
         dataset_id = session.get(AnalysisJob, job_id).dataset_id
 
@@ -858,7 +885,8 @@ def test_retrying_a_failed_job_runs_it_again(queued):
 
 
 def test_a_retry_the_broker_refuses_is_restored_to_failed(queued, monkeypatch):
-    job_id, uri = _failed_job(with_dataset=True)
+    client, owner_id = _session_client()
+    job_id, uri = _failed_job(with_dataset=True, owner_id=owner_id)
     with session_scope() as session:
         before = dict(session.get(AnalysisJob, job_id).error_info)
 
@@ -866,7 +894,7 @@ def test_a_retry_the_broker_refuses_is_restored_to_failed(queued, monkeypatch):
         raise RuntimeError("redis://broker is refusing connections")
 
     monkeypatch.setattr(jobs, "_enqueue", broker_down)
-    resp = TestClient(app).post(f"/api/jobs/{job_id}/retry")
+    resp = client.post(f"/api/jobs/{job_id}/retry")
 
     assert resp.status_code == 503
     assert resp.headers.get("retry-after") == "5"
@@ -881,10 +909,11 @@ def test_a_retry_the_broker_refuses_is_restored_to_failed(queued, monkeypatch):
 
 
 def test_retrying_a_job_whose_upload_expired_is_a_conflict(queued):
-    job_id, uri = _failed_job()
+    client, owner_id = _session_client()
+    job_id, uri = _failed_job(owner_id=owner_id)
     assert storage.delete_object(uri)
 
-    resp = TestClient(app).post(f"/api/jobs/{job_id}/retry")
+    resp = client.post(f"/api/jobs/{job_id}/retry")
 
     assert resp.status_code == 409
     assert "no longer available" in resp.json()["detail"]
@@ -900,7 +929,7 @@ def test_only_a_failed_job_can_be_retried(queued):
     assert resp.status_code == 409
     assert "Only a failed job" in resp.json()["detail"]
 
-    cancelled_id, _uri = _stranded_job(age_minutes=5)
+    cancelled_id, _uri = _stranded_job(age_minutes=5, owner_id=_owner_of(client))
     assert client.post(f"/api/jobs/{cancelled_id}/cancel").status_code == 200
     # A cancelled job lost its upload with it, so it cannot be retried either.
     assert client.post(f"/api/jobs/{cancelled_id}/retry").status_code == 409
@@ -1326,9 +1355,12 @@ def test_a_refused_combined_publish_discards_every_upload(queued, monkeypatch):
 
 
 def test_cancelling_a_combined_job_removes_every_input(queued):
-    job_id, uploads = _queued_multi_input(job_type=JobType.ANALYZE_COMBINED)
+    client, owner_id = _session_client()
+    job_id, uploads = _queued_multi_input(
+        job_type=JobType.ANALYZE_COMBINED, owner_id=owner_id
+    )
 
-    resp = TestClient(app).post(f"/api/jobs/{job_id}/cancel")
+    resp = client.post(f"/api/jobs/{job_id}/cancel")
 
     assert resp.json()["status"] == JobStatus.CANCELLED
     with session_scope() as session:
@@ -1380,9 +1412,11 @@ def test_the_sweep_removes_every_upload_of_a_combined_job(queued, monkeypatch):
             assert not storage.object_exists(upload["uri"])
 
 
-def _failed_combined() -> tuple[str, list[dict]]:
+def _failed_combined(owner_id: str | None = None) -> tuple[str, list[dict]]:
     """A failed combined job that still holds both of its inputs."""
-    job_id, uploads = _queued_multi_input(job_type=JobType.ANALYZE_COMBINED)
+    job_id, uploads = _queued_multi_input(
+        job_type=JobType.ANALYZE_COMBINED, owner_id=owner_id
+    )
     with session_scope() as session:
         job = session.get(AnalysisJob, job_id)
         job.status = JobStatus.FAILED
@@ -1392,8 +1426,8 @@ def _failed_combined() -> tuple[str, list[dict]]:
 
 
 def test_retrying_a_combined_job_republishes_its_type_and_inputs(queued):
-    client = TestClient(app)
-    job_id, uploads = _failed_combined()
+    client, owner_id = _session_client()
+    job_id, uploads = _failed_combined(owner_id=owner_id)
 
     resp = client.post(f"/api/jobs/{job_id}/retry")
 
@@ -1410,10 +1444,11 @@ def test_retrying_a_combined_job_republishes_its_type_and_inputs(queued):
 
 
 def test_retrying_a_combined_job_with_a_missing_input_is_a_conflict(queued):
-    job_id, uploads = _failed_combined()
+    client, owner_id = _session_client()
+    job_id, uploads = _failed_combined(owner_id=owner_id)
     assert storage.delete_object(uploads[1]["uri"])
 
-    resp = TestClient(app).post(f"/api/jobs/{job_id}/retry")
+    resp = client.post(f"/api/jobs/{job_id}/retry")
 
     assert resp.status_code == 409
     assert "no longer available" in resp.json()["detail"]
@@ -1430,10 +1465,26 @@ def test_a_combined_upload_without_a_filename_falls_back_to_upload_csv(queued):
 
     from app.main import analyze_combined
 
+    from starlette.requests import Request
+
+    token = client_session.new_token()
+    client_session.ensure_owner(client_session.owner_id_for_token(token))
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/analyze-combined",
+            "query_string": b"",
+            "headers": [(b"cookie", f"{client_session.COOKIE_NAME}={token}".encode())],
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+        }
+    )
     files = [
         UploadFile(file=io.BytesIO(CSV), filename=None) for _ in range(2)
     ]
-    response = asyncio.run(analyze_combined(files=files))
+    response = asyncio.run(analyze_combined(request=request, files=files))
     body = json.loads(response.body)
 
     assert response.status_code == 202
@@ -1442,6 +1493,8 @@ def test_a_combined_upload_without_a_filename_falls_back_to_upload_csv(queued):
             "upload.csv",
             "upload.csv",
         ]
-    state = TestClient(app).get(f"/api/jobs/{body['job_id']}").json()
+    client = TestClient(app)
+    client.cookies.set(client_session.COOKIE_NAME, token)
+    state = client.get(f"/api/jobs/{body['job_id']}").json()
     assert state["status"] == JobStatus.COMPLETED
     assert state["result"]["source_files"] == ["upload.csv", "upload.csv"]
