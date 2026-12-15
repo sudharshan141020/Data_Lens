@@ -1943,3 +1943,52 @@ polling, and inline `200` still shows the dashboard with no job request. Full fr
 
 **Files:** `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/src/api.test.js`, `frontend/src/App.test.jsx`,
 `app/static` (rebuilt: `index-C-0O7LlE.js`, CSS unchanged), `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-15 — Queued datasets and jobs are owned by an anonymous browser session (F-3)
+
+**Why.** In queued mode every dataset and job row belonged to one shared
+`anonymous@datalens.local` owner. Any caller could list every dataset and read, cancel, retry or download
+another caller's job by id. A UUID in the URL was a bearer secret, not an ownership check.
+
+**What changed.**
+- `app/client_session.py` (new): each browser gets an anonymous session cookie named `datalens_client` on its first
+  queued write. The cookie is `HttpOnly`, `SameSite=Lax`, host-only, `Secure` on HTTPS, and carries a random 256-bit
+  token. Only a SHA-256-derived UUID owner id is stored, never the token. The owner is a `User` row with the exact
+  `anon-<owner_id>@anonymous.invalid` address and the non-verifiable `!anonymous-session-no-login` password hash.
+- Expiry is enforced on the server from `User.created_at` with `DATALENS_CLIENT_SESSION_HOURS` (default 24).
+  Replaying an expired token does not restore access; a new queued write mints a new session. Unusable values fall back
+  to 24.
+- `DATALENS_COOKIE_SECURE` (`auto` default, `always`, `never`) and `DATALENS_TRUSTED_PROXIES` control the `Secure`
+  attribute. In `auto` mode, `X-Forwarded-Proto` counts only when the declared proxy count is met; the value appended by
+  the outermost trusted proxy (`-N` from the right) is used.
+- `app/datasets.py`, `app/jobs.py`, `app/main.py`: `GET /api/datasets`, `GET /api/datasets/{dataset_id}`,
+  `GET /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/download`, `POST /api/jobs/{job_id}/cancel` and
+  `POST /api/jobs/{job_id}/retry` are scoped to the session owner and return `404` for missing, foreign, malformed or
+  expired sessions. Cancel and retry put the owner in the write predicate. Queued creation endpoints set the cookie;
+  reads never mint one.
+- `ensure_owner()` now reuses an existing owner row only when its email is the exact anonymous session address for
+  that owner id and its password hash is the non-verifiable session marker; any other row fails closed.
+- Legacy rows under `anonymous@datalens.local` fail closed and stay inaccessible; they are not deleted. Inline mode
+  remains stateless: no cookie, no owner row, no dataset or job row.
+- `session_max_age()` was removed (no production caller); tests now check `session_expires_at()` instead.
+- Documentation updated: `.env.example`, `README.md`, `HANDOFF.md`, `PROJECT_STATUS.md`, `DECISIONS.md` (ADR-002),
+  `KNOWN_ISSUES.md` (new; no earlier copy exists in the repository history or branches), and
+  `docs/F3_OWNERSHIP_SECURITY_PLAN.md` (status and implementation details corrected).
+
+**Retention limits (no defaults changed).** Session lifetime is 24 hours, a published queued job may wait up to
+72 hours (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`), and a finished job's objects are kept for 24 hours after completion
+(`DATALENS_RETENTION_HOURS`).
+
+**Tests.** `tests/test_ownership.py` grew from 77 to **82 tests** (focused run: 82 passed, 4 warnings) with added
+checks for reuse refusal on existing non-session rows and for an anonymous-looking row with a real password hash. Full
+backend suite: **723 passed**, 29 existing pandas/`dateutil` warnings in 222.38 s. Baseline before these five tests was
+718 passed. `tests/test_jobs.py` updated for session-owned jobs.
+
+**Limits.** No server-side token revocation; anonymous `User`, dataset and job rows are not pruned (Stage 4 not
+started); an orphan anonymous `User` row can remain if a queued publish fails; CSRF protection relies on
+`SameSite=Lax`; legacy rows stay inaccessible and undeleted. Not production-ready: F-2, F-4 and F-7 remain open and
+production Celery stays disabled.
+
+**Files:** `app/client_session.py` (new), `app/datasets.py`, `app/jobs.py`, `app/main.py`, `tests/test_ownership.py`
+(new), `tests/test_jobs.py`, `.env.example`, `README.md`, `HANDOFF.md`, `CHANGELOG.md`, `PROJECT_STATUS.md`,
+`DECISIONS.md`, `KNOWN_ISSUES.md` (new), `docs/F3_OWNERSHIP_SECURITY_PLAN.md`.

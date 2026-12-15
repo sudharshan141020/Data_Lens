@@ -80,3 +80,58 @@ or results merely because the infrastructure supports persistence.
 - Rewriting the existing analysis engine.
 - Running unlimited concurrent analysis jobs.
 - Introducing Kubernetes in the initial implementation.
+
+## ADR-002: Anonymous per-session ownership for temporary queued data
+
+- **Status:** Accepted
+- **Date:** 2026-12-15
+
+### Context
+
+Queued mode stores `Dataset` and `AnalysisJob` rows, and both require an owner.
+Before F-3 every queued row belonged to one shared `anonymous@datalens.local`
+owner, so any caller could list every dataset and read, cancel, retry or
+download another caller's job. Inline mode remains stateless and needs no
+owner.
+
+### Decision
+
+1. Each browser gets an anonymous session cookie named `datalens_client`, set
+   only on a queued write, never on a read and never in inline mode.
+2. The cookie carries a random 256-bit token. The owner id is derived with
+   SHA-256 from a fixed prefix and the token; the token itself is never stored
+   in the database, logs or responses.
+3. The owner is an internal `User` row with an
+exact `anon-<owner_id>@anonymous.invalid` address and a password hash no
+password can match. It is not an account. An existing row that does not meet
+both requirements is never reused; `ensure_owner()` fails closed.
+4. The cookie is `HttpOnly`, `SameSite=Lax`, host-only, and `Secure` on HTTPS.
+   `DATALENS_COOKIE_SECURE` can force `always` or `never`; `auto` trusts
+   `X-Forwarded-Proto` only through the declared `DATALENS_TRUSTED_PROXIES`
+   count.
+5. Session lifetime is `DATALENS_CLIENT_SESSION_HOURS` (default 24 hours),
+   enforced on the server from `User.created_at`. Replaying an expired token
+   does not restore access; a new queued write mints a new session.
+6. `GET /api/datasets`, `GET /api/datasets/{dataset_id}`,
+   `GET /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/download`,
+   `POST /api/jobs/{job_id}/cancel` and `POST /api/jobs/{job_id}/retry` are
+   scoped to the session owner. Foreign or missing sessions get the same `404`
+   as a real miss. Cancel and retry include the owner in the write predicate.
+7. Rows under the legacy shared `anonymous@datalens.local` owner fail closed:
+   they are not derivable from any token and stay inaccessible. They are not
+   deleted.
+8. The cookie is a pseudonymous session key. No IP address, user agent,
+   fingerprint, referrer or analytics identifier is stored.
+
+### Consequences and limits
+
+- Clients that use queued mode must keep a cookie jar; a client that drops the
+  cookie cannot poll the job it created. Retention still removes the objects.
+- The session lifetime (24 hours), published queued-job window (72 hours) and
+  finished-job retention (24 hours after completion) are different windows and
+  were not changed by this decision.
+- There is no server-side token revocation, no anonymous-owner cleanup yet
+  (Stage 4), and CSRF protection relies on `SameSite=Lax`. Anonymous `User`
+  rows can remain if a queued publish fails after the owner row is written.
+- This decision does not make production Celery ready; F-2, F-4 and F-7 stay
+  open and production Celery stays disabled.
