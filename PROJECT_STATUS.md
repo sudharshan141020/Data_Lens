@@ -1,6 +1,6 @@
 # DataLens — Project Status
 
-Last reviewed: 2026-11-28
+Last reviewed: 2026-12-15
 
 ## 1. Project overview
 
@@ -20,6 +20,9 @@ statistical relationships and narrative explanations.
 - Findings, weak-point detection and story generation.
 - Data quality and correlation analysis.
 - Existing share-link, rate-limit and request-body protection modules.
+- Anonymous per-session ownership for queued datasets and jobs
+  (`app/client_session.py`), with owner checks in the dataset and job
+  endpoints and server-side session expiration.
 
 ### Frontend
 - React application.
@@ -77,6 +80,8 @@ The existing handoff documents the following capabilities:
 - Correlation significance and multicollinearity analysis.
 - Share links with expiry, revocation and rate limits.
 - Request-body limits and upload protections.
+- Anonymous session ownership for queued datasets and jobs, with fail-closed
+  access for legacy shared-owner rows (F-3).
 - Global dashboard search and export features.
 
 These are documented existing capabilities. Their verified test
@@ -230,3 +235,53 @@ Middleware ordering (429 before 422 and 413, body unread) and the separate
 - Decide whether the create budget should be shared across workers.
 - Keep the create-side budget and the read-side limiter in step if either limit is tuned.
 - Add a CORS or auth middleware only with the knowledge that it would sit outside the limiter.
+
+## 11. F-3 ownership isolation — 2026-12-15
+
+Implemented and committed on the PR #7 branch
+(`freebuff/fa7e4c05bc3af02e76b2284c`), pushed for review, not deployed and not
+claimed production-ready.
+
+### Current behavior
+- Each browser that performs a queued write gets an anonymous session cookie
+  named `datalens_client` (`HttpOnly`, `SameSite=Lax`, host-only, `Secure` on
+  HTTPS). The token is never stored; the database stores a SHA-256-derived
+  owner id and an anonymous `User` row with an `@anonymous.invalid` address and
+  a non-verifiable password hash.
+- `GET /api/datasets`, `GET /api/datasets/{dataset_id}`, `GET /api/jobs/{job_id}`,
+  `GET /api/jobs/{job_id}/download`, `POST /api/jobs/{job_id}/cancel` and
+  `POST /api/jobs/{job_id}/retry` are scoped to the session owner and fail
+  closed with `404` for missing, foreign, malformed or expired sessions.
+- Expiration is enforced on the server from `User.created_at` using
+  `DATALENS_CLIENT_SESSION_HOURS` (default 24). `DATALENS_COOKIE_SECURE`
+  (`auto` default, `always`, `never`) and `DATALENS_TRUSTED_PROXIES` control
+  the `Secure` cookie attribute.
+- `ensure_owner()` reuses an existing row only when its email matches the
+  exact anonymous session address for that owner id and its password hash is
+  the non-verifiable session marker; any other row fails closed.
+- Legacy rows under `anonymous@datalens.local` are not reachable from any
+  session and are not deleted.
+- Inline mode remains stateless: no cookie, no owner row, no dataset or job
+  row.
+
+### Retention limits (unchanged defaults)
+- Session lifetime: 24 hours.
+- Published queued-job window: 72 hours (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`).
+- Finished-job object retention: 24 hours after completion
+  (`DATALENS_RETENTION_HOURS`).
+
+### Verified tests (2026-12-15, this workspace)
+- Focused ownership suite: **82 passed**, 4 warnings.
+- Full backend suite: **723 passed**, 29 existing pandas/`dateutil` warnings.
+- Baseline before this review's five added ownership tests: 718 passed.
+
+### Remaining limits and gates
+- No server-side session/token revocation.
+- Anonymous `User` rows are not pruned; dataset and job rows are still never
+  deleted (Stage 4 cleanup is not implemented).
+- CSRF protection relies on `SameSite=Lax`; no `Origin`/`Sec-Fetch-Site` check
+  is implemented.
+- An orphan anonymous `User` row can remain if a queued publish fails after
+  the owner row is written.
+- F-2 (no cap on outstanding jobs), F-4 (object written before row commit) and
+  F-7 (no Alembic migrations) remain open. Production Celery stays disabled.

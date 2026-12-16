@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from app import datasets
+from app import client_session, datasets
 from app import jobs
 from app import rate_limit
 from app import secrets as secret_store
@@ -1071,13 +1071,51 @@ def _validated_response(model, payload, headers: Optional[dict] = None) -> SafeJ
     return SafeJSONResponse(payload, headers=headers)
 
 
-def _queued_response(job) -> SafeJSONResponse:
-    """The 202 that points a client at the row it should poll."""
-    return SafeJSONResponse(
+def _writer_session(request: Request) -> tuple[str, str, int]:
+    """The owner, token and cookie lifetime for a queued write.
+
+    Called only on the branch that actually stores owner data, so an inline
+    request never creates an owner or a cookie. The owner row is written before
+    the enqueue: ``Dataset.owner_id`` and ``AnalysisJob.owner_id`` are foreign
+    keys, and the two rows must name an owner that already exists.
+
+    A missing, malformed, unknown or expired token gets a new session and owner
+    instead of reusing the old owner. Reusing an expired owner would let a
+    queued write extend access to old data after the session deadline. The
+    returned lifetime is the remaining server-side session lifetime, computed
+    from the same lookup that accepted the session.
+    """
+    token = client_session.token_from_request(request)
+    session = client_session.active_session(token)
+    if session is not None:
+        owner_id, remaining = session
+        return owner_id, token, remaining
+    token = client_session.new_token()
+    owner_id = client_session.owner_id_for_token(token)
+    expires_at = client_session.ensure_owner(owner_id)
+    return owner_id, token, client_session.remaining_seconds_until(expires_at)
+
+
+def _queued_response(
+    job,
+    request: Request | None = None,
+    session_token: str | None = None,
+    max_age: int | None = None,
+) -> SafeJSONResponse:
+    """The 202 that points a client at the row it should poll.
+
+    A queued write passes the session token, so the response carries the cookie
+    the browser needs to read its own job and dataset later. Reads never pass
+    one: they must not mint an identity.
+    """
+    response = SafeJSONResponse(
         jobs.job_state(job),
         status_code=202,
         headers={"Location": f"/api/jobs/{job.id}"},
     )
+    if session_token is not None:
+        client_session.set_cookie(response, session_token, request, max_age)
+    return response
 
 
 def _queue_unavailable(exc: jobs.QueueUnavailable) -> HTTPException:
@@ -1112,17 +1150,18 @@ class HealthResponse(BaseModel):
     response_model=AnalyzeResponse,
     responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
 )
-async def analyze(file: UploadFile = File(...), column_overrides: str = Form(None)):
+async def analyze(request: Request, file: UploadFile = File(...), column_overrides: str = Form(None)):
     raw = await _read_upload(file)
     if jobs.analyze_mode() == jobs.CELERY:
         # Queued execution (Phase 4). The upload and the job row are written
         # before the task is published, so a worker that starts the instant the
         # task is queued cannot race a row that does not exist yet. The request
         # only says where to watch; the analysis itself runs in the worker.
+        owner_id, token, max_age = await run_in_threadpool(_writer_session, request)
         job = await _enqueue_in_thread(
-            jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides
+            jobs.enqueue_analysis, raw, file.filename or "upload.csv", column_overrides, owner_id
         )
-        return _queued_response(job)
+        return _queued_response(job, request, token, max_age)
     # Everything below is CPU-bound pandas work. This handler is `async def`
     # because reading an upload has to be awaited, but running the analysis
     # inline would block the event loop for its whole duration -- /api/health
@@ -1152,7 +1191,7 @@ def _compare_sync(uploads: list[tuple[str, bytes]]) -> dict:
     response_model=CompareResponse,
     responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
 )
-async def compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
+async def compare(request: Request, file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
     """Compares two SEPARATE analyses (e.g. this month's export vs. last
     month's) -- different from /api/analyze-combined, which merges two
     files' rows into one dataset. Each file runs through the exact same
@@ -1163,7 +1202,9 @@ async def compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)
         (file_b.filename or "upload.csv", await _read_upload(file_b)),
     ]
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(await _enqueue_in_thread(jobs.enqueue_compare, uploads))
+        owner_id, token, max_age = await run_in_threadpool(_writer_session, request)
+        job = await _enqueue_in_thread(jobs.enqueue_compare, uploads, owner_id)
+        return _queued_response(job, request, token, max_age)
     return _validated_response(CompareResponse, await run_in_threadpool(_compare_sync, uploads))
 
 
@@ -1205,7 +1246,7 @@ def _analyze_combined_sync(uploads: list) -> dict:
     response_model=AnalyzeResponse,
     responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
 )
-async def analyze_combined(files: list[UploadFile] = File(...)):
+async def analyze_combined(request: Request, files: list[UploadFile] = File(...)):
     if len(files) < 2:
         raise HTTPException(400, "Select at least two files to combine.")
 
@@ -1224,7 +1265,9 @@ async def analyze_combined(files: list[UploadFile] = File(...)):
             "Try combining fewer or smaller files.",
         )
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(await _enqueue_in_thread(jobs.enqueue_combined, uploads))
+        owner_id, token, max_age = await run_in_threadpool(_writer_session, request)
+        job = await _enqueue_in_thread(jobs.enqueue_combined, uploads, owner_id)
+        return _queued_response(job, request, token, max_age)
     result = await run_in_threadpool(_analyze_combined_sync, uploads)
     return _validated_response(AnalyzeResponse, result)
 
@@ -1262,7 +1305,7 @@ def _analyze_joined_sync(upload_a: tuple, upload_b: tuple) -> dict:
     response_model=AnalyzeResponse,
     responses={202: {"description": "Queued for the worker; poll /api/jobs/{job_id}."}},
 )
-async def analyze_joined(files: list[UploadFile] = File(...)):
+async def analyze_joined(request: Request, files: list[UploadFile] = File(...)):
     """The relational counterpart to /api/analyze-combined: that one
     stacks two same-shaped files' ROWS on top of each other; this one
     merges two DIFFERENTLY-shaped files' COLUMNS side by side on a
@@ -1277,36 +1320,39 @@ async def analyze_joined(files: list[UploadFile] = File(...)):
     upload_a = (files[0].filename or "upload.csv", await _read_upload(files[0]))
     upload_b = (files[1].filename or "upload.csv", await _read_upload(files[1]))
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(
-            await _enqueue_in_thread(jobs.enqueue_joined, [upload_a, upload_b])
-        )
+        owner_id, token, max_age = await run_in_threadpool(_writer_session, request)
+        job = await _enqueue_in_thread(jobs.enqueue_joined, [upload_a, upload_b], owner_id)
+        return _queued_response(job, request, token, max_age)
     result = await run_in_threadpool(_analyze_joined_sync, upload_a, upload_b)
     return _validated_response(AnalyzeResponse, result)
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobStateResponse)
-def get_analysis_job(job_id: str):
+def get_analysis_job(job_id: str, request: Request):
     """Poll one analysis job created by /api/analyze in queued mode.
 
     `result` is present only once `status` is "completed"; a failed job carries
-    the message the inline path would have returned as a 400. Job ids are uuid4
-    and unguessable, which is the same access model the share tokens use --
-    Phase 7 authentication adds an owner check on top of it.
+    the message the inline path would have returned as a 400. The job belongs to
+    the anonymous session that queued it: a missing or foreign session gets the
+    same 404 as an unknown id, so a uuid is not the access model.
     """
-    job = jobs.get_job(job_id)
+    owner_id = client_session.owner_id_from_request(request)
+    job = jobs.get_job(job_id, owner_id) if owner_id is not None else None
     if job is None:
         raise HTTPException(404, "No such analysis job.")
     return _validated_response(JobStateResponse, jobs.job_state(job))
 
 
 @app.get("/api/jobs/{job_id}/download")
-def download_job_artifact(job_id: str):
+def download_job_artifact(job_id: str, request: Request):
     """Stream the file a completed export job rendered.
 
     The poll names this URL instead of embedding the artifact, so a PDF or a
-    cleaned CSV is fetched once, and only when the client wants it.
+    cleaned CSV is fetched once, and only when the client wants it. The session
+    owner is checked before the stored object is read.
     """
-    job = jobs.get_job(job_id)
+    owner_id = client_session.owner_id_from_request(request)
+    job = jobs.get_job(job_id, owner_id) if owner_id is not None else None
     if job is None:
         raise HTTPException(404, "No such analysis job.")
     if job.job_type not in jobs.EXPORT_JOB_TYPES or job.status != JobStatus.COMPLETED:
@@ -1327,16 +1373,20 @@ def download_job_artifact(job_id: str):
 
 
 @app.post("/api/jobs/{job_id}/cancel", response_model=JobStateResponse)
-def cancel_analysis_job(job_id: str):
+def cancel_analysis_job(job_id: str, request: Request):
     """Stop a queued or processing job and delete the inputs it was holding.
 
     The poll then reports ``cancelled``, which the API client already treats as
     terminal. Only a job that has not finished can be cancelled (409 once it
     has); its upload is removed and its dataset is marked deleted with it, so
-    the row never promises a file that is no longer there.
+    the row never promises a file that is no longer there. Only the owning
+    session may do this; a foreign id is answered 404.
     """
+    owner_id = client_session.owner_id_from_request(request)
+    if owner_id is None:
+        raise HTTPException(404, "No such analysis job.")
     try:
-        job = jobs.cancel_job(job_id)
+        job = jobs.cancel_job(job_id, owner_id)
     except LookupError as exc:
         raise HTTPException(404, "No such analysis job.") from exc
     except jobs.JobConflict as exc:
@@ -1349,16 +1399,20 @@ def cancel_analysis_job(job_id: str):
     response_model=JobStateResponse,
     responses={202: {"description": "Queued again; poll /api/jobs/{job_id}."}},
 )
-def retry_analysis_job(job_id: str):
+def retry_analysis_job(job_id: str, request: Request):
     """Queue a failed job again with the upload it still holds.
 
     Only a failed job can be retried, and only while its upload has not been
     removed by retention or the stale sweep; either refusal is a 409. A broker
     that refuses the publish is the same 503 the upload endpoints answer, and
-    the row is put back to failed rather than left queued.
+    the row is put back to failed rather than left queued. Only the owning
+    session may do this; a foreign id is answered 404.
     """
+    owner_id = client_session.owner_id_from_request(request)
+    if owner_id is None:
+        raise HTTPException(404, "No such analysis job.")
     try:
-        job = jobs.retry_job(job_id)
+        job = jobs.retry_job(job_id, owner_id)
     except LookupError as exc:
         raise HTTPException(404, "No such analysis job.") from exc
     except jobs.JobConflict as exc:
@@ -1369,19 +1423,26 @@ def retry_analysis_job(job_id: str):
 
 
 @app.get("/api/datasets", response_model=DatasetListResponse)
-def list_uploaded_datasets(limit: int = Query(datasets.DEFAULT_LIST_LIMIT, ge=1, le=datasets.MAX_LIST_LIMIT)):
-    """The uploads recorded by queued analyses, newest first.
+def list_uploaded_datasets(
+    request: Request,
+    limit: int = Query(datasets.DEFAULT_LIST_LIMIT, ge=1, le=datasets.MAX_LIST_LIMIT),
+):
+    """The current session's uploads, newest first.
 
-    Only datasets whose stored file still exists are listed. Until Phase 7
-    authentication these are all one anonymous owner's uploads.
+    Only datasets whose stored file still exists are listed. A request with no
+    valid session gets an empty list and no cookie: a read must not mint an
+    identity, and it must not reach another session's rows.
     """
-    return _validated_response(DatasetListResponse, {"datasets": datasets.list_datasets(limit)})
+    owner_id = client_session.owner_id_from_request(request)
+    rows = datasets.list_datasets(owner_id, limit) if owner_id is not None else []
+    return _validated_response(DatasetListResponse, {"datasets": rows})
 
 
 @app.get("/api/datasets/{dataset_id}", response_model=DatasetStateResponse)
-def get_uploaded_dataset(dataset_id: str):
-    """One upload by id, including one whose file retention has removed."""
-    dataset = datasets.get_dataset(dataset_id)
+def get_uploaded_dataset(dataset_id: str, request: Request):
+    """One of this session's uploads by id, including a pruned one."""
+    owner_id = client_session.owner_id_from_request(request)
+    dataset = datasets.get_dataset(dataset_id, owner_id) if owner_id is not None else None
     if dataset is None:
         raise HTTPException(404, "No such dataset.")
     return _validated_response(DatasetStateResponse, dataset)
@@ -1602,7 +1663,7 @@ def _code_export(filename: str, v2: dict, filters: Optional[dict]) -> tuple[byte
     "/api/export/cleaned-csv",
     responses={200: {"content": {"text/csv": {}}, "description": "The cleaned CSV file, as a direct download."}},
 )
-async def export_cleaned_csv(file: UploadFile = File(...)):
+async def export_cleaned_csv(request: Request, file: UploadFile = File(...)):
     """Stateless like the other export endpoints -- takes a fresh upload
     of the same file (the raw dataframe isn't kept server-side between
     requests) and returns a cleaned CSV: exact duplicate rows removed,
@@ -1612,7 +1673,9 @@ async def export_cleaned_csv(file: UploadFile = File(...)):
     raw = await _read_upload(file)
     filename = file.filename or "upload.csv"
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(await _enqueue_in_thread(jobs.enqueue_cleaned_csv, raw, filename))
+        owner_id, token, max_age = await run_in_threadpool(_writer_session, request)
+        job = await _enqueue_in_thread(jobs.enqueue_cleaned_csv, raw, filename, owner_id)
+        return _queued_response(job, request, token, max_age)
     df = await run_in_threadpool(_load_dataframe, filename, raw)
     if df.empty:
         raise HTTPException(400, "The uploaded file has no rows.")
@@ -1634,7 +1697,7 @@ async def export_cleaned_csv(file: UploadFile = File(...)):
     "/api/export/pdf",
     responses={200: {"content": {"application/pdf": {}}, "description": "The PDF report, as a direct download."}},
 )
-def export_pdf(payload: PdfExportRequest):
+def export_pdf(payload: PdfExportRequest, request: Request):
     """Stateless PDF export: the frontend already has the full analysis
     result in memory (same shape /api/analyze returns), so it sends that
     straight back here to be rendered. Nothing about the original file or
@@ -1643,14 +1706,15 @@ def export_pdf(payload: PdfExportRequest):
     if not payload.v2:
         raise HTTPException(400, "No analysis data provided.")
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(
-            _enqueue_here(
-                jobs.enqueue_report,
-                JobType.EXPORT_PDF,
-                payload.file_name,
-                json.dumps(payload.model_dump()).encode("utf-8"),
-            )
+        owner_id, token, max_age = _writer_session(request)
+        job = _enqueue_here(
+            jobs.enqueue_report,
+            JobType.EXPORT_PDF,
+            payload.file_name,
+            json.dumps(payload.model_dump()).encode("utf-8"),
+            owner_id,
         )
+        return _queued_response(job, request, token, max_age)
     try:
         pdf_bytes, download_name = _pdf_export(payload.file_name, payload.v2)
     except Exception:
@@ -1668,21 +1732,22 @@ def export_pdf(payload: PdfExportRequest):
     "/api/export/html",
     responses={200: {"content": {"text/html": {}}, "description": "The self-contained HTML report, as a direct download."}},
 )
-def export_html(payload: PdfExportRequest):
+def export_html(payload: PdfExportRequest, request: Request):
     """Same stateless shape as /api/export/pdf -- reuses the same
     PdfExportRequest model since the payload is identical (file_name +
     v2), just rendered into a self-contained HTML document instead."""
     if not payload.v2:
         raise HTTPException(400, "No analysis data provided.")
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(
-            _enqueue_here(
-                jobs.enqueue_report,
-                JobType.EXPORT_HTML,
-                payload.file_name,
-                json.dumps(payload.model_dump()).encode("utf-8"),
-            )
+        owner_id, token, max_age = _writer_session(request)
+        job = _enqueue_here(
+            jobs.enqueue_report,
+            JobType.EXPORT_HTML,
+            payload.file_name,
+            json.dumps(payload.model_dump()).encode("utf-8"),
+            owner_id,
         )
+        return _queued_response(job, request, token, max_age)
     try:
         html_bytes, download_name = _html_export(payload.file_name, payload.v2)
     except Exception:
@@ -1734,21 +1799,22 @@ def hypothesis_test(payload: HypothesisTestRequest):
     "/api/export/code",
     responses={200: {"content": {"text/x-python": {}}, "description": "A pandas script that reproduces the analysis, as a direct download."}},
 )
-def export_code(payload: CodeExportRequest):
+def export_code(payload: CodeExportRequest, request: Request):
     """Template-based (no LLM) pandas script for the analysis the user is
     looking at. Stateless like the other exports: it needs only the result the
     frontend already holds plus the active filters, and never sees the data."""
     if not payload.v2:
         raise HTTPException(400, "No analysis data provided.")
     if jobs.analyze_mode() == jobs.CELERY:
-        return _queued_response(
-            _enqueue_here(
-                jobs.enqueue_report,
-                JobType.EXPORT_CODE,
-                payload.file_name,
-                json.dumps(payload.model_dump()).encode("utf-8"),
-            )
+        owner_id, token, max_age = _writer_session(request)
+        job = _enqueue_here(
+            jobs.enqueue_report,
+            JobType.EXPORT_CODE,
+            payload.file_name,
+            json.dumps(payload.model_dump()).encode("utf-8"),
+            owner_id,
         )
+        return _queued_response(job, request, token, max_age)
     try:
         script_bytes, download_name = _code_export(payload.file_name, payload.v2, payload.filters)
     except Exception:

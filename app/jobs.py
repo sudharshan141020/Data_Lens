@@ -63,9 +63,12 @@ retention has removed a failed job's upload, a retry is refused and the client
 has to upload again.
 
 ``AnalysisJob.owner_id`` is NOT NULL (the model was written before anonymous
-use was considered) and authentication is Phase 7. Until then every queued job
-is owned by one well-known local account whose password hash can never verify,
-so the row is valid without inventing a per-request user.
+use was considered) and authentication is Phase 7. Every queued job is owned by
+the anonymous session that created it (``app.client_session``); the enqueue
+helpers take that owner explicitly, so this module never invents an identity.
+``_anonymous_owner_id`` remains only for the rows written before sessions and
+for test fixtures; no request path uses it, so those legacy rows are not
+reachable from a browser.
 
 Nothing here holds a dataset or a result payload: the upload and the result are
 objects, and the row keeps a URI, a size and a SHA-256. `prune_finished_jobs`
@@ -202,7 +205,13 @@ def _now() -> datetime:
 
 
 def _anonymous_owner_id() -> str:
-    """The id of the anonymous owner, created once on first use."""
+    """The id of the legacy shared owner, created once on first use.
+
+    Rows written before per-session ownership still point at this account. It is
+    deliberately not derivable from a session token, so no browser can reach
+    those rows (the fail-closed policy). Only test fixtures and migration
+tooling call this now.
+    """
     with session_scope() as session:
         user = session.execute(
             select(User).where(User.email == ANONYMOUS_EMAIL)
@@ -337,14 +346,19 @@ def _publish(job: AnalysisJob, upload_uris: list[str], dataset_ids: list[str]) -
     return job
 
 
-def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) -> AnalysisJob:
+def enqueue_analysis(
+    raw: bytes, filename: str, column_overrides: str | None, owner_id: str
+) -> AnalysisJob:
     """Store the upload, create the dataset and job rows, and publish the job.
 
     The order matters: the upload and both rows are committed before the task is
     published, because a worker can pick the task up the instant it is queued
     and must find a job whose dataset names a file that already exists.
+
+    ``owner_id`` is the anonymous session that made the request. The caller has
+    already created its ``User`` row (``client_session.ensure_owner``); nothing
+    here invents an owner.
     """
-    owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
     upload_uri, dataset = _store_input(owner_id, job_id, filename, raw)
     dataset.metadata_ = {"column_overrides": column_overrides}
@@ -375,7 +389,7 @@ MULTI_INPUT_JOB_TYPES = frozenset(
 )
 
 
-def enqueue_multi(job_type: str, files: list[tuple[str, bytes]]) -> AnalysisJob:
+def enqueue_multi(job_type: str, files: list[tuple[str, bytes]], owner_id: str) -> AnalysisJob:
     """Queue one job that analyses several uploads together.
 
     Every file is stored as its own dataset, so each input is listed and owned
@@ -387,7 +401,6 @@ def enqueue_multi(job_type: str, files: list[tuple[str, bytes]]) -> AnalysisJob:
     """
     if job_type not in MULTI_INPUT_JOB_TYPES:
         raise ValueError(f"{job_type} is not a multi-input job type")
-    owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
     datasets: list[Dataset] = []
     inputs: list[dict] = []
@@ -413,38 +426,36 @@ def enqueue_multi(job_type: str, files: list[tuple[str, bytes]]) -> AnalysisJob:
     )
 
 
-def enqueue_compare(files: list[tuple[str, bytes]]) -> AnalysisJob:
+def enqueue_compare(files: list[tuple[str, bytes]], owner_id: str) -> AnalysisJob:
     """Queue one comparison of two independently analysed uploads."""
-    return enqueue_multi(JobType.COMPARE, files)
+    return enqueue_multi(JobType.COMPARE, files, owner_id)
 
 
-def enqueue_combined(files: list[tuple[str, bytes]]) -> AnalysisJob:
+def enqueue_combined(files: list[tuple[str, bytes]], owner_id: str) -> AnalysisJob:
     """Queue one combined analysis of every upload in the request."""
-    return enqueue_multi(JobType.ANALYZE_COMBINED, files)
+    return enqueue_multi(JobType.ANALYZE_COMBINED, files, owner_id)
 
 
-def enqueue_joined(files: list[tuple[str, bytes]]) -> AnalysisJob:
+def enqueue_joined(files: list[tuple[str, bytes]], owner_id: str) -> AnalysisJob:
     """Queue one joined analysis of the two uploads in the request."""
-    return enqueue_multi(JobType.ANALYZE_JOINED, files)
+    return enqueue_multi(JobType.ANALYZE_JOINED, files, owner_id)
 
 
-def enqueue_cleaned_csv(raw: bytes, filename: str) -> AnalysisJob:
+def enqueue_cleaned_csv(raw: bytes, filename: str, owner_id: str) -> AnalysisJob:
     """Queue a cleaned-CSV export of one upload."""
-    owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
     uri, dataset = _store_input(owner_id, job_id, filename, raw)
     inputs = [{"uri": uri, "dataset_id": str(dataset.id), "filename": filename}]
     return _export_job(JobType.EXPORT_CLEANED_CSV, filename, job_id, owner_id, inputs, [dataset])
 
 
-def enqueue_report(job_type: str, filename: str, payload: bytes) -> AnalysisJob:
+def enqueue_report(job_type: str, filename: str, payload: bytes, owner_id: str) -> AnalysisJob:
     """Queue a PDF/HTML/code export of a client-supplied analysis payload.
 
     The payload is stored like any other job input so the worker — a separate
     process — can read it. It gets no Dataset row because it is an analysis
     result, not an uploaded dataset.
     """
-    owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
     uri = storage.store_object(
         EXPORT_NAMESPACE, f"{job_id}/input.json", payload, content_type="application/json"
@@ -666,8 +677,13 @@ class JobConflict(RuntimeError):
     """The job is in no state for the requested transition (answered as a 409)."""
 
 
-def cancel_job(job_id: str) -> AnalysisJob:
+def cancel_job(job_id: str, owner_id: str) -> AnalysisJob:
     """Stop a queued or processing job and free everything it is holding.
+
+    Only the session that owns the row can stop it. The owner is part of the
+    read and of the conditional update, so a change of owner (or a racing
+    request from another session) cannot cross the boundary. A foreign id is
+    the same ``LookupError`` as a missing one, which the endpoint answers 404.
 
     Only a row this call actually cancelled has its inputs removed: a job that
     already finished is refused with ``JobConflict``. The conditional update is
@@ -684,12 +700,13 @@ def cancel_job(job_id: str) -> AnalysisJob:
     now = _now()
     with session_scope() as session:
         job = session.get(AnalysisJob, str(job_id))
-        if job is None:
+        if job is None or job.owner_id != str(owner_id):
             raise LookupError(f"No analysis job {job_id}")
         changed = session.execute(
             update(AnalysisJob)
             .where(
                 AnalysisJob.id == str(job_id),
+                AnalysisJob.owner_id == str(owner_id),
                 AnalysisJob.status.in_(CANCELLABLE_STATUSES),
             )
             .values(
@@ -712,8 +729,12 @@ def cancel_job(job_id: str) -> AnalysisJob:
     return _existing_job(str(job_id))
 
 
-def retry_job(job_id: str) -> AnalysisJob:
+def retry_job(job_id: str, owner_id: str) -> AnalysisJob:
     """Queue a failed job again with the upload it still holds.
+
+    Only the session that owns the row can retry it; a foreign id is the same
+    ``LookupError`` as a missing one. The owner is also in the reset's
+    ``WHERE`` clause, so the boundary holds even under a race.
 
     A failed job keeps its input until retention removes it, so retrying works
     only while the file is there; after that the client must upload again, which
@@ -728,7 +749,7 @@ def retry_job(job_id: str) -> AnalysisJob:
     """
     with session_scope() as session:
         job = session.get(AnalysisJob, str(job_id))
-        if job is None:
+        if job is None or job.owner_id != str(owner_id):
             raise LookupError(f"No analysis job {job_id}")
         if job.status != JobStatus.FAILED:
             raise JobConflict(f"Only a failed job can be retried; this one is {job.status}.")
@@ -753,7 +774,11 @@ def retry_job(job_id: str) -> AnalysisJob:
     with session_scope() as session:
         changed = session.execute(
             update(AnalysisJob)
-            .where(AnalysisJob.id == str(job_id), AnalysisJob.status == JobStatus.FAILED)
+            .where(
+                AnalysisJob.id == str(job_id),
+                AnalysisJob.owner_id == str(owner_id),
+                AnalysisJob.status == JobStatus.FAILED,
+            )
             .values(
                 status=JobStatus.QUEUED,
                 progress=0,
@@ -1045,8 +1070,12 @@ def prune_finished_jobs(now: datetime | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def get_job(job_id: str) -> AnalysisJob | None:
-    """One job row, detached from the session that read it."""
+def _get_job(job_id: str) -> AnalysisJob | None:
+    """One job row, detached from the session that read it, with no owner check.
+
+    Internal use only (the worker and the helpers that just wrote the row).
+    Request handlers go through ``get_job``.
+    """
     with session_scope() as session:
         job = session.get(AnalysisJob, str(job_id))
         if job is None:
@@ -1055,9 +1084,21 @@ def get_job(job_id: str) -> AnalysisJob | None:
         return job
 
 
+def get_job(job_id: str, owner_id: str) -> AnalysisJob | None:
+    """One job row, only when ``owner_id`` owns it.
+
+    A foreign job is indistinguishable from a missing one, so the endpoint can
+    answer the same 404 without confirming that the id exists.
+    """
+    job = _get_job(job_id)
+    if job is None or job.owner_id != str(owner_id):
+        return None
+    return job
+
+
 def _existing_job(job_id: str) -> AnalysisJob:
-    """``get_job`` for a row a caller has just written, so it cannot be None."""
-    job = get_job(job_id)
+    """``_get_job`` for a row a caller has just written, so it cannot be None."""
+    job = _get_job(job_id)
     if job is None:
         raise LookupError(f"No analysis job {job_id}")
     return job

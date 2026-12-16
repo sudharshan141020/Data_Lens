@@ -1206,8 +1206,9 @@ enqueue path, both completed payload contracts, a preserved 400 join message, th
 messages, publish-failure cleanup, cancel, retention, the stale sweep, retry (same type and inputs), the
 missing-input conflict, and the filename fallback. Full backend suite **641 passed**. No frontend change.
 
-**Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) and F-3
-(unauthenticated, unfiltered `GET /api/datasets`) remain open, and F-4/F-7 are unchanged.
+**Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) remains
+open, F-4/F-7 are unchanged, and production Celery stays disabled pending approval. F-3 ownership isolation is
+implemented later on this branch (see the F-3 section at the end of this file).
 
 ##### Combine and join keep their queued jobs in the browser (Phase C, complete)
 `analyzeCombined(files, { signal, onJobQueued })` and `analyzeJoined(a, b, { signal, onJobQueued })` now behave like
@@ -1233,7 +1234,8 @@ succeeded; `app/static/index.html` now points at `index-C-0O7LlE.js` (the old `i
 file is unchanged (`index-D10C31By.css`), and a second build was byte-identical under `sha256sum`.
 
 Phase C is complete. Phase D is still a final documentation/build review; the static build and these notes are
-already updated. Production `celery` rollout is still gated by F-2 and F-3 — frontend support is not approval.
+already updated. Production `celery` rollout is still gated by F-2 and approval — F-3 ownership is implemented on
+this branch (see below), and frontend support is not approval.
 
 #### Next move
 1. Phase 4 remainder: finished rows themselves are still never deleted; deleting
@@ -1241,16 +1243,19 @@ already updated. Production `celery` rollout is still gated by F-2 and F-3 — f
    keep a queued job's id, stop polling when its view is left and resume it on
    return (Phase C, complete); Phase D remains a final docs/build wrap-up.
 2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
-   owner on datasets and jobs; until then share links created without an account
-   have a null `owner_id`, and the poll endpoint has no owner check.
+   session owner on datasets and jobs; F-3 now gives every queued session its
+   own anonymous owner and owner-checks the dataset and job endpoints (see the
+   F-3 section at the end of this file). Share links created without an account
+   still have a null `owner_id`.
 3. Secret store follow-ups: a key-rotation path that re-seals every row under a
    new key, and per-owner secret names once authentication gives a secret a user
    to belong to.
-4. Outstanding review findings, not yet fixed: no cap on the number of
-   outstanding jobs a client can create (F-2); `GET /api/datasets` is
-   unauthenticated and unfiltered (F-3); a queued job's object is written before
-   its row is committed (F-4); and `create_all` still cannot add a column to an
-   existing table, so models need Alembic before the next schema change (F-7).
+4. Remaining production gates: no cap on the number of outstanding jobs a
+   client can create (F-2); a queued job's object is written before its row is
+   committed (F-4); and `create_all` still cannot add a column to an existing
+   table, so models need Alembic before the next schema change (F-7). F-3
+   ownership isolation is implemented on this branch (see the F-3 section at the
+   end of this file).
 
 ### Relevant files
 - `app/secrets.py` (new): master-key validation and AES-256-GCM sealing, the
@@ -1324,10 +1329,9 @@ already updated. Production `celery` rollout is still gated by F-2 and F-3 — f
 - Workspace
   `/workspace/chats/fa7e4c05bc3af02e76b2284c`,
   branch `freebuff/fa7e4c05bc3af02e76b2284c`.
-  HEAD is the local merge of `origin/develop` (`e30bffe`) into the Phase 4 line
-  (`ffb91de`), plus the Phase 4 polling-client fix, on top of `79ecdf3`
-  (Phase 3 persistence), `e9d80b5` (Phase 2), `7f768e1`, `a3b6b1c`, `a240baf`.
-  Nothing is pushed.
+  HEAD is the synchronized F-3 branch (PR #7) after merging
+  `origin/pr7-split/04-frontend-queued-jobs`; the five-PR stack is pushed to
+  `origin` for review, with no PR merged and no deployment.
 - `venv/` and `frontend/node_modules` are gitignored/lost on restore; rebuild
   with `python3 -m venv venv && venv/bin/pip install -q -r requirements-dev.txt`
   and frontend `npm ci`.
@@ -1357,3 +1361,67 @@ already updated. Production `celery` rollout is still gated by F-2 and F-3 — f
   pandas/`dateutil` warnings) and **454 frontend tests** pass;
   `tests/test_jobs.py` (54 tests) runs with Celery eager mode and
   `tests/test_persistence.py` (11 tests) against SQLite.
+
+## F-3 ownership isolation (2026-12-15)
+
+**Status:** implemented and committed on `freebuff/fa7e4c05bc3af02e76b2284c`
+(PR #7), pushed for review. Not merged, not deployed, pending approval. Not a
+production-readiness claim.
+
+### Current behavior
+- Queued mode (`DATALENS_ANALYZE_MODE=celery`) gives each browser an anonymous
+  session cookie named `datalens_client` on its first queued write. The cookie
+  is `HttpOnly`, `SameSite=Lax`, host-only and `Secure` on HTTPS. The token is
+  never stored; `app/client_session.py` derives a UUID owner id from
+  `sha256("datalens-anon:" + token)` and creates a `User` row with the exact
+  `anon-<owner_id>@anonymous.invalid` email and the non-verifiable
+  `!anonymous-session-no-login` password hash.
+- `ensure_owner()` reuses an existing row only when both the exact anonymous
+  email and the non-verifiable password hash match. Any other row with that id
+  raises and fails closed.
+- Server-side expiry uses `User.created_at` and
+  `DATALENS_CLIENT_SESSION_HOURS` (default 24). Replaying an expired token does
+  not restore access; a new queued write mints a new session and owner.
+- `DATALENS_COOKIE_SECURE` is `auto` (default), `always` or `never`.
+  `auto` trusts `X-Forwarded-Proto` only through the declared
+  `DATALENS_TRUSTED_PROXIES` count (the outermost trusted proxy value, `-N`
+  from the right). Invalid modes fall back to `auto`; invalid session hours
+  fall back to 24.
+- Owner checks cover `GET /api/datasets`, `GET /api/datasets/{dataset_id}`,
+  `GET /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/download`,
+  `POST /api/jobs/{job_id}/cancel` and `POST /api/jobs/{job_id}/retry`.
+  Missing, foreign, malformed or expired sessions get the same `404` as a
+  real miss. Cancel and retry include the owner in the write predicate.
+- Legacy rows under `anonymous@datalens.local` fail closed and stay
+  inaccessible; they are not deleted.
+- Inline mode stays stateless: no cookie, no owner row, no dataset or job row.
+- `session_max_age()` was removed because it had no production caller; cookie
+  lifetime comes from the remaining server-side expiry.
+
+### Retention limits (defaults not changed)
+- Session lifetime: 24 hours.
+- Published queued-job window: 72 hours (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`).
+- Finished-job object retention: 24 hours after completion
+  (`DATALENS_RETENTION_HOURS`).
+
+### Verified tests (2026-12-15)
+- Focused `tests/test_ownership.py`: **82 passed**, 4 warnings.
+- Full backend suite: **723 passed**, 29 existing pandas/`dateutil` warnings in
+  222.38 s. The pre-review baseline was 718 passed; this review added five
+  ownership tests.
+
+### Remaining gates and limits
+- F-2 (no cap on outstanding jobs), F-4 (object written before row commit) and
+  F-7 (no Alembic migrations) remain open. Production Celery stays disabled.
+- No server-side token revocation.
+- Anonymous `User`, dataset and job rows are not pruned (Stage 4 not started).
+- An orphan anonymous `User` row can remain if a queued publish fails after the
+  owner row is written.
+- CSRF protection relies on `SameSite=Lax`; no `Origin`/`Sec-Fetch-Site` check.
+
+### Files
+- `app/client_session.py` (new), `app/datasets.py`, `app/jobs.py`,
+  `app/main.py`, `tests/test_ownership.py` (new), `tests/test_jobs.py`,
+  `.env.example`, `README.md`, `HANDOFF.md`, `CHANGELOG.md`,
+  `PROJECT_STATUS.md`, `DECISIONS.md`, `KNOWN_ISSUES.md`,
+  `docs/F3_OWNERSHIP_SECURITY_PLAN.md`.

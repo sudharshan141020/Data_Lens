@@ -1,7 +1,9 @@
 # DataLens — Agent Instructions
 
 ## Project rules
-- Read this file and `HANDOFF.md` before making changes.
+- Read this file before making changes.
+- Read only the relevant sections of `HANDOFF.md`, `CHANGELOG.md`, `PROJECT_STATUS.md`, and `KNOWN_ISSUES.md` before making changes. Do not load the full files by default.
+- Search documentation headings before reading large files, and then read only the matching sections.
 - Read relevant sections of `CHANGELOG.md` before modifying existing features.
 - Inspect the actual source code before deciding what needs to be changed.
 - Do not assume that older handoff notes describe the current implementation.
@@ -31,6 +33,15 @@
 6. Report the exact commands run and their actual results.
 7. Do not claim tests passed if they were not executed.
 8. Do not discard user changes, force-push, or reset branches to make a task easier.
+
+## Performance and test workflow
+- Prefer focused tests during implementation. Run the full backend suite at appropriate validation milestones, not for every small change.
+- Batch related test files and test cases into one pytest invocation.
+- Avoid repeatedly starting separate Python or pytest processes for individual tests.
+- Use quiet pytest output by default. Add `-v` only when verbose per-test output is needed.
+- Avoid running heavy commands concurrently on the shared 2-vCPU Cloud VM.
+- Avoid unnecessary recursive workspace scans.
+- Exclude nested worktrees, recovery bundles, and generated caches from routine scans.
 
 ## Documentation
 - Update `HANDOFF.md` when a substantial task changes the project state or the next steps.
