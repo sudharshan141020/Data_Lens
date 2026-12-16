@@ -89,6 +89,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Compose requires DATALENS_SECRET_KEY with ${VAR:?} interpolation guard.
+      # Supply a fresh CI-only test key for every run; never a production secret.
+      - name: Generate a CI-only test secret for Docker Compose
+        run: |
+          key="$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+          echo "DATALENS_SECRET_KEY=$key" >> "$GITHUB_ENV"
       # Structure only: `config` needs no daemon, and it catches an
       # interpolation or dependency-condition error before anyone runs `up`.
       - name: Validate the Compose file
