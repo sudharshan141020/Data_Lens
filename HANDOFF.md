@@ -1,5 +1,124 @@
 # DataLens — Project Handoff Summary
 
+## Status as of 2026-11-06
+
+**`CHANGELOG.md` is the authoritative history** (newest entry at the bottom, each with what, why and the bugs
+found). The long "Recently added" section further down predates it; where they disagree, trust the changelog.
+
+**Where things stand.** `main` on GitHub (`sudharshan141020/Data_Lens`) is green in CI: 372 backend tests (pytest),
+443 frontend tests (Vitest, 29 files), 13 end-to-end tests (Playwright, real Chromium against the real server). Two
+more Playwright specs exist but are opt-in (screenshots, demo GIF), and `live.spec.js` only runs against a deployed URL.
+
+**Added since the sections below were written** (all in the changelog): frontend tests + CI; personal-data detection
+with a share/export guard (dialog in the browser, **and enforced on the server** for share links);
+"why did it change?" driver analysis; outlier-robustness check; A/B / hypothesis-test mode; "show the code" pandas
+export; Period Comparison / Drivers / Robustness / Seasonality that **follow the filter bar**; deployment readiness
+(configurable upload cap, health check, `npm run test:live`); MIT license, README header and demo GIF.
+New backend modules: `sensitive_data.py`, `share_guard.py`, `drivers.py`, `robustness.py`, `hypothesis.py`,
+`code_export.py`, `filtered_reports.py`. New endpoints: `/api/hypothesis-test`, `/api/export/code`,
+`/api/filtered-reports`; `/api/share` now returns 409 for personal data unless `acknowledge_personal_data` is sent;
+`/api/health` reports `max_file_mb`.
+
+**Deploying.** `npm run build` writes to `frontend/dist`, **not** to `app/static`, which is what the server serves. After
+a frontend change: `cd frontend; npm run build; cd ..; Remove-Item -Recurse -Force app\static; Copy-Item -Recurse frontend\dist app\static`,
+then commit `app/static`. `render.yaml` sets the free plan, Python 3.12.7, a health check and `DATALENS_MAX_FILE_MB=10`
+(measured: a 32 MB CSV peaks at ~620 MB, over the free plan's 512 MB). Check a deployment with
+`$env:LIVE_URL = "https://..."; cd frontend; npm run test:live` (it detects a stale frontend and a missing cap setting).
+
+**Open items.**
+- Confirm Render redeployed from the latest push and run `npm run test:live` against it.
+- README "Live demo" line is still a placeholder: put the Render address in.
+- GitHub About box: description and topics (suggested text is in the 2026-11-02 changelog entry).
+- Free plan: share links live in server memory, so a spin-down or redeploy ends them; at that date there was no login or rate limiting.
+- Not recomputed under filters (still full data): segments, anomalies, cohorts, correlations, the changepoint marker.
+
+**Starting a new chat.** The sandbox does not persist between chats. Upload the current project zip first (command below),
+then ask for changes. Do not start editing from memory of an older version.
+
+```powershell
+cd D:\Data_Lens
+$out = "$env:USERPROFILE\Desktop\datalens_full.zip"; Remove-Item $out -ErrorAction SilentlyContinue
+$skip = '\\(node_modules|venv|\.venv|env|dist|build|\.git|__pycache__|\.pytest_cache|\.hypothesis|test-results|playwright-report)(\\|$)'
+$root = (Get-Location).Path
+$files = Get-ChildItem -Recurse -File -Force | Where-Object { $_.FullName.Substring($root.Length) -notmatch $skip -and $_.Extension -notin '.pyc','.zip' }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::Open($out, 'Create')
+foreach ($f in $files) { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $f.FullName.Substring($root.Length + 1).Replace('\','/'), 'Optimal') }
+$zip.Dispose(); "{0} files -> {1}" -f $files.Count, $out
+```
+
+## Phase work as of 2026-11-28 (read this before the 2026-11-06 status above)
+
+The 2026-11-06 status block above is kept as history. Three phases have been worked since; `CHANGELOG.md` records the
+product changes, while this section records the phase work, including the trailing-slash fix, which has no changelog
+entry.
+
+**Phase 1 — test cleanup (merged).** `575ec68a` is the merge commit for PR #1 from `freebuff/phase1` and was
+`develop`'s head at that point, not the current `develop` HEAD.
+It removed two tests that pinned behaviour the project has moved away from — the "four uploads run four analyses at
+once" concurrency test and the "body is parsed and validated before the budget is spent" test — left the rest of the
+rate-limit suite intact, added a share-cache regression test (a per-client eviction has to give its bytes back), and
+ignored the test runner's `.logs/` directory. No application code changed.
+
+**Phase 2 — share-create rate limiting (merged as PR #2).** Merge commit `651a0630` on `develop`, from branch
+`phase/2-rate-limit` (based on `575ec68a`): implementation commit `67c87ed` ("Spend the share-create budget before
+FastAPI reads the body"), with a documentation commit on top.
+
+- **What the code does.** `app/rate_limit.py` gains `ShareCreateRateLimitMiddleware`, a pure-ASGI middleware that
+  answers an over-budget `POST /api/share` itself, so nothing downstream — not the router and not the body-size cap —
+  is called and the request body is never read, decoded or validated. `create_share_link` no longer calls the limiter;
+  `GET /api/share/{token}` keeps its own limiter in the handler, because a lookup has no body to protect. The 429 body,
+  `Retry-After` and the client key are unchanged: `rejection_detail` and `client_key_from_scope` are now shared by the
+  handler and the middleware so they cannot drift apart.
+- **Why the limiter runs before body parsing.** FastAPI reads, decodes and validates a model endpoint's body inside the
+  route handler, after every middleware has run. With the limiter in the endpoint, a caller whose budget was long gone
+  still got 422 for a malformed body and 413 for an oversized one — and both paid for the parse the limit exists to
+  prevent, so the cheapest way to occupy a worker was to send bodies that never reached the limiter.
+- **Middleware order.** In `app/main.py`, `BodySizeLimitMiddleware` is added first and
+  `ShareCreateRateLimitMiddleware` second; Starlette builds the stack from the last-added inwards, so the limiter is
+  the outermost of the two. Expected refusals therefore come out as 429 (budget) before 422 (validation) and before
+  413 (size cap), and an oversized post is charged to the budget like any other.
+- **Tests.** Focused (`tests/test_rate_limit.py`, `tests/test_body_limit.py`, `tests/test_share_cache.py`): 46 passed.
+  Full backend suite at the time: 489 passed, 11 warnings — the pre-existing pandas/`dateutil` `UserWarning`s from
+  `column_detector.py` and `semantic_roles.py` — and no failures, before PR #3's nine trailing-slash tests (see
+  Current state).
+- **Real-server verification (uvicorn 0.54.0, not just in-process ASGI).** The app was served with
+  `python -m uvicorn app.main:app --host 127.0.0.1 --port 8099` and
+  `DATALENS_SHARE_CREATE_LIMIT=3 DATALENS_RATE_WINDOW_SECONDS=5 DATALENS_MAX_BODY_MB=1`, and driven over TCP by
+  httpx2 2.16.2, `curl`, and a raw socket. Under budget, a normal post answered 200 and an oversized one 413. Over
+  budget, a normal, a malformed, an oversized, a 6 MB `Content-Length` and a 6 MB chunked post all answered
+  `429` with `{"detail": "Too many requests. Try again in 5 seconds."}` and `retry-after: 5`. The refused 6 MB upload
+  was answered after ~64 KB had been written, and the client then wrote the whole remaining body with no reset, no
+  EPIPE and no hang (raw socket: 255 further 32 KB chunks after the reply); `curl` uploaded nothing and printed a
+  clean 429; the server log showed no traceback, reset or broken pipe. After the window rolled over the same client
+  was served again (200), the read endpoint stayed unaffected (200), and 10 simultaneous posts produced exactly
+  3 × 200 and 7 × 429. **The earlier worry that refusing an uploading body would surface as a connection reset did not
+  reproduce** — uvicorn drains the rest of the body instead of resetting — so no code was changed for it.
+- **Status (historical).** Merged as PR #2, merge commit `651a0630`; nothing was deployed as part of the merge. The known
+  limits are unchanged: the budget is per client key (see `DATALENS_TRUSTED_PROXIES`), in memory per process, so per
+  worker; and a CORS or auth middleware added *later* in `app/main.py` would sit outside the limiter and would not
+  decorate its 429s. The trailing-slash note that used to be in this bullet was wrong and is superseded by Phase 2B
+  below: Starlette does not redirect `POST /api/share/` with a 307 — it answers 405 — and the slashed spelling now
+  spends the same budget.
+
+**Phase 2B — trailing-slash charging (merged as PR #3).** Merge commit `171c4986` on `develop`, from branch
+`phase/2b-trailing-slash`, commit `5927d08` ("Charge trailing-slash share requests to the create budget").
+
+- **What the code does.** `ShareCreateRateLimitMiddleware._applies` folds exactly one trailing slash into
+  `SHARE_CREATE_PATH`, so `POST /api/share/` is charged to the same per-client window as `POST /api/share`.
+  `/api/share//` is not normalised and is not charged, and no other path or method is rewritten.
+- **What a slashed request still is.** Under budget it is passed through to the application and answers 405, exactly
+  as before: the middleware does not redirect it and does not create a share link. Over budget, either spelling gets
+  429 with the existing `Retry-After` and `{"detail": "Too many requests. Try again in ..."}` body.
+- **Unchanged.** Ordering (429 before 422 and 413, body never read), the separate `GET /api/share/{token}` read
+  limiter, and the process-local counter are as described under Phase 2.
+
+**Current state (2026-11-28).** `develop` is at `171c4986` (PR #3 merge), `main` at `6b0ec830`. PR #2 and PR #3 are both
+merged. The backend suite on `develop` `171c4986` passes 498 tests, 11 pre-existing pandas/`dateutil` warnings — the 489
+recorded in the Phase 2 note is the count before PR #3's nine trailing-slash tests. The frontend suite passes 449 tests
+(Vitest, 29 files). Both were run locally. The Playwright smoke test passed in CI for PR #3's head `5927d08`; it was not
+run in the local Linux sandbox (missing browser system libraries), so that result is CI, not local.
+
 ## What it is
 A universal, rule-based data analytics platform (originally "Sales Insights
 Ledger," renamed to **DataLens**). Upload any CSV/Excel file → it detects
@@ -22,11 +141,13 @@ call to "improve" insights — that would violate a core design constraint.
 - No database, no auth — everything processed in-memory per request
 
 ## Current visual design
-**Black & white minimalist theme** (most recent state). Near-black
-background (`#0A0A0B`), grayscale UI throughout. Color is used in exactly
-ONE place: red, reserved for high-priority warnings. This was a deliberate
-pivot away from an earlier colorful light theme — if asked to "make it
-look better," don't reintroduce color without checking this is still wanted.
+**Light and dark themes**, switched by a toggle in the top bar (the page sets `data-theme="light"|"dark"` on the root
+element). The earlier black-and-white-only theme is now just the dark one. All colour comes from CSS variables defined
+in `frontend/src/index.css`: `--ink` (page background), `--surface`, `--surface-raised`, `--border`, `--border-soft`,
+`--text`, `--text-muted`, `--text-faint`, `--teal` (the accent), `--on-accent` (text on an accent), `--red`, `--amber`,
+`--shadow-raised`. **Use only these.** A variable that does not exist silently falls back to whatever default you wrote,
+which is how a warning dialog once shipped dark-on-dark in the light theme. Check contrast in BOTH themes whenever UI changes
+(`e2e/features.spec.js` has a WCAG contrast test for the personal-data warning).
 
 ## Architecture (backend, all in `app/`)
 Built in phases, each a separate tested module — this layering matters,
@@ -103,6 +224,20 @@ pin, combine), `AnalysisChartV2` (renders all 7 chart types).
 - **top-3 diversity logic** in `analysis_planner.py`'s `top_n()`: only
   enforces unique *subject* (column), not unique *type* — an earlier
   stricter version blocked legitimate second entity-distribution analyses.
+
+- **CSS variables that do not exist** (see the design section): always use the real tokens.
+- **JS unicode escapes in JSX text** (`\\u25B6`) render literally and build clean; a Vitest scan fails on them.
+- **Regexes over user-controlled text must be linear.** An email regex that scans a long run of letters with no `@` is quadratic
+  and can freeze the server from one request (it hung a test for five minutes). `share_guard.py` finds each `@` and examines a
+  bounded window; keep it that way, and keep the timing tests.
+- **Test names must be short.** pytest stores the current test name in an environment variable, Windows caps those at 32,767
+  characters, Linux does not. A huge `parametrize` value passes in CI and breaks on a Windows machine. `tests/conftest.py` fails
+  collection on any name over 1,000 characters; build big inputs inside the test.
+- **Masking works by structure, not only by value.** A masked identifier column also appears as raw numbers in the at-risk list
+  and in scatter charts; `maskV2` handles those places explicitly. A test on the real captured analysis guards it.
+- **The frontend fixture must be regenerated** after any change to the `/api/analyze` response:
+  `python scripts/regenerate_frontend_fixture.py`, then `npm test`. A stale fixture makes new features look "blocked".
+- **A guard that only checks what was uploaded is the wrong guard.** The share check looks at what is being PUBLISHED.
 
 ## Deployment
 - Live on Render, auto-deploys from GitHub on push to main
@@ -298,6 +433,22 @@ pin, combine), `AnalysisChartV2` (renders all 7 chart types).
   current project zip** (exclude `venv/` and `frontend/node_modules/`,
   those are huge and regenerate automatically) before any further backend
   or frontend edits can be made, same as had to happen this session.
+- **Every change gets a `CHANGELOG.md` entry**, appended at the bottom: what, why, decisions, the bugs found along the way, limits,
+  files. Date it from the system clock (`date +%F`), never an estimate. (Nine headings were once guessed and had to be corrected.)
+- **Deliver one zip per change, containing only the files that changed**, extracted over the project root, and say how to verify
+  it (the expected test counts). The user works in Windows PowerShell and pastes terminal output back; ask for it.
+- **"Verified" means run.** Run all three suites before delivering. For any guard or check, also switch the protection OFF and
+  confirm the test fails (a test that passes either way tests nothing; one such test was caught this way). Look at screenshots of
+  UI work: tests did not catch unreadable text or a distorted chart.
+- **Drive the real thing.** A real Chromium against the real server found bugs unit tests missed (a privacy leak in masking,
+  unreadable text). If the sandbox cannot download Playwright's browser, an npm-packaged Chromium
+  (`@sparticuz/chromium`) works with `PLAYWRIGHT_CHROMIUM_EXECUTABLE`.
+- **Reuse, don't re-implement.** Filter-aware reports call the same Python functions the upload does, and are tested against
+  running the whole pipeline on a pre-filtered file.
+- **Be honest about limits** in the docs and the UI (what the guard cannot catch, which panels do not follow filters).
+- If the sandbox resets mid-task, rebuild from the original upload plus the delivered zips (in order) and check the test counts
+  match the last reported ones before continuing.
+
 
 ## Upgrade handoff (current state)
 
