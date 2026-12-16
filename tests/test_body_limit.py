@@ -14,12 +14,13 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from app import body_limit
+from app.main import app as datalens_app
 
 
-def _app(limit=None, calls=None):
+def _app(limit=None, calls=None, route="/echo"):
     app = FastAPI()
 
-    @app.post("/echo")
+    @app.post(route)
     async def echo(request: Request):
         if calls is not None:
             calls.append(1)
@@ -71,10 +72,18 @@ def test_a_body_with_no_content_type_is_capped_too():
     assert resp.status_code == 413
 
 
-def test_a_multipart_upload_is_not_affected():
-    # A 10KB CSV is far over this cap and must still be accepted: uploads are
-    # capped while they are read (main._read_upload), not by this middleware.
-    resp = TestClient(_app(limit=10)).post("/echo", files={"file": ("a.csv", b"x" * 10_000, "text/csv")})
+def test_a_multipart_upload_to_an_upload_route_is_not_affected():
+    # A 10KB CSV is far over this cap and must still be accepted on every route that
+    # reads its file in chunks: those are capped by main._read_upload, not here.
+    for route in sorted(body_limit.UPLOAD_PATHS):
+        resp = TestClient(_app(limit=10, route=route)).post(
+            route, files={"file": ("a.csv", b"x" * 10_000, "text/csv")}
+        )
+        assert resp.status_code == 200, route
+
+
+def test_a_small_multipart_body_to_a_non_upload_route_is_still_allowed_through():
+    resp = TestClient(_app(limit=10_000)).post("/echo", files={"file": ("a.txt", b"ok", "text/plain")})
     assert resp.status_code == 200
 
 
@@ -124,10 +133,10 @@ def _streaming_app():
     return app
 
 
-def _run_streamed(chunks, limit, content_type=b"application/json"):
+def _run_streamed(chunks, limit, content_type=b"application/json", path="/echo"):
     sent = []
     scope = {
-        "type": "http", "method": "POST", "path": "/echo", "scheme": "http",
+        "type": "http", "method": "POST", "path": path, "scheme": "http",
         "headers": [(b"content-type", content_type)],               # deliberately no content-length
         "client": ("9.9.9.9", 1), "server": ("testserver", 80), "query_string": b"",
     }
@@ -161,10 +170,47 @@ def test_a_streamed_text_plain_body_is_capped_too():
     assert [m["status"] for m in started] == [413]
 
 
-def test_a_streamed_multipart_body_is_left_to_the_upload_cap():
+def test_a_streamed_multipart_body_to_an_upload_route_is_left_to_the_upload_cap():
     started = _run_streamed(
         [b"--b\r\n", b"x" * 128, b"x" * 128],
         limit=100,
         content_type=b"multipart/form-data; boundary=b",
+        path="/api/analyze",
     )
     assert [m["status"] for m in started] == [200]
+
+
+def test_a_streamed_multipart_body_to_a_non_upload_route_is_counted():
+    started = _run_streamed(
+        [b"--b\r\n", b"x" * 128, b"x" * 128],
+        limit=100,
+        content_type=b"multipart/form-data; boundary=b",
+        path="/api/share",
+    )
+    assert [m["status"] for m in started] == [413]
+
+
+def test_an_oversized_multipart_body_to_a_non_upload_route_is_refused(monkeypatch):
+    """The exemption used to be decided on the Content-Type header alone, so any
+    endpoint -- not just the uploads that read their file in chunks -- could be handed
+    an uncapped multipart body. FastAPI buffered and parsed all of it before answering
+    422, and the validation error echoed the body back: one header turned the 25MB cap
+    into unbounded buffering. Only the upload routes are exempt now."""
+    monkeypatch.setattr(body_limit, "MAX_BODY_BYTES", 64)
+    resp = TestClient(datalens_app).post(
+        "/api/share", files={"file": ("a.csv", b"x" * 20_000, "text/csv")}
+    )
+    assert resp.status_code == 413
+    assert "limit for request bodies" in resp.json()["detail"]
+    assert resp.content.count(b"x") < 20_000             # and the body never came back
+
+
+def test_a_real_upload_still_works_with_a_tiny_body_cap(monkeypatch, sales_df):
+    """End to end: the upload routes stay exempt inside the real app, so the wide
+    exemption the middleware used to grant every multipart request is not lost -- it
+    is only narrowed to the routes that stream and cap their own file."""
+    monkeypatch.setattr(body_limit, "MAX_BODY_BYTES", 100)
+    csv = sales_df.to_csv(index=False).encode()
+    resp = TestClient(datalens_app).post("/api/analyze", files={"file": ("d.csv", csv, "text/csv")})
+    assert resp.status_code == 200
+    assert resp.json()["kpis"]

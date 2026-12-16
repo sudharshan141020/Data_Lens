@@ -9,9 +9,12 @@ happened, so they bound what is kept, not what is received: a caller could post 
 gigabyte to /api/share and the process would die parsing it before any of those
 checks ran.
 
-The cap therefore covers every request *except* multipart uploads, which already
-have their own streaming cap (`_read_upload` in main.py) and whose whole point is to
-carry a large file. Content type must not decide whether the cap applies: FastAPI
+The cap therefore covers every request *except* a multipart upload to one of the
+upload routes (UPLOAD_PATHS below), which already has its own streaming cap
+(`_read_upload` in main.py) and whose whole point is to carry a large file. That
+exemption is route-aware, not content-type-wide: a multipart body sent to any other
+endpoint is still buffered and parsed by the model handling, so it stays capped.
+Content type must not decide whether the cap applies: FastAPI
 still buffers the body for a model endpoint when the caller says `text/plain`, so a
 cap that only watched `application/json` could be skipped by changing one header.
 
@@ -75,15 +78,36 @@ def _header(scope, name: bytes) -> Optional[bytes]:
     return None
 
 
+# The only routes that legitimately take a multipart upload. They read the file in
+# chunks and refuse it the moment it crosses the upload cap (main._read_upload), so
+# they never buffer more than that cap whatever the request claims. Every other route
+# is capped here even when it declares multipart/form-data: FastAPI will buffer and
+# parse that body before answering, so one header would otherwise turn this cap into
+# unbounded buffering.
+UPLOAD_PATHS = frozenset({
+    "/api/analyze",
+    "/api/compare",
+    "/api/analyze-combined",
+    "/api/analyze-joined",
+    "/api/export/cleaned-csv",
+})
+
+
 def _is_multipart(scope) -> bool:
-    """The one kind of request this middleware leaves alone: an upload, whose size
-    is bounded by main._read_upload while it is read. Anything else -- JSON,
-    text/plain, form-encoded, or no declared type at all -- is guarded, because
-    a model endpoint will buffer it too."""
     content_type = _header(scope, b"content-type")
     if not content_type:
         return False
     return content_type.split(b";", 1)[0].strip().lower() == b"multipart/form-data"
+
+
+def _is_upload(scope) -> bool:
+    """The one kind of request this middleware leaves alone: a multipart upload to a
+    route that streams and caps its own file. Anything else -- JSON, text/plain,
+    form-encoded, no declared type, or multipart sent anywhere else -- is guarded,
+    because a model endpoint will buffer it too."""
+    if not _is_multipart(scope):
+        return False
+    return (scope.get("path") or "").rstrip("/") in UPLOAD_PATHS
 
 
 def _declared_length(scope) -> Optional[int]:
@@ -129,7 +153,7 @@ class BodySizeLimitMiddleware:
         return MAX_BODY_BYTES if self._max_bytes is None else self._max_bytes
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http" or _is_multipart(scope):
+        if scope.get("type") != "http" or _is_upload(scope):
             await self.app(scope, receive, send)
             return
 
