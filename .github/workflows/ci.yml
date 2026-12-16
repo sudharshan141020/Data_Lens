@@ -83,3 +83,29 @@ jobs:
             frontend/playwright-report/
             frontend/test-results/
           retention-days: 7
+
+  docker:
+    name: Container image builds and runs (Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Compose requires DATALENS_SECRET_KEY with ${VAR:?} interpolation guard.
+      # Supply a fresh CI-only test key for every run; never a production secret.
+      - name: Generate a CI-only test secret for Docker Compose
+        run: |
+          key="$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+          echo "DATALENS_SECRET_KEY=$key" >> "$GITHUB_ENV"
+      # Structure only: `config` needs no daemon, and it catches an
+      # interpolation or dependency-condition error before anyone runs `up`.
+      - name: Validate the Compose file
+        run: docker compose config -q
+      - name: Build the API/worker image
+        run: docker build -t datalens-ci .
+      # Nothing below this point was ever checked. The image was not built in CI,
+      # so a dependency missing from requirements.txt (the redis client the
+      # broker transport imports) or a data directory the runtime user cannot
+      # write only surfaced when someone tried to use the stack by hand.
+      - name: App, worker and broker client import inside the image
+        run: docker run --rm datalens-ci python -c "import app.main, app.worker, app.migrate, redis; print('imports ok')"
+      - name: Image serves the committed UI, can write data, and is not root
+        run: docker run --rm datalens-ci python -c "import os, pathlib; assert pathlib.Path('/app/app/static/index.html').is_file(), 'no UI in the image'; data = pathlib.Path('/app/data'); assert data.is_dir() and os.access(data, os.W_OK), data; assert os.getuid() != 0, 'container runs as root'; print('image ok')"

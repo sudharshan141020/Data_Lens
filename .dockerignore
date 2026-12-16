@@ -1,0 +1,28 @@
+venv/
+.venv/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.logs/
+*.egg-info/
+dist/
+build/
+*.egg
+.DS_Store
+Thumbs.db
+
+# Secrets: the build context is sent to the docker daemon, so local environment
+# files and data directories stay out of it even though no COPY needs them.
+.env
+.env.*
+!.env.example
+data/
+api_data/

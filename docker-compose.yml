@@ -1,0 +1,216 @@
+# Local development environment for the upgraded DataLens architecture.
+#
+# Services:
+#   db        PostgreSQL — persistent metadata (users, datasets, jobs, share links)
+#   redis     Redis — Celery broker / result backend
+#   migrate   one-shot schema creation, run to completion before api/worker start
+#   api       FastAPI API gateway (stateless, serves the built frontend too)
+#   worker    Celery worker — executes analysis jobs off the API process
+#   beat      Celery beat — schedules the stale-job sweep (one instance only)
+#
+# The worker runs with a low, configurable concurrency (default 2) so local
+# development does not overload a 16 GB laptop. Cloud deployments override the
+# concurrency and scale workers independently of the API.
+#
+# Start:  docker compose up --build
+# Stop:   docker compose down
+# Logs:   docker compose logs -f
+#
+# Environment variables are read from .env (or the host environment). See
+# .env.example for the full list and defaults.
+
+# The database settings every service that talks to PostgreSQL shares.
+x-db-env: &db-env
+  DATALENS_DB_HOST: db
+  DATALENS_DB_PORT: "5432"
+  DATALENS_DB_USER: ${DATALENS_DB_USER:-datalens}
+  DATALENS_DB_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
+  DATALENS_DB_NAME: ${DATALENS_DB_NAME:-datalens}
+
+# One image for migrate, api and worker: same code, different command. Naming
+# it keeps compose from building the same Dockerfile three times over.
+x-image: &image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: datalens-api:dev
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DATALENS_DB_USER:-datalens}
+      POSTGRES_PASSWORD: ${DATALENS_DB_PASSWORD:-datalens-local-dev}
+      POSTGRES_DB: ${DATALENS_DB_NAME:-datalens}
+    ports:
+      # Loopback only: this database has a development password, so it must not
+      # be reachable from the rest of the network.
+      - "127.0.0.1:${DATALENS_DB_PORT:-5432}:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATALENS_DB_USER:-datalens} -d ${DATALENS_DB_NAME:-datalens}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # noeviction, not allkeys-lru: this Redis is the Celery broker, and an LRU
+    # policy under memory pressure silently drops queued jobs, which looks like
+    # a lost analysis rather than an error. Failing a write is the honest
+    # behaviour for a queue.
+    #
+    # appendonly yes + a volume, for the same reason: a job the API accepted is
+    # a promise. Without the journal and somewhere to keep it, a broker restart
+    # or a recreated container drops every queued analysis with no record that
+    # it was ever accepted.
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    ports:
+      # Redis has no password here, so it stays on the loopback interface too.
+      - "127.0.0.1:${DATALENS_REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # Creates the tables before anything serves a request. Without it a stack
+  # started with DATALENS_SHARE_STORE=database has no share_links table, and the
+  # first share create answers 500 ("relation does not exist") instead of
+  # working. create_all is idempotent, so this is safe on every start.
+  migrate:
+    <<: *image
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *db-env
+    command: ["python", "-m", "app.migrate", "init"]
+
+  api:
+    <<: *image
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db-env
+      DATALENS_REDIS_URL: redis://redis:6379/0
+      # Master key for the encrypted secret store (app/secrets.py). Compose
+      # refuses to start without it: a placeholder would seal credentials
+      # under a guessable key. Generate one as .env.example shows.
+      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:?set DATALENS_SECRET_KEY to a 32-byte base64 secret}
+      DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
+      DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
+      # Share links persist in PostgreSQL plus object storage in this stack.
+      DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
+      DATALENS_DATA_DIR: /app/data
+      # /api/analyze queues an AnalysisJob and answers 202; the UI polls
+      # /api/jobs/{id}. The upload storage and the database are shared with the
+      # worker, so the task can read the file this API process wrote.
+      DATALENS_ANALYZE_MODE: ${DATALENS_ANALYZE_MODE:-celery}
+      # Serve the build the image already carries. `npm run build:static` copies
+      # frontend/dist into the committed app/static, and COPY app/ copies that
+      # into the image. frontend/dist itself is gitignored and .dockerignore'd,
+      # so mounting it here handed the container an empty directory (a fresh
+      # clone has none; docker creates it) and every page a 404. Rebuild the
+      # image after a frontend change; uncomment the bind mount only to iterate
+      # without a rebuild.
+      DATALENS_STATIC_DIR: /app/app/static
+    ports:
+      - "${DATALENS_API_PORT:-8000}:8000"
+    volumes:
+      # Share payloads (and other objects) survive container recreation.
+      - api_data:/app/data
+      # - ./app/static:/app/app/static:ro
+
+  worker:
+    <<: *image
+    restart: unless-stopped
+    # Compose's 10s default stop timeout SIGKILLs a worker in the middle of an
+    # analysis, and a task killed without Celery's warm shutdown is not handed
+    # back to the queue. Give it time to finish or requeue.
+    stop_grace_period: 60s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db-env
+      DATALENS_REDIS_URL: redis://redis:6379/0
+      DATALENS_SECRET_KEY: ${DATALENS_SECRET_KEY:?set DATALENS_SECRET_KEY to a 32-byte base64 secret}
+      DATALENS_MAX_FILE_MB: "${DATALENS_MAX_FILE_MB:-250}"
+      DATALENS_MAX_BODY_MB: "${DATALENS_MAX_BODY_MB:-25}"
+      DATALENS_SHARE_STORE: ${DATALENS_SHARE_STORE:-database}
+      DATALENS_DATA_DIR: /app/data
+      DATALENS_ANALYZE_MODE: ${DATALENS_ANALYZE_MODE:-celery}
+      # Local development keeps concurrency low. Cloud deployments override this.
+      CELERY_WORKER_CONCURRENCY: "${CELERY_WORKER_CONCURRENCY:-2}"
+      CELERY_TASK_TIME_LIMIT: "${CELERY_TASK_TIME_LIMIT:-3600}"
+      CELERY_TASK_SOFT_TIME_LIMIT: "${CELERY_TASK_SOFT_TIME_LIMIT:-3000}"
+      # The housekeeping cutoffs belong here, not on beat: beat only puts the
+      # task messages on the broker, and this worker is the process that
+      # executes the sweep and reads these while it runs. Setting them on beat
+      # changed nothing, because beat never runs the tasks.
+      #
+      # The cutoff windows, in minutes. A queued job waiting behind others is
+      # normal, so its cutoff is generous; a processing job past the worker's
+      # task time limit (3600s) cannot still be running.
+      DATALENS_STALE_QUEUED_MINUTES: "${DATALENS_STALE_QUEUED_MINUTES:-60}"
+      DATALENS_STALE_PUBLISHED_QUEUED_HOURS: "${DATALENS_STALE_PUBLISHED_QUEUED_HOURS:-72}"
+      DATALENS_STALE_PROCESSING_MINUTES: "${DATALENS_STALE_PROCESSING_MINUTES:-90}"
+      # Finished jobs keep their upload and result this long; the row stays.
+      DATALENS_RETENTION_HOURS: "${DATALENS_RETENTION_HOURS:-24}"
+    volumes:
+      # The same objects the API sees: a queued job has to read the dataset file
+      # the API wrote, and the worker writes results back here.
+      - api_data:/app/data
+    command: ["celery", "-A", "app.worker", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"]
+
+  # Runs the periodic housekeeping: fail jobs left queued or processing past
+  # their cutoff (a row stranded by an API or worker crash) and delete their
+  # uploads, and prune the uploads/results of finished jobs past retention.
+  # Beat must run as exactly one instance: duplicate schedules enqueue duplicate
+  # sweeps.
+  beat:
+    <<: *image
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db-env
+      DATALENS_REDIS_URL: redis://redis:6379/0
+      # How often each housekeeping task is enqueued. Only the intervals are
+      # read here: beat builds its schedule at import time from app.worker and
+      # never runs the tasks. The cutoffs and the retention window are read by
+      # the worker as it executes them, so they are set on the worker service.
+      DATALENS_JOB_SWEEP_SECONDS: "${DATALENS_JOB_SWEEP_SECONDS:-300}"
+      DATALENS_RETENTION_SWEEP_SECONDS: "${DATALENS_RETENTION_SWEEP_SECONDS:-3600}"
+    # The schedule file goes to /tmp: the image runs as a non-root user and the
+    # working directory is not writable for beat's state file.
+    command: ["celery", "-A", "app.worker", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
+
+volumes:
+  db_data:
+  api_data:
+  redis_data:

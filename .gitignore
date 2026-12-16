@@ -10,3 +10,9 @@ frontend/playwright-report/
 frontend/test-results/
 frontend/coverage/
 .logs/
+
+# local development artifacts
+.wt/
+.hypothesis/
+.pytest_cache/
+*.bundle
