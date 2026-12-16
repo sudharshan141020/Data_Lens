@@ -229,10 +229,14 @@ def _enqueue(job_id: str, job_type: str) -> None:
     # Imported here, not at module scope: app.tasks builds the Celery app, and
     # importing it while app.main is still importing this module would be a
     # circular import at API startup.
-    from app.tasks import run_analysis, run_compare, run_export
+    from app.tasks import run_analysis, run_combined, run_compare, run_export, run_joined
 
     if job_type == JobType.COMPARE:
         task = run_compare
+    elif job_type == JobType.ANALYZE_COMBINED:
+        task = run_combined
+    elif job_type == JobType.ANALYZE_JOINED:
+        task = run_joined
     elif job_type in EXPORT_JOB_TYPES:
         task = run_export
     else:
@@ -366,12 +370,23 @@ def enqueue_analysis(raw: bytes, filename: str, column_overrides: str | None) ->
     return _publish(job, [upload_uri], [str(dataset.id)])
 
 
-def enqueue_compare(files: list[tuple[str, bytes]]) -> AnalysisJob:
-    """Queue one comparison of two independently analysed uploads.
+MULTI_INPUT_JOB_TYPES = frozenset(
+    {JobType.COMPARE, JobType.ANALYZE_COMBINED, JobType.ANALYZE_JOINED}
+)
 
-    Each file is stored as its own dataset, so the two are listed and owned
-    exactly like a single upload; the job holds both inputs in ``config``.
+
+def enqueue_multi(job_type: str, files: list[tuple[str, bytes]]) -> AnalysisJob:
+    """Queue one job that analyses several uploads together.
+
+    Every file is stored as its own dataset, so each input is listed and owned
+    exactly like a single upload; the job holds all of them in ``config`` in the
+    order the request sent them, and its single ``dataset_id`` names the first.
+    The row, the datasets and the objects are written the same way for a
+    comparison, a combined analysis and a joined analysis; only the job type
+    (and therefore the worker task) differs.
     """
+    if job_type not in MULTI_INPUT_JOB_TYPES:
+        raise ValueError(f"{job_type} is not a multi-input job type")
     owner_id = _anonymous_owner_id()
     job_id = str(uuid.uuid4())
     datasets: list[Dataset] = []
@@ -384,7 +399,7 @@ def enqueue_compare(files: list[tuple[str, bytes]]) -> AnalysisJob:
         id=job_id,
         owner_id=owner_id,
         dataset_id=inputs[0]["dataset_id"],
-        job_type=JobType.COMPARE,
+        job_type=job_type,
         status=JobStatus.QUEUED,
         progress=0,
         current_stage=STAGES[JobStatus.QUEUED],
@@ -396,6 +411,21 @@ def enqueue_compare(files: list[tuple[str, bytes]]) -> AnalysisJob:
     return _publish(
         job, [item["uri"] for item in inputs], [item["dataset_id"] for item in inputs]
     )
+
+
+def enqueue_compare(files: list[tuple[str, bytes]]) -> AnalysisJob:
+    """Queue one comparison of two independently analysed uploads."""
+    return enqueue_multi(JobType.COMPARE, files)
+
+
+def enqueue_combined(files: list[tuple[str, bytes]]) -> AnalysisJob:
+    """Queue one combined analysis of every upload in the request."""
+    return enqueue_multi(JobType.ANALYZE_COMBINED, files)
+
+
+def enqueue_joined(files: list[tuple[str, bytes]]) -> AnalysisJob:
+    """Queue one joined analysis of the two uploads in the request."""
+    return enqueue_multi(JobType.ANALYZE_JOINED, files)
 
 
 def enqueue_cleaned_csv(raw: bytes, filename: str) -> AnalysisJob:

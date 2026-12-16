@@ -119,6 +119,14 @@ recorded in the Phase 2 note is the count before PR #3's nine trailing-slash tes
 (Vitest, 29 files). Both were run locally. The Playwright smoke test passed in CI for PR #3's head `5927d08`; it was not
 run in the local Linux sandbox (missing browser system libraries), so that result is CI, not local.
 
+**Merge into the feature branch (2026-11-30).** `origin/develop` (`e30bffe`, PR #4) was merged locally into
+`freebuff/fa7e4c05bc3af02e76b2284c` as merge commit `3dff878` (parents `ffb91de` and `e30bffe`); nothing was pushed.
+The merge keeps both lines: develop's rate-limit middleware and documentation, and this branch's share guard, async
+jobs, datasets, secrets, and job-based compare/exports. Conflicts were limited to this file and
+`tests/test_rate_limit.py`; the removed "body is parsed and validated before the budget is spent" test asserted the
+ordering the middleware deliberately reversed, so develop's rewrite replaced it. Test counts after the merge: 625
+backend (626 with the F-1 fix below), 454 frontend, 11 pre-existing pandas warnings.
+
 ## What it is
 A universal, rule-based data analytics platform (originally "Sales Insights
 Ledger," renamed to **DataLens**). Upload any CSV/Excel file → it detects
@@ -1065,17 +1073,184 @@ whose worker still tries to finish, a finished job, an unknown id, plus retry
 success, a refused publish, an expired upload, and the wrong-state 404/409s.
 Full backend suite **592 passed**.
 
+##### Phase 4 review — the poll outlives the task, the job row outlives the poll
+The API client gave up after **15 minutes** (`JOB_POLL_TIMEOUT_MS`) and threw "The job is taking longer than expected.
+Please try again." A worker's hard limit is **3600 s** (`CELERY_TASK_TIME_LIMIT`) and an accepted job can wait behind
+others until the published-queue cutoff (**72 h**), so the browser could report a failure for an analysis that was
+still running — and the user never saw the result that arrived.
+
+`frontend/src/api.js` now has no client-side deadline. `pollJob` keeps polling until the server reports a terminal
+state: `completed`, `failed` (a worker error, or a stale row the sweep failed with its user-safe message and status
+504), or `cancelled`. The row is the only authority on failure, which is what keeps a genuine task failure and a stale
+job distinguishable from a poll that merely outlived the old window. The wait between polls backs off from the
+server's `poll_after_seconds` hint to at most **30 s**, so a one-hour job is about 120 requests rather than 3,600.
+Inline mode is untouched, and no API contract, response field or privacy rule changed.
+
+Tests: `frontend/src/api.test.js` polls a job for 20 minutes at 30 s intervals and resolves with its real result
+(full frontend suite **454 passed**); `tests/test_jobs.py` keeps a 16-minute-old `processing` row `processing` through
+a sweep and a poll (54 job tests, full backend suite **626 passed**, 11 pre-existing pandas warnings). `app/static`
+was rebuilt from the changed source.
+
+Known limitation: without Celery beat, a job stranded before publish is never swept, so a client that no longer times
+out will poll it indefinitely; beat (part of `docker-compose.yml`) is what turns that into a terminal 504.
+
+##### Phase 4 review follow-up — a polling hiccup is not a failed job
+`pollJob` treated any poll that did not produce a job row as a verdict: `fetch` rejecting (offline, DNS, a reset
+connection), an HTTP 5xx from a proxy or a restarting API, and a body that was not the row (an HTML error page) all
+threw out of the loop, so the UI reported the analysis as failed while its row was still `processing`. The gap
+existed before, but removing the deadline made long waits ordinary rather than rare.
+
+Those three are now retried on the same backoff: up to **5 consecutive** failures, after which the client stops with
+"This job may still be running, but its status could not be checked. Reload the page to check again." A valid
+`queued`/`processing` row resets the count. An ordinary 4xx is still answered at once from its `detail`, and a
+terminal `failed`/`cancelled` row still ends the loop with the worker's message. There is still no client deadline,
+and a polling problem is never converted into a server-side job failure.
+
+The interval is also bounded from below now: the hint is used only when it is a positive finite number (missing,
+zero, negative, string, `NaN`, `Infinity` → 1 s) and is clamped to **500 ms … 30 s**; growth stays ×1.5 with the 30 s
+ceiling, so a `0` or malformed hint cannot become a tight loop.
+
+Verified: `frontend/src/api.test.js` grew from 47 to **61 tests** under fake timers — a dropped connection, a 5xx and
+an HTML body each recovering to a real result; five failures in a row producing the new message and stopping (the
+request count stops growing); a good poll resetting the count; a `0` hint and `undefined` / `-5` / `0.001` / `"1"` /
+`Infinity` / `NaN` hints each waiting at least 500 ms; the measured 10 s → 15 s → 22.5 s → 30 s schedule; and a 4xx
+reported immediately. Full frontend suite **468 passed**. `app/static` was rebuilt with `npm run build:static`
+(`index-_DJCsTjv.js`); no backend, API contract or lifecycle change.
+
+##### F-1 follow-up — leaving the analyzing view stops the polling
+`pollJob` polled until the server reported a terminal state, which is right, but nothing stopped it when the person
+left the analyzing view: opening another session, going home (Escape or the logo) or closing the tab kept the browser
+asking about a job nobody was looking at.
+
+`pollJob(jobId, failureMessage, { signal })` now takes an `AbortSignal`. An already-aborted signal sends no request
+at all; one that fires later cancels the request in flight (`fetch(url, { signal })`) and the wait before the next
+poll (an interruptible `pollDelay` that always clears its timer). Both end in an `AbortError`, which is deliberately
+not a polling failure: it never touches the five-failure counter, and the UI never shows the "may still be running"
+message for it.
+
+`frontend/src/components/AnalyzingView.jsx` (new) is the loading view, and it owns that lifecycle: its unmount is
+"the view was left", and the callbacks are read through a ref so a re-render with new function identities cannot
+abort anything. `App` keeps one `AbortController` per session in `analysisRuns`; the upload hands its signal to
+`analyzeFile`, which reports the job id through `onJobQueued` as soon as the server accepts it (202), so a session
+left mid-poll can be picked up again. Showing that session calls the new `resumeAnalysisJob(jobId, { signal })`, and
+a live run is never doubled. Removing a loading session from the sidebar stops its run as well (`handleRemove`),
+since that session has no view left and can never be shown again. Aborting stops only this browser's GETs — no
+cancellation request is sent, the job keeps running, and its row stays the only authority on the outcome.
+
+The upload POST itself is not abortable: the server may already have accepted it, and its response carries the job id
+a resume needs. Combine, join and export requests are unchanged (they have no resume path); a queued
+comparison, which is the one multi-file flow that gets a job id, was given the same path afterwards (next section).
+Unchanged:
+five consecutive transient failures, the reset on a readable row, immediate 4xx, terminal states, no client deadline,
+×1.5 backoff, the 500 ms/30 s bounds, and the user-safe message.
+
+Tested: `frontend/src/api.test.js` (61 → **66**) adds aborting during a request in flight (one poll, then nothing for
+ten more minutes), aborting during a pending 30 s wait (no extra request, timer count back to 0), an already-aborted
+signal (no job request, job id still reported), resuming the same job from its id, and a genuine five-failure run with
+a signal attached still ending with the existing message. `AnalyzingView.test.jsx` (**6 tests**) covers the lifecycle:
+unmount asks for polling to stop, a stored job id resumes, and a re-render with fresh callbacks neither aborts nor
+restarts. `App.test.jsx` (15 → **18**) drives the real component: a 202 upload polls, Escape unmounts the view, the
+request count stops growing, and the session is still "Analyzing…" rather than an error; removing a loading session
+stops only its own requests; and switching between two loading sessions polls only the one on screen, then resumes
+the stored job once on return. Full frontend suite **483 passed**. `app/static` was rebuilt
+(`index-BU_6FA7k.js`); no backend, API contract or job-lifecycle change.
+
+##### Queued comparisons take the same path (combine and join followed later)
+Audited the other three multi-file flows against the same lifecycle. Only one of them is asynchronous:
+`/api/compare` answers `202` in `celery` mode (`jobs.enqueue_compare`) and its job row is an ordinary analysis row
+(`job_type="compare"`, not an export type), so `job_state` returns the whole compare payload under `result` — exactly
+the `/api/jobs/{id}` contract `resumeAnalysisJob` already reads. `/api/analyze-combined` and `/api/analyze-joined`
+never queue (`main.py`: no `202` branch, `_analyze_combined_sync` / `_analyze_joined_sync` run in the threadpool), so
+they have no job id and nothing to stop: introducing a controller there would only add machinery for a request that
+must finish anyway.
+
+`compareFiles(fileA, fileB, { signal, onJobQueued })` now takes the same options as `analyzeFile`, reports the job id
+as soon as the server accepts it, and hands the signal to `pollJob`. `App.handleCompare` therefore uses the existing
+`trackAnalysis` / `rememberJob` pair instead of its own `.then/.catch`, so leaving the comparing view aborts only
+this browser's GETs, removing the session stops its run, returning resumes the stored job through `resumeAnalysis`
+(one run per session, guarded by `analysisRuns`), and an `AbortError` is never shown as a failed comparison. No new
+controller map, no new API, no change to `pollJob` itself; the comparison's own failure and missing-result messages
+are unchanged.
+
+Tested: `api.test.js` (66 → **71**) — a queued comparison follows its job id to `/api/jobs/{id}` and returns its
+result, reports the id before the first poll, sends no poll when the signal was already aborted, stops on a
+mid-poll abort without the comparison failure message, still falls back to "The files could not be compared." for a
+failed row with no message, and is resumed by `resumeAnalysisJob` like any other analysis. `App.test.jsx` (18 →
+**21**) adds a queued-compare scenario: leaving the comparing view stops the requests and leaves the session
+"Analyzing…", returning resumes the same job once (bounded request growth), and removing it while loading stops
+polling. All three fail with the source change reverted (3 failed / 18 skipped). Full frontend suite **491 passed**;
+no test for combine or join was added, because those calls never poll.
+
+##### Combine and join run as jobs too (backend)
+`enqueue_compare`'s body became `jobs.enqueue_multi(job_type, files)`, and `enqueue_compare`, `enqueue_combined` and
+`enqueue_joined` are thin wrappers around it, so comparison behaviour could not drift. The helper stores one dataset
+per input under the job's owner, keeps the first input in the single `dataset_id` column, lists every input in
+`config["uploads"]` in request order, commits the job and datasets together, and publishes with the existing
+`_publish` — a refused publish deletes every row and object, exactly as for compare. `_enqueue` maps
+`analyze_combined` to `run_combined` and `analyze_joined` to `run_joined`; retrying a failed row republishes the same
+job type with the inputs it still holds, and a missing input is the existing 409.
+
+`run_combined` and `run_joined` copy the `run_compare` lifecycle: claim (a second message is dropped), read each
+stored input, call the existing `_analyze_combined_sync` / `_analyze_joined_sync` so no analysis logic is
+duplicated, then `jobs.complete` with the sanitised payload. An expected `HTTPException` is recorded through
+`jobs.fail` with its status and message; anything else uses the generic user-safe message and re-raises for the
+queue log. Both endpoints keep every guard on the request path (two-file minimum, `MAX_COMBINED_FILES`, the combined
+total-byte cap, the joined exactly-two check and the per-file cap) and only then branch on `jobs.analyze_mode()`:
+`celery` enqueues and returns the existing 202 envelope (`job_state` under `result` once completed), inline runs the
+same function and returns the unchanged 200 payload. The analysis payload itself is unchanged, including
+`source_files` for combine and `join_info` for join. A missing filename now falls back to `upload.csv`, fixing the
+`Path(None)` failure the Phase A audit found in the combined path.
+
+Tested: `tests/test_jobs.py` (43 → **69**) covers dispatch, dataset/owner/order per input, the unchanged compare
+enqueue path, both completed payload contracts, a preserved 400 join message, the generic 500 path, duplicate
+messages, publish-failure cleanup, cancel, retention, the stale sweep, retry (same type and inputs), the
+missing-input conflict, and the filename fallback. Full backend suite **641 passed**. No frontend change.
+
+**Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) and F-3
+(unauthenticated, unfiltered `GET /api/datasets`) remain open, and F-4/F-7 are unchanged.
+
+##### Combine and join keep their queued jobs in the browser (Phase C, complete)
+`analyzeCombined(files, { signal, onJobQueued })` and `analyzeJoined(a, b, { signal, onJobQueued })` now behave like
+`compareFiles`: an inline `200` returns the same payload as before, and a `202` reports the job id through
+`onJobQueued` before the first poll, then reads `/api/jobs/{id}` through the existing `pollJob` with the caller's
+signal. The combined and joined failure messages, missing-result messages and result payloads are unchanged, so one
+frontend still serves both inline and `celery` modes.
+
+`App.handleCombine` and `App.handleJoin` dropped their own `.then/.catch` for the shared lifecycle: `rememberJob`
+stores the id on the session, and `trackAnalysis` adds the one controller per session to the existing `analysisRuns`
+map. `AnalyzingView` already calls `stopAnalysisPolling` on unmount and `resumeAnalysis` when a stored id is shown
+again, so leaving either view stops only this browser's GETs (the job keeps running), removing the session stops its
+run, returning resumes the same job through `resumeAnalysisJob`, a second mount on a live run does nothing, and an
+`AbortError` is never shown as a failed session. No cancellation request is sent to the backend, and no second
+controller map, poller or lifecycle was added.
+
+Tested: `frontend/src/api.test.js` (71 → **81**) and `frontend/src/App.test.jsx` (21 → **31**) cover, for both
+flows, inline `200` with no poll, a `202` that reports the id before the first poll and follows it to the result,
+an already-aborted signal (no poll, id still reported), a mid-poll abort without the flow's failure message, a
+failed row keeping its existing message, leaving/returning/removing/repeated-resume, switching to another session,
+and inline `200` still rendering its dashboard. Full frontend suite **511 passed**. `npm run build:static`
+succeeded; `app/static/index.html` now points at `index-C-0O7LlE.js` (the old `index-BK3JH_Yk.js` is gone), the CSS
+file is unchanged (`index-D10C31By.css`), and a second build was byte-identical under `sha256sum`.
+
+Phase C is complete. Phase D is still a final documentation/build review; the static build and these notes are
+already updated. Production `celery` rollout is still gated by F-2 and F-3 — frontend support is not approval.
+
 #### Next move
-1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
-   rows; they still run inline even in `celery` mode. Finished rows themselves
-   are still never deleted; deleting old rows (not just their objects) is a
-   later policy.
+1. Phase 4 remainder: finished rows themselves are still never deleted; deleting
+   old rows (not just their objects) is a later policy. Frontend combine/join now
+   keep a queued job's id, stop polling when its view is left and resume it on
+   return (Phase C, complete); Phase D remains a final docs/build wrap-up.
 2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
    owner on datasets and jobs; until then share links created without an account
    have a null `owner_id`, and the poll endpoint has no owner check.
 3. Secret store follow-ups: a key-rotation path that re-seals every row under a
    new key, and per-owner secret names once authentication gives a secret a user
    to belong to.
+4. Outstanding review findings, not yet fixed: no cap on the number of
+   outstanding jobs a client can create (F-2); `GET /api/datasets` is
+   unauthenticated and unfiltered (F-3); a queued job's object is written before
+   its row is committed (F-4); and `create_all` still cannot add a column to an
+   existing table, so models need Alembic before the next schema change (F-7).
 
 ### Relevant files
 - `app/secrets.py` (new): master-key validation and AES-256-GCM sealing, the
@@ -1149,9 +1324,10 @@ Full backend suite **592 passed**.
 - Workspace
   `/workspace/chats/fa7e4c05bc3af02e76b2284c`,
   branch `freebuff/fa7e4c05bc3af02e76b2284c`.
-  HEAD adds the Phase 3 wiring on top of `79ecdf3` (Phase 3 persistence),
-  `e9d80b5` (Phase 2),
-  `7f768e1`, `a3b6b1c`, `a240baf`.
+  HEAD is the local merge of `origin/develop` (`e30bffe`) into the Phase 4 line
+  (`ffb91de`), plus the Phase 4 polling-client fix, on top of `79ecdf3`
+  (Phase 3 persistence), `e9d80b5` (Phase 2), `7f768e1`, `a3b6b1c`, `a240baf`.
+  Nothing is pushed.
 - `venv/` and `frontend/node_modules` are gitignored/lost on restore; rebuild
   with `python3 -m venv venv && venv/bin/pip install -q -r requirements-dev.txt`
   and frontend `npm ci`.
@@ -1177,5 +1353,7 @@ Full backend suite **592 passed**.
 - 30MB text/plain body → **413**.
 - 30MB multipart upload → 400.
 - `Content-Length: 100` lie on a streamed body → 400 from uvicorn.
-- 141 share/guard/rate/body/api tests pass after the Phase 3 wiring, and
-  `tests/test_persistence.py` (11 tests) passes against SQLite.
+- Post-merge full-suite check: **626 backend tests** pass (11 pre-existing
+  pandas/`dateutil` warnings) and **454 frontend tests** pass;
+  `tests/test_jobs.py` (54 tests) runs with Celery eager mode and
+  `tests/test_persistence.py` (11 tests) against SQLite.

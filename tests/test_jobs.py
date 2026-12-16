@@ -452,6 +452,24 @@ def test_fresh_and_finished_jobs_are_left_alone(queued):
     assert storage.object_exists(queued_uri) and storage.object_exists(processing_uri)
 
 
+def test_a_job_running_past_the_old_client_poll_window_is_still_running(queued):
+    """The API client used to give up after 15 minutes and report a failure. A job
+    running longer than that, but still inside the worker's one-hour limit, must
+    stay ``processing``: the row -- not the browser -- decides whether an
+    analysis failed."""
+    job_id, uri = _stranded_job(age_minutes=16, status=JobStatus.PROCESSING)
+
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.PROCESSING
+        state = jobs.job_state(job)
+    assert state["status"] == JobStatus.PROCESSING
+    assert state["error"] is None
+    assert storage.object_exists(uri)
+
+
 def test_the_cutoffs_are_configurable_and_ignore_unusable_values(queued, monkeypatch):
     monkeypatch.setenv(jobs.STALE_QUEUED_ENV, "5")
     job_id, _uri = _stranded_job(age_minutes=6)
@@ -683,8 +701,10 @@ def _failed_job(**kwargs) -> tuple[str, str]:
     return job_id, uri
 
 
-def _queued_multi_input() -> tuple[str, list[dict]]:
-    """A queued comparison-shaped job holding two stored inputs."""
+def _queued_multi_input(
+    job_type: str = JobType.COMPARE,
+) -> tuple[str, list[dict]]:
+    """A queued multi-input job holding two stored inputs."""
     owner_id = jobs._anonymous_owner_id()
     job_id = str(uuid.uuid4())
     uploads, datasets = [], []
@@ -708,7 +728,7 @@ def _queued_multi_input() -> tuple[str, list[dict]]:
             id=job_id,
             owner_id=owner_id,
             dataset_id=uploads[0]["dataset_id"],
-            job_type=JobType.COMPARE,
+            job_type=job_type,
             status=JobStatus.QUEUED,
             progress=0,
             current_stage=STAGES[JobStatus.QUEUED],
@@ -1076,3 +1096,352 @@ def test_retention_removes_an_exports_artifact_and_its_payload(queued):
     # Retention deleted the file, so the job is still finished but the
     # download says it is gone rather than 404ing as an unknown job.
     assert client.get(f"/api/jobs/{job_id}/download").status_code == 410
+
+
+# ---------------------------------------------------------------------------
+# combine and join run as jobs too
+# ---------------------------------------------------------------------------
+ORDERS = pd.DataFrame({
+    "Customer ID": range(1000, 1030),
+    "Order Date": pd.date_range("2024-01-01", periods=30, freq="D").astype(str),
+    "Sales": [100 + i * 5 for i in range(30)],
+}).to_csv(index=False).encode()
+
+CUSTOMERS = pd.DataFrame({
+    "Customer ID": range(1000, 1030),
+    "Customer Segment": ["Consumer", "Corporate", "Home Office"] * 10,
+}).to_csv(index=False).encode()
+
+
+def _combined(client, names=("a.csv", "b.csv")):
+    return client.post(
+        "/api/analyze-combined",
+        files=[("files", (name, CSV, "text/csv")) for name in names],
+    )
+
+
+def _joined(client):
+    return client.post(
+        "/api/analyze-joined",
+        files=[
+            ("files", ("orders.csv", ORDERS, "text/csv")),
+            ("files", ("customers.csv", CUSTOMERS, "text/csv")),
+        ],
+    )
+
+
+def test_the_queue_dispatches_each_job_type_to_its_task(monkeypatch):
+    import app.tasks as tasks
+
+    calls = []
+
+    def stub(name):
+        class Stub:
+            def delay(self, job_id):
+                calls.append((name, job_id))
+
+        return Stub()
+
+    for name in ("run_analysis", "run_compare", "run_combined", "run_joined", "run_export"):
+        monkeypatch.setattr(tasks, name, stub(name))
+
+    expected = {
+        JobType.ANALYZE: "run_analysis",
+        JobType.COMPARE: "run_compare",
+        JobType.ANALYZE_COMBINED: "run_combined",
+        JobType.ANALYZE_JOINED: "run_joined",
+        JobType.EXPORT_PDF: "run_export",
+    }
+    for index, (job_type, task_name) in enumerate(expected.items()):
+        jobs._enqueue(f"job-{index}", job_type)
+        assert calls[-1] == (task_name, f"job-{index}")
+
+
+def test_combined_queues_one_dataset_per_upload(queued):
+    client = TestClient(app)
+    resp = _combined(client)
+
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.job_type == JobType.ANALYZE_COMBINED
+        uploads = job.config["uploads"]
+        assert [u["filename"] for u in uploads] == ["a.csv", "b.csv"]
+        assert job.config["filenames"] == ["a.csv", "b.csv"]
+        # The single foreign key names the first input.
+        assert job.dataset_id == uploads[0]["dataset_id"]
+        datasets = session.query(Dataset).order_by(Dataset.created_at).all()
+        assert [d.name for d in datasets] == ["a.csv", "b.csv"]
+        assert {str(d.id) for d in datasets} == {u["dataset_id"] for u in uploads}
+        assert {d.owner_id for d in datasets} == {job.owner_id}
+        assert all(d.deleted_at is None for d in datasets)
+
+    for upload in uploads:
+        assert storage.read_dataset_file(upload["uri"]) == CSV
+    assert state["result"]["source_files"] == ["a.csv", "b.csv"]
+
+
+def test_joined_queues_exactly_two_uploads(queued):
+    client = TestClient(app)
+    resp = _joined(client)
+
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.job_type == JobType.ANALYZE_JOINED
+        uploads = job.config["uploads"]
+        assert [u["filename"] for u in uploads] == ["orders.csv", "customers.csv"]
+        assert job.dataset_id == uploads[0]["dataset_id"]
+        datasets = session.query(Dataset).order_by(Dataset.created_at).all()
+        assert [d.name for d in datasets] == ["orders.csv", "customers.csv"]
+        assert {d.owner_id for d in datasets} == {job.owner_id}
+
+    result = state["result"]
+    assert result["source_files"] == ["orders.csv", "customers.csv"]
+    assert result["join_info"]["key_in_fact_file"] == "Customer ID"
+    assert result["join_info"]["matched_rows"] == result["join_info"]["total_rows"]
+    assert "Customer Segment" in result["semantic_roles"]
+
+
+def test_the_combined_job_returns_the_inline_payload(queued):
+    from app.main import _analyze_combined_sync, _sanitize_json
+
+    client = TestClient(app)
+    job_id = _combined(client).json()["job_id"]
+    queued_payload = client.get(f"/api/jobs/{job_id}").json()["result"]
+    inline_payload = _sanitize_json(_analyze_combined_sync([("a.csv", CSV), ("b.csv", CSV)]))
+
+    assert queued_payload == inline_payload
+    # The whole analysis contract, not just the fields this test names.
+    for field in (
+        "detected_columns",
+        "detection_confidence",
+        "unmapped_columns",
+        "kpis",
+        "monthly_trend",
+        "breakdowns",
+        "insights",
+        "source_files",
+        "domain",
+        "domain_confidence",
+        "semantic_roles",
+        "analyses",
+        "v2",
+    ):
+        assert field in queued_payload, field
+
+
+def test_the_joined_job_returns_the_inline_contract(queued):
+    client = TestClient(app)
+    job_id = _joined(client).json()["job_id"]
+    result = client.get(f"/api/jobs/{job_id}").json()["result"]
+
+    for field in (
+        "detected_columns",
+        "detection_confidence",
+        "unmapped_columns",
+        "kpis",
+        "monthly_trend",
+        "breakdowns",
+        "insights",
+        "source_files",
+        "domain",
+        "domain_confidence",
+        "semantic_roles",
+        "analyses",
+        "v2",
+        "join_info",
+    ):
+        assert field in result, field
+
+
+def test_a_join_the_inline_path_rejects_fails_with_that_status_and_message(queued):
+    client = TestClient(app)
+    resp = client.post(
+        "/api/analyze-joined",
+        files=[
+            ("files", ("a.csv", CSV, "text/csv")),
+            ("files", ("customers.csv", CUSTOMERS, "text/csv")),
+        ],
+    )
+
+    assert resp.status_code == 202
+    state = client.get(f"/api/jobs/{resp.json()['job_id']}").json()
+    assert state["status"] == JobStatus.FAILED
+    assert state["result"] is None
+    assert state["error"]["status_code"] == 400
+    assert "shared between these two files" in state["error"]["message"]
+
+
+def test_an_unexpected_combined_failure_uses_the_generic_message(queued, monkeypatch):
+    import app.main as main_module
+
+    def boom(_uploads):
+        raise RuntimeError("pandas fell over")
+
+    monkeypatch.setattr(main_module, "_analyze_combined_sync", boom)
+    client = TestClient(app)
+    job_id = _combined(client).json()["job_id"]
+
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.FAILED
+    assert state["error"] == {
+        "message": "The combined analysis failed unexpectedly. Please try again.",
+        "status_code": 500,
+    }
+
+
+def test_a_duplicate_combined_message_does_not_run_the_job_twice(queued):
+    from app.tasks import run_combined
+
+    client = TestClient(app)
+    job_id = _combined(client).json()["job_id"]
+
+    assert run_combined.delay(job_id).get() == {"job_id": job_id, "status": "missing"}
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.COMPLETED
+        assert job.retry_count == 0
+
+
+def test_a_refused_combined_publish_discards_every_upload(queued, monkeypatch):
+    def broker_down(job_id, job_type):
+        raise RuntimeError("redis://broker is refusing connections")
+
+    monkeypatch.setattr(jobs, "_enqueue", broker_down)
+    assert _combined(TestClient(app)).status_code == 503
+
+    with session_scope() as session:
+        assert session.query(AnalysisJob).count() == 0
+        assert session.query(Dataset).count() == 0
+    assert [p for p in (queued / "data").rglob("*") if p.is_file()] == []
+
+
+def test_cancelling_a_combined_job_removes_every_input(queued):
+    job_id, uploads = _queued_multi_input(job_type=JobType.ANALYZE_COMBINED)
+
+    resp = TestClient(app).post(f"/api/jobs/{job_id}/cancel")
+
+    assert resp.json()["status"] == JobStatus.CANCELLED
+    with session_scope() as session:
+        for upload in uploads:
+            assert not storage.object_exists(upload["uri"])
+            assert session.get(Dataset, upload["dataset_id"]).deleted_at is not None
+
+
+def test_retention_prunes_every_input_of_a_combined_job(queued):
+    client = TestClient(app)
+    job_id = _combined(client).json()["job_id"]
+    with session_scope() as session:
+        uploads = session.get(AnalysisJob, job_id).config["uploads"]
+
+    _backdate(job_id)
+    report = jobs.prune_finished_jobs()
+
+    assert report == {"pruned": [job_id], "objects_removed": 3}
+    assert [u for u in uploads if storage.object_exists(u["uri"])] == []
+    with session_scope() as session:
+        for upload in uploads:
+            assert session.get(Dataset, upload["dataset_id"]).deleted_at is not None
+
+
+def test_the_sweep_removes_every_upload_of_a_combined_job(queued, monkeypatch):
+    client = TestClient(app)
+    job_id = _combined(client).json()["job_id"]
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.status = JobStatus.QUEUED
+        job.started_at = None
+        job.completed_at = None
+        job.result_reference = None
+        job.created_at = jobs._now() - timedelta(minutes=120)
+        config = dict(job.config)
+        config["published"] = True
+        job.config = config
+
+    monkeypatch.setenv(jobs.STALE_PUBLISHED_QUEUED_ENV, "1")
+    report = jobs.sweep_stale_jobs()
+
+    assert report["failed"] == [job_id]
+    assert report["uploads_removed"] == 2
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        for upload in job.config["uploads"]:
+            assert session.get(Dataset, upload["dataset_id"]).deleted_at is not None
+            assert not storage.object_exists(upload["uri"])
+
+
+def _failed_combined() -> tuple[str, list[dict]]:
+    """A failed combined job that still holds both of its inputs."""
+    job_id, uploads = _queued_multi_input(job_type=JobType.ANALYZE_COMBINED)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.status = JobStatus.FAILED
+        job.error_info = {"message": "The combined analysis failed.", "status_code": 500}
+        job.completed_at = jobs._now()
+    return job_id, uploads
+
+
+def test_retrying_a_combined_job_republishes_its_type_and_inputs(queued):
+    client = TestClient(app)
+    job_id, uploads = _failed_combined()
+
+    resp = client.post(f"/api/jobs/{job_id}/retry")
+
+    assert resp.status_code == 202
+    state = client.get(f"/api/jobs/{job_id}").json()
+    assert state["status"] == JobStatus.COMPLETED
+    assert state["result"]["source_files"] == ["a.csv", "b.csv"]
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.job_type == JobType.ANALYZE_COMBINED
+        assert job.retry_count == 1
+        # The same stored inputs, not copies.
+        assert job.config["uploads"] == uploads
+
+
+def test_retrying_a_combined_job_with_a_missing_input_is_a_conflict(queued):
+    job_id, uploads = _failed_combined()
+    assert storage.delete_object(uploads[1]["uri"])
+
+    resp = TestClient(app).post(f"/api/jobs/{job_id}/retry")
+
+    assert resp.status_code == 409
+    assert "no longer available" in resp.json()["detail"]
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.FAILED
+
+
+def test_a_combined_upload_without_a_filename_falls_back_to_upload_csv(queued):
+    """A multipart part with no filename must not become ``Path(None)``."""
+    import asyncio
+    import io
+
+    from fastapi import UploadFile
+
+    from app.main import analyze_combined
+
+    files = [
+        UploadFile(file=io.BytesIO(CSV), filename=None) for _ in range(2)
+    ]
+    response = asyncio.run(analyze_combined(files=files))
+    body = json.loads(response.body)
+
+    assert response.status_code == 202
+    with session_scope() as session:
+        assert session.get(AnalysisJob, body["job_id"]).config["filenames"] == [
+            "upload.csv",
+            "upload.csv",
+        ]
+    state = TestClient(app).get(f"/api/jobs/{body['job_id']}").json()
+    assert state["status"] == JobStatus.COMPLETED
+    assert state["result"]["source_files"] == ["upload.csv", "upload.csv"]

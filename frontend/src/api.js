@@ -10,37 +10,135 @@ const API_BASE = import.meta.env.VITE_API_BASE || '';
 // resolves to exactly one analysis object, whether the server ran it inline or
 // queued it.
 const JOB_POLL_FALLBACK_MS = 1000;
-const JOB_POLL_TIMEOUT_MS = 15 * 60 * 1000;
+// A newly accepted job can come back with a tiny or nonsensical hint; nothing
+// may poll the server faster than this, so a bad value cannot become a tight loop.
+const JOB_POLL_MIN_INTERVAL_MS = 500;
+// Between polls the wait grows from the server's hint up to this ceiling, so a
+// job waiting in a long queue is not polled thousands of times while it waits.
+const JOB_POLL_MAX_INTERVAL_MS = 30 * 1000;
+// How many polls in a row may fail to produce a job row (a dropped connection, a
+// 5xx, a body that is not the row) before the browser stops asking. None of those
+// say the job failed: it may still be running on the server.
+const JOB_POLL_MAX_CONSECUTIVE_FAILURES = 5;
+
+// The server's suggested wait, in milliseconds, held inside a sane range. A hint
+// that is missing, zero, negative, not a number or infinite is not a schedule, so
+// the default is used instead; a valid hint is never allowed below the floor.
+function suggestedPollMs(body) {
+  const hint = body && body.poll_after_seconds;
+  const hintedMs = typeof hint === 'number' && Number.isFinite(hint) && hint > 0
+    ? hint * 1000
+    : JOB_POLL_FALLBACK_MS;
+  return Math.max(JOB_POLL_MIN_INTERVAL_MS, Math.min(hintedMs, JOB_POLL_MAX_INTERVAL_MS));
+}
+
+// The first wait is the server's hint; after that each wait grows by half again,
+// never below the hint and never past the ceiling.
+function nextPollWaitMs(waitMs, suggestedMs) {
+  if (waitMs === null) return suggestedMs;
+  return Math.min(JOB_POLL_MAX_INTERVAL_MS, Math.max(suggestedMs, waitMs * 1.5));
+}
+
+// A deliberate abort (the analyzing view was left) is not a polling failure: it
+// is never counted towards the retry limit and never becomes a user-facing
+// error. It also never asks the server to cancel anything -- aborting a GET only
+// closes this browser's end of it, and the job keeps running.
+function pollAbortError() {
+  return new DOMException('The job polling was stopped.', 'AbortError');
+}
+
+// The wait before the next poll, interruptible: leaving the view during a 30 s
+// wait must not still send one more request. The timer is always cleared, so an
+// aborted poll leaves nothing pending.
+function pollDelay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(pollAbortError()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(pollAbortError()); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 // Polls one job row to a terminal state and resolves with the whole poll body,
 // because an analysis job carries `result` while an export job carries
 // `download_url` instead. Components never see this: each caller below turns
 // the body back into the value its inline (non-queued) counterpart returns.
-async function pollJob(jobId, failureMessage) {
-  const deadline = Date.now() + JOB_POLL_TIMEOUT_MS;
+//
+// There is deliberately no client-side deadline. A worker's hard limit is one
+// hour and an accepted job can wait behind others, so a browser that gave up
+// early would report a failure for work that is still running. Only the server
+// ends this loop: a completed job, a genuine failure from the worker or the
+// stale-job sweep, or a cancelled job. Until then it keeps polling, backing off
+// to JOB_POLL_MAX_INTERVAL_MS.
+//
+// A poll that fails for a reason that says nothing about the job is retried on
+// the same backoff instead of being reported as a failed job: a dropped
+// connection, an HTTP 5xx, or a response body that is not the job row (a proxy's
+// HTML error page, say). Only JOB_POLL_MAX_CONSECUTIVE_FAILURES in a row is a
+// reason to stop, and even then the message says the job may still be running.
+// An ordinary 4xx is a real answer about this job and is reported immediately.
+//
+// An optional `signal` stops the loop when the view that started it goes away:
+// the request in flight and the wait before the next one are both interruptible,
+// and the rejection is an AbortError rather than a failure of the job.
+async function pollJob(jobId, failureMessage, { signal } = {}) {
+  const url = `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`;
+  let waitMs = null;
+  let consecutiveFailures = 0;
   for (;;) {
-    const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`);
-    const body = await res.json();
-    if (!res.ok) {
-      throw new Error(typeof body.detail === 'string' ? body.detail : 'The job could not be read.');
+    // An already-aborted signal never sends a request at all.
+    if (signal?.aborted) throw pollAbortError();
+
+    // One poll attempt. A dropped connection and a body that is not the job row
+    // (an HTML error page, say) both leave `body` null: a transient failure below.
+    let res = null;
+    let body = null;
+    try {
+      res = await fetch(url, { signal });
+      body = await res.json();
+    } catch (e) {
+      // A poll cancelled from here is not a failure of the job or of the link.
+      if (signal?.aborted) throw pollAbortError();
+      // Offline, DNS failure, reset connection, or a body that is not JSON.
     }
-    if (body.status === 'completed') {
-      return body;
+
+    // A 4xx is a definite answer about this job (gone, forbidden, ...), not a hiccup.
+    if (res !== null && res.status >= 400 && res.status < 500) {
+      throw new Error(typeof body?.detail === 'string' ? body.detail : 'The job could not be read.');
     }
-    if (body.status === 'failed' || body.status === 'cancelled') {
-      // The worker reports the same message the inline path would have returned.
-      throw new Error(body.error?.message || failureMessage);
+
+    if (res !== null && res.ok && body !== null) {
+      consecutiveFailures = 0;
+      if (body.status === 'completed') {
+        return body;
+      }
+      if (body.status === 'failed' || body.status === 'cancelled') {
+        // The worker reports the same message the inline path would have returned.
+        throw new Error(body.error?.message || failureMessage);
+      }
+      waitMs = nextPollWaitMs(waitMs, suggestedPollMs(body));
+      await pollDelay(waitMs, signal);
+      continue;
     }
-    if (Date.now() >= deadline) {
-      throw new Error('The job is taking longer than expected. Please try again.');
+
+    // A network error, an HTTP 5xx, or a body that was not the job row: retry,
+    // because none of those say the job failed.
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= JOB_POLL_MAX_CONSECUTIVE_FAILURES) {
+      throw new Error(
+        'This job may still be running, but its status could not be checked. Reload the page to check again.',
+      );
     }
-    const waitMs = body.poll_after_seconds ? body.poll_after_seconds * 1000 : JOB_POLL_FALLBACK_MS;
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    waitMs = nextPollWaitMs(waitMs, JOB_POLL_FALLBACK_MS);
+    await pollDelay(waitMs, signal);
   }
 }
 
-async function pollAnalysisJob(jobId) {
-  const body = await pollJob(jobId, 'The analysis failed.');
+async function pollAnalysisJob(jobId, options) {
+  const body = await pollJob(jobId, 'The analysis failed.', options);
   if (!body.result) throw new Error('The analysis finished, but its result is no longer available.');
   return body.result;
 }
@@ -55,13 +153,16 @@ async function fetchJobArtifact(jobId, failureMessage) {
   return res;
 }
 
-export async function analyzeFile(file, columnOverrides) {
+export async function analyzeFile(file, columnOverrides, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   formData.append('file', file);
   if (columnOverrides && Object.keys(columnOverrides).length > 0) {
     formData.append('column_overrides', JSON.stringify(columnOverrides));
   }
 
+  // The upload itself is deliberately not abortable: the server may already have
+  // accepted it, and its response is what carries the job id the polling (and a
+  // later resume) needs. Only the polling that follows stops with the view.
   const res = await fetch(`${API_BASE}/api/analyze`, {
     method: 'POST',
     body: formData,
@@ -71,7 +172,10 @@ export async function analyzeFile(file, columnOverrides) {
 
   if (res.status === 202) {
     if (!body.job_id) throw new Error('The server queued this analysis but returned no job id.');
-    return pollAnalysisJob(body.job_id);
+    // Reported as soon as the server accepts the job, so a view that is left
+    // before the result can pick the same job up again instead of starting over.
+    if (onJobQueued) onJobQueued(body.job_id);
+    return pollAnalysisJob(body.job_id, { signal });
   }
 
   if (!res.ok) {
@@ -84,7 +188,14 @@ export async function analyzeFile(file, columnOverrides) {
   return body;
 }
 
-export async function analyzeCombined(files) {
+// Re-attaches to a queued analysis whose browser-side polling was stopped because
+// its view was left. The job never stopped: this only resumes checking the same
+// job id, so a result that arrived meanwhile is returned instead of lost.
+export async function resumeAnalysisJob(jobId, options) {
+  return pollAnalysisJob(jobId, options);
+}
+
+export async function analyzeCombined(files, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   files.forEach((f) => formData.append('files', f));
 
@@ -94,6 +205,17 @@ export async function analyzeCombined(files) {
   });
 
   const body = await res.json();
+
+  // A worker deployment queues the combination like any other analysis: the
+  // same /api/jobs/{id} row and `result` field, so it takes the same signal and
+  // resume path. Leaving the combining view stops this loop; the job does not.
+  if (res.status === 202) {
+    if (!body.job_id) throw new Error('The server queued this combination but returned no job id.');
+    if (onJobQueued) onJobQueued(body.job_id);
+    const state = await pollJob(body.job_id, 'The files could not be combined.', { signal });
+    if (!state.result) throw new Error('The combination finished, but its result is no longer available.');
+    return state.result;
+  }
 
   if (!res.ok) {
     const message = typeof body.detail === 'string'
@@ -105,7 +227,7 @@ export async function analyzeCombined(files) {
   return body;
 }
 
-export async function analyzeJoined(fileA, fileB) {
+export async function analyzeJoined(fileA, fileB, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   formData.append('files', fileA);
   formData.append('files', fileB);
@@ -117,6 +239,16 @@ export async function analyzeJoined(fileA, fileB) {
 
   const body = await res.json();
 
+  // Same queued-job contract as the combined endpoint: poll the job id, and
+  // stop polling (never the job) when the joining view is left.
+  if (res.status === 202) {
+    if (!body.job_id) throw new Error('The server queued this join but returned no job id.');
+    if (onJobQueued) onJobQueued(body.job_id);
+    const state = await pollJob(body.job_id, 'The files could not be joined.', { signal });
+    if (!state.result) throw new Error('The join finished, but its result is no longer available.');
+    return state.result;
+  }
+
   if (!res.ok) {
     const message = typeof body.detail === 'string'
       ? body.detail
@@ -127,7 +259,7 @@ export async function analyzeJoined(fileA, fileB) {
   return body;
 }
 
-export async function compareFiles(fileA, fileB) {
+export async function compareFiles(fileA, fileB, { signal, onJobQueued } = {}) {
   const formData = new FormData();
   formData.append('file_a', fileA);
   formData.append('file_b', fileB);
@@ -141,7 +273,13 @@ export async function compareFiles(fileA, fileB) {
 
   if (res.status === 202) {
     if (!body.job_id) throw new Error('The server queued this comparison but returned no job id.');
-    const state = await pollJob(body.job_id, 'The files could not be compared.');
+    // A queued comparison is an ordinary analysis job row (job_type "compare"),
+    // polled through the same /api/jobs/{id} and carrying the same `result`
+    // field, so it takes the same signal and the same resume path as
+    // analyzeFile: leaving the comparing view stops this loop, and the job id
+    // is what lets the view resume checking it.
+    if (onJobQueued) onJobQueued(body.job_id);
+    const state = await pollJob(body.job_id, 'The files could not be compared.', { signal });
     if (!state.result) throw new Error('The comparison finished, but its result is no longer available.');
     return state.result;
   }
