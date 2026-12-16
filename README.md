@@ -312,8 +312,8 @@ match; it is not an account.
   (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`), and a finished job's objects are kept for 24 hours
   (`DATALENS_RETENTION_HOURS`). Do not change these defaults without a separate retention decision.
 - **Known limits:** no server-side token revocation, anonymous `User` rows are not pruned (Stage 4), CSRF protection
-  relies on `SameSite=Lax`, and production Celery stays gated by F-2, F-4 and F-7. This is not a claim of production
-  readiness.
+  relies on `SameSite=Lax`, and production Celery remains disabled pending approval; F-2, F-4 and F-7 remain open
+  gates. This is not a claim of production readiness.
 
 **Before you deploy, refresh the frontend.** `npm run build:static` in `frontend/` builds the SPA and
 copies it into `app/static`, which is what the server serves. `npm run build` alone only writes

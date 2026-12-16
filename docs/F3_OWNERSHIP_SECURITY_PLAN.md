@@ -1,6 +1,6 @@
 # F-3 — Dataset and job ownership security
 
-Status: **implemented on the feature branch, pending approval. Not committed, not deployed and not production-ready.**
+Status: **implemented and committed on the PR #7 branch, pushed for review, pending approval. Not merged, not deployed and not production-ready.**
 Date: 2026-12-14
 Last updated: 2026-12-15
 Scope: `GET /api/datasets`, the job endpoints, the anonymous owner, and a
@@ -10,9 +10,9 @@ per-client identity that keeps the no-account experience.
 
 ## 0. Implementation status (2026-12-15)
 
-The design in this document is implemented on the feature branch. This section
-is the current status; sections 1-8 below keep the original proposal as
-history.
+The design in this document is implemented and committed on the PR #7 branch.
+This section is the current status; sections 1-8 below keep the original
+proposal as history.
 
 - **Code:** `app/client_session.py` (session token, derived owner id, server
   expiry, cookie attributes and trusted-proxy HTTPS detection),

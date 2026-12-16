@@ -14,8 +14,9 @@ production-readiness claim.
   object is written before its job row commits.
 - **F-7 — No versioned migrations.** `create_all` cannot add a column to an
   existing table; Alembic is stubbed but not in use.
-- **Production Celery remains disabled.** Do not enable it until F-2 and F-3
-  are resolved, tested and approved.
+- **Production Celery remains disabled.** Do not enable it until F-2 is
+  resolved, the F-3 ownership work has passed review, and production use is
+  approved.
 
 ## F-3 residual limits (anonymous session ownership)
 

@@ -1206,8 +1206,9 @@ enqueue path, both completed payload contracts, a preserved 400 join message, th
 messages, publish-failure cleanup, cancel, retention, the stale sweep, retry (same type and inputs), the
 missing-input conflict, and the filename fallback. Full backend suite **641 passed**. No frontend change.
 
-**Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) and F-3
-(unauthenticated, unfiltered `GET /api/datasets`) remain open, and F-4/F-7 are unchanged.
+**Production gate:** this does not make `celery` mode ready to switch on. F-2 (no cap on outstanding jobs) remains
+open, F-4/F-7 are unchanged, and production Celery stays disabled pending approval. F-3 ownership isolation is
+implemented later on this branch (see the F-3 section at the end of this file).
 
 ##### Combine and join keep their queued jobs in the browser (Phase C, complete)
 `analyzeCombined(files, { signal, onJobQueued })` and `analyzeJoined(a, b, { signal, onJobQueued })` now behave like
@@ -1233,7 +1234,8 @@ succeeded; `app/static/index.html` now points at `index-C-0O7LlE.js` (the old `i
 file is unchanged (`index-D10C31By.css`), and a second build was byte-identical under `sha256sum`.
 
 Phase C is complete. Phase D is still a final documentation/build review; the static build and these notes are
-already updated. Production `celery` rollout is still gated by F-2 and F-3 — frontend support is not approval.
+already updated. Production `celery` rollout is still gated by F-2 and approval — F-3 ownership is implemented on
+this branch (see below), and frontend support is not approval.
 
 #### Next move
 1. Phase 4 remainder: finished rows themselves are still never deleted; deleting
@@ -1327,10 +1329,9 @@ already updated. Production `celery` rollout is still gated by F-2 and F-3 — f
 - Workspace
   `/workspace/chats/fa7e4c05bc3af02e76b2284c`,
   branch `freebuff/fa7e4c05bc3af02e76b2284c`.
-  HEAD is the local merge of `origin/develop` (`e30bffe`) into the Phase 4 line
-  (`ffb91de`), plus the Phase 4 polling-client fix, on top of `79ecdf3`
-  (Phase 3 persistence), `e9d80b5` (Phase 2), `7f768e1`, `a3b6b1c`, `a240baf`.
-  Nothing is pushed.
+  HEAD is the synchronized F-3 branch (PR #7) after merging
+  `origin/pr7-split/04-frontend-queued-jobs`; the five-PR stack is pushed to
+  `origin` for review, with no PR merged and no deployment.
 - `venv/` and `frontend/node_modules` are gitignored/lost on restore; rebuild
   with `python3 -m venv venv && venv/bin/pip install -q -r requirements-dev.txt`
   and frontend `npm ci`.
@@ -1363,9 +1364,9 @@ already updated. Production `celery` rollout is still gated by F-2 and F-3 — f
 
 ## F-3 ownership isolation (2026-12-15)
 
-**Status:** implemented on `freebuff/fa7e4c05bc3af02e76b2284c`, pending review
-and approval. Not committed, not pushed, not deployed. Not a production-readiness
-claim.
+**Status:** implemented and committed on `freebuff/fa7e4c05bc3af02e76b2284c`
+(PR #7), pushed for review. Not merged, not deployed, pending approval. Not a
+production-readiness claim.
 
 ### Current behavior
 - Queued mode (`DATALENS_ANALYZE_MODE=celery`) gives each browser an anonymous

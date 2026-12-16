@@ -1992,3 +1992,30 @@ production Celery stays disabled.
 **Files:** `app/client_session.py` (new), `app/datasets.py`, `app/jobs.py`, `app/main.py`, `tests/test_ownership.py`
 (new), `tests/test_jobs.py`, `.env.example`, `README.md`, `HANDOFF.md`, `CHANGELOG.md`, `PROJECT_STATUS.md`,
 `DECISIONS.md`, `KNOWN_ISSUES.md` (new), `docs/F3_OWNERSHIP_SECURITY_PLAN.md`.
+
+## 2026-12-16 — Synchronize the five-PR stack and align F-3 docs with committed state
+
+**Why.** The five-PR stack was synchronized with normal merge commits so each PR
+contains its parent changes and the Docker CI key fix. Some F-3 documentation
+still said the work was not committed or pushed, and some gates still listed F-3
+as open.
+
+**What changed.** Documentation only:
+- `HANDOFF.md`: F-3 status now records the committed, pushed PR #7 branch; the
+  active-checkout note and the earlier production-gate notes point to the
+  implemented F-3 section.
+- `PROJECT_STATUS.md`: F-3 status records the committed PR #7 branch, pending
+  review and not deployed.
+- `README.md` and `KNOWN_ISSUES.md`: production Celery is described as disabled
+  pending approval, with F-2, F-4 and F-7 still open.
+- `docs/F3_OWNERSHIP_SECURITY_PLAN.md`: status records the committed, pushed
+  PR #7 branch.
+
+Open gates remain unchanged: F-2 outstanding-job cap, F-4 object/row atomicity,
+F-7 versioned migrations, Stage 4 anonymous-owner cleanup, production Celery
+disabled pending approval, and the 24h session / 72h queued-job / 24h
+finished-job retention mismatch.
+
+**Tests.** No code changed. The integrated PR #7 branch passed 723 backend tests,
+511 frontend tests, the production static build, and Compose configuration
+validation.

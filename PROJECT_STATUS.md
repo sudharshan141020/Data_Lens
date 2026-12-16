@@ -238,8 +238,9 @@ Middleware ordering (429 before 422 and 413, body unread) and the separate
 
 ## 11. F-3 ownership isolation — 2026-12-15
 
-Implemented on the feature branch, not committed, not deployed and not claimed
-production-ready.
+Implemented and committed on the PR #7 branch
+(`freebuff/fa7e4c05bc3af02e76b2284c`), pushed for review, not deployed and not
+claimed production-ready.
 
 ### Current behavior
 - Each browser that performs a queued write gets an anonymous session cookie
