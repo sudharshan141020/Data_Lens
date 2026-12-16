@@ -16,6 +16,10 @@ and worker use:
   owner, expiration, explicit public/private behavior, a reference to the
   result it exposes, and a revoke secret stored as a hash. This is the
   persistent replacement for ``app.share_cache`` for the share-link feature.
+- ``SecretEntry`` -- an operator-provided secret (a provider API key, a token
+  for object storage) stored AES-256-GCM sealed. The master key lives only in
+  the ``DATALENS_SECRET_KEY`` environment variable, never in the database; see
+  ``app.secrets``.
 
 Nothing here stores full datasets or full analysis result payloads — those go
 to object storage, and the models only keep a reference (a URI / path) plus
@@ -301,3 +305,35 @@ class ShareLink(Base):
 
     def __repr__(self) -> str:
         return f"<ShareLink token={self.token[:8]}... owner_id={self.owner_id}>"
+
+
+# ---------------------------------------------------------------------------
+# SecretEntry — operator credentials sealed at rest
+# ---------------------------------------------------------------------------
+
+
+class SecretEntry(Base):
+    """A named secret sealed with the key from ``DATALENS_SECRET_KEY``.
+
+    The row holds only the envelope -- the plaintext is never written here, and
+    the master key is never stored at all. ``app.secrets`` owns sealing and
+    opening; nothing else should read ``ciphertext`` directly. The name is
+    authenticated as associated data, so copying a ciphertext to another row
+    does not make it readable under that name.
+
+    The namespace is global until Phase 7 adds owners: authentication is what
+    gives a secret a user to belong to.
+    """
+
+    __tablename__ = "secret_values"
+
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, server_default=func.now()
+    )
+
+    def __repr__(self) -> str:
+        return f"<SecretEntry name={self.name!r}>"

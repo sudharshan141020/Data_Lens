@@ -52,6 +52,47 @@ describe('analyzeFile', () => {
   });
 });
 
+describe('queued analysis (202, job id, polling)', () => {
+  it('polls /api/jobs/{id} until the job completes and returns its result', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-1', status: 'queued' } }))
+      .mockResolvedValueOnce(reply({ body: { job_id: 'job-1', status: 'processing', progress: 40, poll_after_seconds: 0.01 } }))
+      .mockResolvedValueOnce(reply({ body: { job_id: 'job-1', status: 'completed', result: { kpis: { revenue: 1 } } } }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    const out = await analyzeFile(csv('a.csv'));
+
+    expect(out).toEqual({ kpis: { revenue: 1 } });
+    expect(fetchFn.mock.calls.map((call) => call[0]))
+      .toEqual(['/api/analyze', '/api/jobs/job-1', '/api/jobs/job-1']);
+  });
+
+  it('turns a failed job into an Error carrying the worker message', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-2' } }))
+      .mockResolvedValueOnce(reply({
+        body: { job_id: 'job-2', status: 'failed', error: { message: "Unsupported file type '.txt'." } },
+      }));
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(analyzeFile(csv('a.csv'))).rejects.toThrow("Unsupported file type");
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a 202 with no job id instead of polling an undefined id', async () => {
+    stubFetch(reply({ status: 202, body: {} }));
+    await expect(analyzeFile(csv('a.csv'))).rejects.toThrow('returned no job id');
+  });
+
+  it('says the result is gone instead of resolving with nothing', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply({ status: 202, body: { job_id: 'job-3' } }))
+      .mockResolvedValueOnce(reply({ body: { job_id: 'job-3', status: 'completed', result: null } }));
+    vi.stubGlobal('fetch', fetchFn);
+    await expect(analyzeFile(csv('a.csv'))).rejects.toThrow('no longer available');
+  });
+});
+
 describe('multi-file endpoints', () => {
   it('analyzeCombined sends every file under "files"', async () => {
     const fetchFn = stubFetch(reply());

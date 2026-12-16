@@ -73,7 +73,15 @@ def make_engine(url: str | None = None) -> Engine:
     # psycopg2 is the sync driver used by the API for simplicity in this phase;
     # the worker can share it. An async driver (asyncpg) can be swapped in when
     # the API needs async DB access without changing the rest of the interface.
-    return create_engine(url or db_url(), pool_pre_ping=True, echo=False)
+    engine_url = url or db_url()
+    kwargs = {}
+    if str(engine_url).startswith("sqlite"):
+        # The API runs job DB work in the threadpool (and TestClient runs sync
+        # handlers in one too), so a pooled SQLite connection can be handed to a
+        # different thread than the one that opened it. pysqlite forbids that by
+        # default; the pool already serialises use of a single connection.
+        kwargs["connect_args"] = {"check_same_thread": False}
+    return create_engine(engine_url, pool_pre_ping=True, echo=False, **kwargs)
 
 
 def get_engine() -> Engine:

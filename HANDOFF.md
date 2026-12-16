@@ -682,17 +682,433 @@ sandbox (no Docker daemon), so a new CI job — `Container image builds and runs
 process is not uid 0. That job is the standing answer to "Docker is unverified
 here"; it has not been executed from this workspace either.
 
+#### Phase 4 (2026-11-23) — /api/analyze runs as an AnalysisJob
+`/api/analyze` now has two execution modes, read per request from
+`DATALENS_ANALYZE_MODE`:
+
+- `inline` (the default): unchanged. The API computes and returns the analysis
+  while the request waits. This is what the laptop, the Render deployment (no
+  Redis) and the end-to-end CI run use, so no existing behaviour depends on the
+  queue existing.
+- `celery`: the upload is written to object storage under the anonymous owner and
+  the job id, an `AnalysisJob` row is inserted (`queued`), and only then is the
+  task published. The request answers **202** with `job_id` and a `Location`
+  header. `GET /api/jobs/{id}` polls status, progress, stage, a user-safe error
+  and — once completed — the full analysis payload.
+
+Why a row and not the Celery result backend: the API and the worker are separate
+processes, so the database is the only shared place a status can live; the result
+backend also expires entries and carries no progress or stage to report. The
+result itself is an object (URI + size + SHA-256 in `result_reference`), never a
+column and never inside `config` — the same rule the share store follows.
+
+Deliberate choices:
+- **The task contains no analysis logic.** It claims the row, reads the stored
+  upload, and calls `app.main._load_dataframe` / `_full_analyze_from_df` — the
+  exact functions the inline path calls — so the two paths cannot drift apart.
+- **A bad file is not retried.** The worker records the message the inline path
+  would have returned as a 400 (status code included) and the job ends `failed`.
+  Anything unexpected is recorded the same way *and* re-raised, so the queue logs
+  a traceback while the polling client only ever sees a user-safe message.
+- **`AnalysisJob.owner_id` is NOT NULL and auth is Phase 7**, so every queued job
+  is owned by one `anonymous@datalens.local` account whose stored hash can never
+  verify — no login can become it, and no schema change was needed.
+- **Polling lives in the API client** (`frontend/src/api.js`: `analyzeFile`
+  follows a 202 to completion and resolves with the analysis), so no component
+  branches on the server's mode. `app/static` was rebuilt and committed with the
+  source, as the project's build rule requires.
+- docker compose sets the mode to `celery`; a deploy without a worker (Render)
+  keeps the default and behaves exactly as before.
+
+Verified: `tests/test_jobs.py` (25 tests) exercises the whole path with Celery
+eager mode (no broker needed) — 202 + job id + `Location`, poll to `completed`,
+result reference readable by SHA-256, the stored upload byte-identical to what
+was posted, a rejected file surfacing the inline 400 message, a 404 for an
+unknown id, one shared anonymous owner, inline still the default, the two
+publish-failure cases, the stale-job sweep, retention, and the three reviews
+below (a late message dropped after the sweep, a published job waiting behind a
+busy queue not swept, finished objects pruned). Frontend suite: 453 passed,
+including four tests for the 202/poll path. Full backend suite: 527 passed (532 after the dataset-row work).
+
+##### Phase 4 review — a failed publish no longer strands a job
+`enqueue_analysis` commits the upload and a `queued` row *before* publishing,
+which is required (a worker can take the message instantly and must find both
+already there). But when the publish failed — broker down, Redis refusing a
+write, a dropped connection — the exception escaped as a 500 while the row
+stayed `queued` and the upload stayed in storage. The client had no job id to
+poll and no worker would ever claim the row, so every broker hiccup permanently
+stranded a job and leaked its file.
+
+A publish failure now:
+- discards the row with a **conditional `DELETE ... WHERE status = 'queued'`**,
+  removes the stored upload, and raises `QueueUnavailable`, which `/api/analyze`
+  answers as **503** with `Retry-After: 5` and a user-safe message. Nothing was
+  accepted, so the client can retry the same upload without creating a
+  duplicate job. The broker's error text stays in the log.
+- keeps the row and still answers **202** when a worker already claimed it
+  (`processing`). A publish can report an error *after* the message reached the
+  broker; deleting then would throw away work in progress, so the row is
+  returned as accepted and the client polls it normally.
+- deletes the row first and the object second. A worker that picks the message
+  up in that window finds no row, `claim` raises `LookupError`, and the task
+  drops without reading a file that is being removed.
+
+##### Phase 4 review — a stranded job is swept, not left queued forever
+No code can run in the window where an API process dies between committing the
+job row and publishing it, and a worker killed with SIGKILL never writes
+anything back. Both leave a row no process will ever touch again: `queued` with
+no message in the broker, or `processing` with its worker gone. The client polls
+forever and the upload is kept for a job that cannot run.
+
+`jobs.sweep_stale_jobs()` is the recovery half:
+- A `queued` job whose task never reached the broker is failed past
+  **`DATALENS_STALE_QUEUED_MINUTES`** (default 60). Short is safe: no message
+  exists, so nothing can run it — the API-crash and broker-refusal cases.
+- A `queued` job that *was* published is failed only past
+  **`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`** (default 72). It is backlog, not a
+  fault: see the busy-queue review below for the arithmetic.
+- A `processing` job whose `started_at` is past
+  **`DATALENS_STALE_PROCESSING_MINUTES`** (default 90) is failed. That is longer
+  than `CELERY_TASK_TIME_LIMIT` (3600s), so a job still `processing` then cannot
+  still be running.
+- The row is failed with the same shape `fail()` writes (a user-safe message and
+  `status_code: 504`, `completed_at`, `STAGES[FAILED]`), so polling returns a
+  terminal state instead of `queued` forever.
+- Each update is conditional — `UPDATE ... WHERE id = ? AND status = <the status
+  just read>` — so a worker that claims the job during the sweep is not failed
+  after the fact, and the upload is deleted only for a row this sweep actually
+  failed. Deleting the object after the commit (and tolerating a missing object)
+  makes overlapping sweeps harmless.
+- It returns `{"failed": [ids], "uploads_removed": n}`; `jobs` logs the
+  summary and the task just returns it.
+
+It runs without a request via Celery beat: `app.worker` schedules
+`app.tasks.sweep_stale_jobs` every **`DATALENS_JOB_SWEEP_SECONDS`** (default 300),
+and docker compose starts a dedicated `beat` service (`--schedule=/tmp/...`
+because the image runs as a non-root user with a read-only working directory).
+Beat must be exactly one instance — a second one would enqueue duplicate sweeps
+(which are harmless, but pointless). A deploy without beat keeps the old
+behaviour; the API never runs the sweep itself, so a request cannot be slowed by
+it.
+
+**Which process reads which knob.** Beat only builds the schedule and enqueues
+the task messages; the cutoffs and the retention window are read by the worker
+as it executes them. So docker compose sets the two intervals
+(`DATALENS_JOB_SWEEP_SECONDS`, `DATALENS_RETENTION_SWEEP_SECONDS`) on `beat` and
+the four windows (`DATALENS_STALE_QUEUED_MINUTES`,
+`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`, `DATALENS_STALE_PROCESSING_MINUTES`,
+`DATALENS_RETENTION_HOURS`) on `worker`. A window set only on `beat` is never
+read — beat runs no task — so changing it there silently keeps the defaults.
+
+Chosen messages: queued-unpublished → "This analysis never reached a worker…",
+queued-published → "This analysis waited too long in the queue…", processing →
+"The worker stopped responding while running this analysis…". All tell the user
+the upload was not analysed and to upload again.
+
+##### Phase 4 review — a busy queue is not a stranded queue
+Two problems remained in the first sweep.
+
+**A late message could resurrect a failed job.** `claim()` set `processing` on
+whatever row it found, so a message that arrived after the sweep had failed a row
+(a stale publish, a broker redelivery) restarted the job and read the upload the
+sweep had deleted — turning a clean failure into a worker traceback and a
+`processing` row again. Claim is now a conditional update on
+`status = 'queued'`; any other status raises `LookupError`, which the task
+already treats as "drop the message". That also stops a duplicate delivery from
+re-running a completed analysis.
+
+**The 60-minute queued cutoff could fail legitimate backlog.** This stack accepts
+up to 100 jobs and runs them as resources allow; at two workers and a one-hour
+task limit that is about **50 hours** of waiting, so a 60-minute age test would
+fail healthy jobs and delete uploads for work still in the broker. The row alone
+could not tell the difference — both cases are `queued` — so
+`enqueue_analysis` now records `published: true` in the row's `config` once the
+broker accepts the task. The sweep then applies:
+
+| row | cutoff | why |
+| --- | --- | --- |
+| queued, never published | `DATALENS_STALE_QUEUED_MINUTES` (60m) | no message exists, nothing can run it |
+| queued, published | `DATALENS_STALE_PUBLISHED_QUEUED_HOURS` (72h) | legitimate backlog; only a queue that stopped consuming reaches this |
+| processing | `DATALENS_STALE_PROCESSING_MINUTES` (90m) | past the worker's 3600s hard limit it cannot still be running |
+
+The marker is a second write because the row must exist *before* the publish. If
+that write fails, the row looks unpublished and the short cutoff applies, so a
+published job could be swept while waiting in that rare case; the alternative —
+a short window for every queued row — loses accepted work routinely instead. The
+claim guard makes the race harmless: a late message is dropped, never run
+against a deleted upload.
+
+Not swept: finished rows (retention owns them, below) — the stale sweep removes
+only the upload of a row it failed, and a `failed` row keeps its
+`error_info`/`config` for diagnosis. An API killed before the row commit leaves
+no row at all, so there is nothing to sweep.
+
+##### Phase 4 review — the two mechanisms, simplified
+A pass over the sweep and the publish marker removed what was not carrying its
+weight, without changing behaviour:
+- the wrapper tasks no longer log what `jobs` already logs — every stale sweep
+  and every prune was reported twice;
+- the fake `queued_published` status key is a plain message constant, so the
+  message table holds only real `JobStatus` values;
+- the one-use `_published()` helper is the `PUBLISHED_CONFIG_KEY` constant that
+  both the writer (`_mark_published`) and the reader (the sweep) use, so the key
+  is spelled once;
+- the two near-identical delete-and-tolerate loops are one `_delete_objects`
+  helper shared by the sweep and retention.
+
+The claim guard, the conditional updates and the publish marker stay: each one
+closes a specific failure described above.
+
+##### Phase 4 — retention for finished jobs
+Every finished job kept its upload forever (the worker never removes it) and its
+result under `results/...` forever, so storage grew with every analysis while
+nothing would read those objects again. `jobs.prune_finished_jobs()` deletes
+them once a job has been finished longer than **`DATALENS_RETENTION_HOURS`**
+(default 24): the upload for completed, failed and cancelled rows, and the
+result object for completed ones.
+
+The row stays — it is the client's record and the poll's answer — and the same
+write clears `config["upload_uri"]` and `result_reference`, so a later poll
+cannot point at an object that is gone. Such a poll answers `completed` with
+`result: null`, which `frontend/src/api.js` already reports as "finished, but its
+result is no longer available"; a failed row keeps its `error_info`.
+
+It is scheduled apart from the stale sweep — hourly by default
+(`DATALENS_RETENTION_SWEEP_SECONDS`, read by beat; the window itself is read by
+the worker, see above) because it scans finished rows, which
+accumulate, while the sweep runs every five minutes over the small in-flight
+set. Queued and processing rows are never touched; they still need their upload
+and the sweep owns rows that stopped moving.
+
+##### Phase 4 — every upload has a dataset row
+`enqueue_analysis` stored the file and wrote only the job row, leaving `Dataset`
+empty: the only record of an uploaded file was `config["upload_uri"]` buried in
+a job, so nothing could list or own an upload.
+
+The accepted upload now gets a `Dataset` row in the same commit as the job:
+- `owner_id` (the same anonymous owner until Phase 7), `name` and
+  `original_filename` (the filename the user sent), `file_format` (the
+  lower-case extension — the worker, not this path, decides whether a format is
+  supported, so an unsupported `.txt` is still recorded and fails its job
+  later), `storage_uri` (the file the worker reads), `size_bytes`, and
+  `metadata_["column_overrides"]`. `row_count`/`column_count` stay 0: the queue
+  does not parse the file, and the worker does not report the shape back to this
+  row yet.
+- `AnalysisJob.dataset_id` points at it. Both rows go in one commit, so a queued
+  job never names a dataset that does not exist.
+- A publish the broker refuses deletes the dataset row with the job, before the
+  file: nothing was accepted, and an upload with no job would be an orphan only
+  retention could ever find.
+- When the upload's file is deleted — by the stale sweep, or by retention after a
+  finished job — the dataset's `deleted_at` is stamped in the same write.
+  `storage_uri` stays (the column is NOT NULL) as the record of what was stored,
+  so `deleted_at` is the signal that the file is gone.
+
+The rows are readable over HTTP (`app/datasets.py`, metadata only — the storage
+URI stays internal):
+- `GET /api/datasets?limit=50` lists the live uploads newest first. A pruned
+  row is left out, because its file is gone. `limit` is documented and bounded
+  (1–200); out-of-range values are a 422 rather than a silent clamp.
+- `GET /api/datasets/{dataset_id}` returns one row, including a pruned one, so
+  an id the client already knows reports `deleted_at` instead of a misleading
+  404. An id that names no row is a 404.
+
+Until Phase 7 authentication all rows belong to the anonymous owner, so there is
+no owner filter yet; the endpoints get one with real accounts. `row_count` and
+`column_count` stay 0 for now: the queue does not parse the file and the worker
+never reports the shape back.
+
+Tests: `tests/test_jobs.py` covers the row's fields and file reference, the
+unsupported-format upload, the refused publish, both deletion paths, the list
+order and limit, fetch by id, and a pruned upload — **34 job tests**, full
+backend suite **536 passed**. (Counts below include the compare/export work.)
+
+Not in that phase, and picked up below: cancelling and retrying a job, and
+moving `compare` / the exports onto job rows. Still open: an owner check on the
+poll endpoint (job ids are uuid4 and unguessable, the same access model as share
+tokens), and `analyze-combined` / `analyze-joined`, which still run inline even
+in `celery` mode.
+
+##### Datasets API review — state each rule once
+`app/datasets.py` carried two things that were not earning their keep:
+`dataset_state` fell back to `0` for columns that are NOT NULL and already
+default to `0`, and `list_datasets` re-clamped `limit` although the endpoint's
+`Query(ge=1, le=MAX_LIST_LIMIT)` already refuses out-of-range values with a 422.
+The second was worse than redundant: it silently accepted a value the API
+rejects, so one rule had two behaviours. Both are gone, and the list helper's
+docstring now says the endpoint owns the bound. No response or query behaviour
+changed.
+
+##### Phase 4 — compare and every export run as jobs
+`/api/compare` and the four export endpoints now follow `/api/analyze`: with
+`DATALENS_ANALYZE_MODE=celery` they store their inputs, commit an
+`AnalysisJob` row, publish it and answer **202** with a job id and `Location`;
+in `inline` mode (the default) they answer exactly as before. The API client
+polls to completion and resolves with the same value the inline path returns,
+so no component branches on the server's mode.
+
+- **Compare** stores both uploads as their own `Dataset` rows (listed and owned
+  like any upload) and keeps both input URIs in `config["uploads"]`. Its poll
+  returns the same `{result_a, result_b, diff}` object, and a file with no
+  usable metric fails the job with the inline 400 message.
+- **Cleaned CSV** stores the upload as a dataset, like an analysis.
+- **PDF / HTML / code** store the client's analysis payload as a job input
+  (under the `exports` namespace) because the payload is an analysis result,
+  not a dataset, so it gets no `Dataset` row. `POST` with an empty `v2` is still
+  a 400 before anything is queued.
+- The rendering itself is shared, not copied: `_compare_sync`,
+  `_cleaned_csv_export`, `_pdf_export`, `_html_export` and `_code_export` live
+  in `app.main` and are called by both the endpoint and `run_compare` /
+  `run_export` in `app.tasks`. That is the same reason `run_analysis` calls
+  `_load_dataframe` / `_full_analyze_from_df`: the queued and inline paths
+  cannot drift apart.
+- **`GET /api/jobs/{id}/download`** streams a completed export's artifact. The
+  poll names `download_url` and `content_type` instead of embedding a file; a
+  cleaned CSV's `X-Clean-Summary` travels with the download, not the poll. An
+  unknown id is 404, a non-export or unfinished job is 409, and a pruned
+  artifact is 410 rather than "never existed".
+- **Recovery covers the new shapes.** `jobs._job_inputs` reads either
+  `config["uploads"]` (one or two inputs) or a legacy single `upload_uri`, so
+  the stale sweep deletes *every* input of a stranded comparison, the dataset
+  of each is marked `deleted_at`, and retention removes an export's payload and
+  artifact together. A refused publish discards all of that job's datasets and
+  files in one pass.
+
+Verified: `tests/test_jobs.py` grew to **43 tests** — a queued comparison and
+its two datasets, the inline failure message, a refused compare publish, the
+cleaned CSV and each report export end-to-end (poll → download, content type,
+sweep and retention of a multi-input job, unused export rows). Full backend
+suite **545 passed**; frontend suite **453 passed**; `app/static` rebuilt from
+the updated `frontend/src/api.js`.
+
+##### Secrets — a validated master key and an encrypted store
+Nothing in the repository was an API key: credentials came from the environment,
+share revoke tokens and quota keys were stored only as SHA-256 hashes, and
+`DATALENS_SECRET_KEY` was an unused `change-me-in-production` placeholder. The
+remaining gap was that the placeholder was committed twice and nothing validated
+it, so the first stored credential would have been sealed under a guessable key.
+
+- `app/secrets.py` (new) reads `DATALENS_SECRET_KEY` on every call and refuses
+  an empty, placeholder or too-short value: base64/hex must decode to at least
+  32 bytes, or a passphrase must be at least 32 characters, and HKDF-SHA256
+  derives the 32-byte AES key. Values are sealed with AES-256-GCM under a fresh
+  12-byte nonce; the envelope is `v1.<base64url(nonce||ciphertext||tag)>`.
+- `SecretEntry` (`secret_values`) stores only that envelope. The entry name is
+  authenticated as associated data, so a ciphertext copied to another row does
+  not open. A missing key, tampered value, wrong key or renamed row raises
+  (`SecretKeyError` / `SecretFormatError` / `SecretDecryptionError`) instead of
+  returning None or empty: an expired key must not look like an unset secret.
+- `python -m app.secrets set NAME` reads the value from stdin (no echo on a TTY,
+  never argv), and `list` / `delete` manage rows. No command prints a value.
+- API startup validates the key only when it is set: a deployment that stores no
+  secrets still boots, but a placeholder fails at boot instead of at the first
+  write. `docker-compose.yml` now uses `${DATALENS_SECRET_KEY:?...}` for api and
+  worker, so compose refuses to start without one, and `.env.example` explains
+  how to generate it instead of shipping a placeholder.
+- `cryptography>=42` added to `requirements.txt` (`requirements-dev.txt` already
+  chains it).
+
+Not done deliberately: changing the key makes existing rows unreadable (there is
+no rotation/re-encrypt path yet), and the local-dev PostgreSQL password still
+has a committed default because compose publishes it on 127.0.0.1 only.
+
+A review pass over the module afterwards removed the two things that were not
+carrying their weight, with no behaviour change: `is_sealed` had no caller, and
+the `configured()` predicate existed only to be called once from
+`validate_configured`, which now tests the variable itself. The three
+key-format tests became one parametrized test, and the determinism test went:
+every round trip already calls `master_key()` twice and would fail if the
+derivation varied.
+
+Verified: `tests/test_secrets.py` (37 tests: key rejection, nonce freshness,
+tamper/wrong-key/context/name binding, store CRUD, ciphertext-only rows, table
+creation). Full backend suite **592 passed**; the CLI was exercised end to end
+(`migrate init` -> `set` from stdin -> `list` -> read back -> `delete`).
+
+##### Phase 4 — cancelling and retrying a job
+A queued job could not be stopped: its upload stayed until the stale sweep, its
+poll had no terminal answer, and a failed job could only be re-uploaded from
+scratch although its file was still stored.
+
+- **`POST /api/jobs/{id}/cancel`** (200 with the poll payload) stops a `queued`
+  or `processing` row. The conditional update is what makes the race safe: a
+  worker that claims the row a moment earlier leaves it cancellable, one that
+  finishes first leaves it terminal. The same write marks every dataset
+  `deleted_at` — exactly what the sweep does, so no row promises a file that is
+  gone — and the stored inputs are deleted afterwards. An unknown id is 404; a
+  finished job is 409, so cancelling a completed job cannot delete the result
+  the client came for.
+- **The worker cannot resurrect a cancelled job.** `complete` and `fail` now
+  update only a row that is still `processing`; when a result arrives for a row
+  that is no longer processing, the object `complete` just stored is deleted
+  instead of leaking. A message still in the broker for a cancelled job is
+  dropped by `claim`, as for any row that is no longer queued. The API client
+  already treats `cancelled` as terminal, so **no frontend change was needed**
+  (and `app/static` was not rebuilt).
+- **`POST /api/jobs/{id}/retry`** (202 + `Location`) queues a failed job again:
+  the same row is reset (queued, progress 0, no error or result, `retry_count +`
+  1) and published. One row, one owner, one upload — a copied row would name the
+  same upload, and whichever row retention pruned first would delete the other's
+  input. Only a failed job can be retried (409), and only while every input
+  still exists (409 once retention or the sweep removed the file; a cancelled
+  job lost its upload with it, so it is refused too).
+- **A refused retry publish is undone.** The reset and the publish cannot share a
+  transaction because the worker needs the committed row, so a broker error
+  restores the previous `error_info`, `completed_at`, `retry_count` and config
+  under a `WHERE status = queued` guard and answers the usual 503 with
+  `Retry-After: 5`. If a worker already claimed the retry, the message did land
+  and the row is left running.
+
+Verified: `tests/test_jobs.py` grew to **53 tests** — cancelling a queued job
+(its upload and dataset), a two-input job, a late message, a processing job
+whose worker still tries to finish, a finished job, an unknown id, plus retry
+success, a refused publish, an expired upload, and the wrong-state 404/409s.
+Full backend suite **592 passed**.
+
 #### Next move
-1. Phase 4: move `/api/analyze` execution onto Celery jobs (`AnalysisJob` rows +
-   `app/worker.py`), with the API returning a job id and the UI polling status.
-2. Add the dataset upload path that writes bytes through `app/storage.py` and
-   records `Dataset` rows.
-3. Auth (Phase 7) owns `User.password_hash`; until then `owner_id` is null for
-   share links created without an account.
+1. Phase 4 remainder: move `analyze-combined` and `analyze-joined` onto job
+   rows; they still run inline even in `celery` mode. Finished rows themselves
+   are still never deleted; deleting old rows (not just their objects) is a
+   later policy.
+2. Auth (Phase 7) owns `User.password_hash`, should replace the anonymous
+   owner on datasets and jobs; until then share links created without an account
+   have a null `owner_id`, and the poll endpoint has no owner check.
+3. Secret store follow-ups: a key-rotation path that re-seals every row under a
+   new key, and per-owner secret names once authentication gives a secret a user
+   to belong to.
 
 ### Relevant files
+- `app/secrets.py` (new): master-key validation and AES-256-GCM sealing, the
+  `SecretEntry` store helpers, and the `python -m app.secrets` CLI.
+- `app/models.py`: `SecretEntry` (`secret_values`), the ciphertext-only row.
+- `app/main.py`: lifespan startup calls `secrets.validate_configured()`.
+- `docker-compose.yml`, `.env.example`: the master key is required by compose and
+  has no committed default.
 - `app/body_limit.py`: the already-correct body cap ("not multipart"); the object
   of the "text/plain bypass" check — no change needed.
+- `app/jobs.py` (new): the analysis-job lifecycle — the mode switch, storing the
+  upload with the `Dataset` row that names it, inserting both rows, discarding a
+  job (and dataset) the broker refused, recording a
+  successful publish in the row's config, the worker-side claim/complete/fail
+  helpers (`claim` accepts only a queued row; `complete`/`fail` only a
+  `processing` one), `cancel_job` and `retry_job`, `sweep_stale_jobs` (fail
+  abandoned rows and delete their uploads), `prune_finished_jobs` (delete a
+  finished job's upload and result after retention), and the polling payload
+  (including "completed but the result object is gone").
+- `app/datasets.py` (new): the read side of those dataset rows — `list_datasets`
+  (live rows, newest first, bounded limit) and `get_dataset` (one row, deleted or
+  not), with `dataset_state` shaping the API response.
+- `app/main.py`: also serves `GET /api/datasets`, `GET /api/datasets/{dataset_id}`
+  (declared in `DatasetListResponse` / `DatasetStateResponse`), and
+  `POST /api/jobs/{id}/cancel` / `POST /api/jobs/{id}/retry`.
+- `app/tasks.py`: `run_analysis`, the thin task that claims a job and runs the
+  inline functions against the stored upload; `sweep_stale_jobs` and
+  `prune_finished_jobs`, the thin periodic wrappers around the matching `jobs`
+  functions. No analysis logic lives here.
+- `tests/test_jobs.py` (new): the queued contract and the job rows, using Celery
+  eager mode so the suite needs no broker or worker container.
+- `frontend/src/api.js`: `analyzeFile` follows a 202 to `/api/jobs/{id}` until
+  the job completes, so the UI never branches on the execution mode.
 - `app/main.py`: `_read_upload` already reads in chunks and raises as soon as a
   chunk takes the total past the cap, so an oversized upload is refused after at
   most one chunk past the limit. (The earlier "buffers the whole file first"
@@ -714,8 +1130,11 @@ here"; it has not been executed from this workspace either.
   (committed `79ecdf3`).
 - `app/alembic.ini`: stubbed Alembic config for when versioned migrations come
   (committed `79ecdf3`).
-- `app/worker.py`, `app/tasks.py`: Celery worker stub + placeholder task module
-  (committed).
+- `app/worker.py`: the Celery app (broker/backend, timeouts, retry-on-startup),
+  the beat schedule for the stale sweep and the retention pass, plus
+  `health_check`. `app/tasks.py`
+  holds the real `run_analysis` and `sweep_stale_jobs` tasks now, not the Phase 1
+  placeholder.
 - `requirements.txt`, `requirements-dev.txt`: new deps added (committed).
 - `app/share_store.py`: the share endpoints' storage switch. Memory by default;
   `DATALENS_SHARE_STORE=database` persists `ShareLink` rows plus payload objects.
@@ -742,6 +1161,9 @@ here"; it has not been executed from this workspace either.
   existing tests, not by an actual `docker compose up`. CI's
   `Container image builds and runs (Docker)` job covers the build and an
   in-container smoke test on every push.
+- Analysis execution: `DATALENS_ANALYZE_MODE` is `inline` by default (laptop,
+  Render, the e2e CI run) and `celery` in docker compose. The queued path is
+  tested with Celery eager mode, so `pytest` needs no broker.
 - Uvicorn was started on 0.0.0.0:3000 during the body-cap reproduction and killed
   after; `.logs/server.pid` / `.logs/server.log` are untracked scratch.
 - Exact live-curl evidence to keep:

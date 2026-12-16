@@ -70,6 +70,35 @@ app.conf.update(
 )
 
 
+def _interval_seconds(name: str, default: float) -> float:
+    """A positive number of seconds from the environment, or the default."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return default
+    return seconds if seconds > 0 else default
+
+
+# Housekeeping that has to happen without a request. docker compose starts a
+# dedicated beat service next to the worker; the tasks live in app.tasks.
+# - sweep-stale-jobs: fail rows no process will ever finish (an API killed
+#   between the commit and the publish, a worker killed mid-analysis) and delete
+#   their uploads.
+# - prune-finished-jobs: delete the uploads and results of jobs that finished
+#   more than DATALENS_RETENTION_HOURS ago.
+app.conf.beat_schedule = {
+    "sweep-stale-jobs": {
+        "task": "app.tasks.sweep_stale_jobs",
+        "schedule": _interval_seconds("DATALENS_JOB_SWEEP_SECONDS", 300.0),
+    },
+    "prune-finished-jobs": {
+        "task": "app.tasks.prune_finished_jobs",
+        "schedule": _interval_seconds("DATALENS_RETENTION_SWEEP_SECONDS", 3600.0),
+    },
+}
+
+
 @app.task(bind=True, max_retries=0)
 def health_check(self):
     """A trivially small task that proves the worker can pick up and finish
