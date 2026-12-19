@@ -301,15 +301,20 @@ Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged):
 - `python -m app.migrate` provides `upgrade [revision]`, `current`, `history`,
   `check` and `stamp <revision>`. `upgrade` refuses an existing database with
   no `alembic_version` table; `stamp` compares the live schema with
-  `Base.metadata` and refuses drift before writing anything.
+  `Base.metadata` and refuses drift before writing anything. Drift checks
+  cover CHECK constraints, index semantics (uniqueness, order, direction,
+  collation, predicates, dialect options) and fail closed for expression or
+  uninspectable indexes. Malformed URLs and engine failures return controlled
+  redacted errors without tracebacks.
 - `Dockerfile` copies `migrations/` and `alembic.ini`; Compose `migrate` runs
   `upgrade head`. `create_all()` remains for existing test fixtures. No API,
   worker or Celery startup runs migrations automatically.
 
-Verified tests (2026-12-19, this workspace): `tests/test_migrations.py` 17
-passed; `tests/test_persistence.py`, `tests/test_jobs.py`,
-`tests/test_secrets.py`, `tests/test_ownership.py` and
-`tests/test_storage_security.py` 207 passed with 18 existing warnings. Only
-SQLite migration runs were executed; PostgreSQL compatibility is not verified.
-F-7 stays open for PostgreSQL CI tests, existing-database adoption/stamping and
-legacy repair migrations.
+Verified tests (2026-12-19, this workspace, after review fixes):
+`tests/test_migrations.py` 30 passed with 0 warnings;
+`tests/test_persistence.py`, `tests/test_jobs.py`, `tests/test_secrets.py`,
+`tests/test_ownership.py` and `tests/test_storage_security.py` 207 passed with
+18 existing warnings; full backend suite 753 passed with 29 existing warnings.
+Only SQLite migration runs were executed; PostgreSQL compatibility is not
+verified. F-7 stays open for PostgreSQL CI tests, existing-database
+adoption/stamping and legacy repair migrations.

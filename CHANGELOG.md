@@ -2063,3 +2063,39 @@ PostgreSQL migration compatibility is not verified yet.
 `requirements.txt`, `tests/test_migrations.py` (new), `README.md`,
 `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `DECISIONS.md`,
 `CHANGELOG.md`.
+
+## 2026-12-19 — F-7 Stage 1 review fixes: drift detection and CLI error handling
+
+**Why.** Independent review found incomplete stamp drift detection and an
+uncontrolled CLI error path for malformed database URLs, plus weak failure
+tests.
+
+**What changed.**
+- `app/migrate.py`: `stamp`/`check` schema comparison now covers CHECK
+  constraints (including expressions), index predicates and partial indexes,
+  expression indexes (fail closed instead of skipping), uniqueness, column
+  order, sort direction, collation, dialect index options (including
+  PostgreSQL `postgresql_where`, `postgresql_using`, `postgresql_include`),
+  unexpected indexes and unexpected unique constraints. Reflection warnings
+  and uninspectable indexes/constraints are reported as differences.
+- `upgrade`, `current`, `check` and `stamp` now build the Alembic config and
+  engine inside controlled exception handling, redact error text (including
+  malformed credential URLs), return non-zero without Python tracebacks, and
+  dispose engines when created.
+- `tests/test_migrations.py`: added drift tests for CHECK constraints, partial,
+  expression and changed indexes, unique constraints, foreign keys (missing,
+  extra, changed delete action), type, nullability and server-default drift,
+  non-head revisions, `stamp head`, default `upgrade`, empty version table and
+  exact-state preservation on migration failure. Added subprocess tests for
+  password-bearing malformed and unreachable URLs for all four database
+  commands. Corrected the legacy fixture documentation.
+
+**Tests.** `tests/test_migrations.py`: 30 passed, 0 warnings. Related
+persistence, jobs, secrets, ownership and storage-security tests: 207 passed,
+18 existing warnings. Full backend suite: 753 passed, 29 existing warnings.
+`git diff --check` clean; SQLite autogenerate comparison shows no differences.
+PostgreSQL live migration compatibility remains unverified.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`DECISIONS.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.

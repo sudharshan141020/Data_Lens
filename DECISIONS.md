@@ -156,9 +156,14 @@ current models.
   `check`, `stamp`. A fresh empty database may `upgrade head`. An existing
   database with no `alembic_version` table is refused by `upgrade`.
 - `stamp` compares the live schema (tables, columns, types, nullability,
-  defaults, primary keys, indexes, unique rules, foreign keys and delete
-  actions) with `Base.metadata` and refuses any difference before writing the
-  version row. It must be run explicitly after review; it is never automatic.
+  defaults, primary keys, CHECK constraints, index semantics including
+  expressions, predicates and dialect options, unique rules, foreign keys and
+  delete actions) with `Base.metadata` and refuses any difference before
+  writing the version row. Uninspectable indexes or constraints fail closed.
+  It must be run explicitly after review; it is never automatic.
+- CLI configuration and engine creation run inside controlled error handling:
+  malformed or unreachable URLs return a non-zero exit code with a redacted
+  message and no traceback, and any created engine is disposed.
 - Baseline downgrade exists for disposable development/test databases only
   and destroys all five tables.
 - `create_all()` stays temporarily for existing test fixtures; API and worker

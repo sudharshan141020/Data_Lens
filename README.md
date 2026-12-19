@@ -210,11 +210,16 @@ python -m app.migrate stamp 0001_baseline   # existing unversioned schema, verif
 
 An existing database with no `alembic_version` table is never upgraded or
 stamped automatically. `stamp` compares the live schema with the SQLAlchemy
-models and refuses any drift (missing or extra tables, columns, indexes,
-constraints or delete actions). The baseline downgrade drops all five tables
-and is for disposable development and test databases only. Docker Compose runs
-`upgrade head` in the one-shot `migrate` service. PostgreSQL migration tests
-are not in CI yet; local migration tests use SQLite.
+models and refuses any drift: missing or extra tables, columns, CHECK
+constraints, indexes, unique rules or foreign keys. Index checks compare
+uniqueness, column order, sort direction, collation, partial-index predicates
+and dialect options; expression indexes or other indexes that cannot be
+inspected reliably are refused. Malformed or unreachable database URLs return
+a controlled non-zero error with the password redacted. The baseline
+downgrade drops all five tables and is for disposable development and test
+databases only. Docker Compose runs `upgrade head` in the one-shot `migrate`
+service. PostgreSQL migration tests are not in CI yet; local migration tests
+use SQLite.
 
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,

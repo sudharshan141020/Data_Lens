@@ -1450,10 +1450,20 @@ Stage 2 not started):
 - `python -m app.migrate` now provides `upgrade [revision]`, `current`,
   `history`, `check`, `stamp <revision>`. `upgrade` refuses an existing
   database with no `alembic_version` table. `stamp` compares tables, columns,
-  types, nullability, defaults, primary keys, indexes, unique rules and
-  foreign keys (with delete action) against `Base.metadata`; it requires the
-  head revision and refuses any mismatch before writing anything. Compose's
-  one-shot `migrate` service now runs `upgrade head`.
+  types, nullability, defaults, primary keys, indexes (uniqueness, column
+  order, direction, collation, predicates and dialect options), CHECK
+  constraints, unique rules and foreign keys (with delete action) against
+  `Base.metadata`; it fails closed for expression or uninspectable indexes
+  and requires the head revision before writing anything. Compose's one-shot
+  `migrate` service now runs `upgrade head`.
+- Review fixes (2026-12-19): `stamp`/`check` now compare CHECK constraints
+  and index semantics, reject unexpected indexes and unique constraints, and
+  fail closed when an index or constraint cannot be inspected. `upgrade`,
+  `current`, `check` and `stamp` create config and engine inside controlled
+  error handling, redact passwords, return non-zero without Python tracebacks,
+  and dispose created engines. Tests cover subprocess password-redaction
+  failures and the missing drift cases; the legacy fixture is documented as a
+  drift simulation, not an exact pre-`691d48f` schema.
 - `create_all()` stays for the existing test fixtures. API, worker and Celery
   startup still do not run migrations; production Celery stays disabled.
 - Existing-database findings: no database file or `DATALENS_DB_*` target was
@@ -1464,9 +1474,12 @@ Stage 2 not started):
   before `691d48f`. Such a schema fails stamp verification and needs a separate
   repair decision later; it is not part of the baseline.
 
-Verified tests (2026-12-19): `tests/test_migrations.py` **17 passed**;
-persistence/jobs/secrets/ownership/storage-security **207 passed**, 18 existing
-warnings. PostgreSQL was not run; PostgreSQL compatibility is not verified.
+Verified tests (2026-12-19, after review fixes): `tests/test_migrations.py`
+**30 passed**, 0 warnings; persistence/jobs/secrets/ownership/storage-security
+**207 passed**, 18 existing warnings; full backend suite **753 passed**, 29
+existing warnings. `git diff --check` clean; SQLite autogenerate comparison
+shows no differences. PostgreSQL was not run; PostgreSQL compatibility is not
+verified.
 
 Remaining F-7 work: PostgreSQL migration tests (CI service and local run),
 existing-database adoption/stamping, legacy drift repair decision, deploy-time
