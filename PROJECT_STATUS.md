@@ -284,4 +284,32 @@ claimed production-ready.
 - An orphan anonymous `User` row can remain if a queued publish fails after
   the owner row is written.
 - F-2 (no cap on outstanding jobs), F-4 (object written before row commit) and
-  F-7 (no Alembic migrations) remain open. Production Celery stays disabled.
+  F-7 (versioned migrations) remain open. Production Celery stays disabled.
+
+## F-7 Stage 1 — Alembic foundation (2026-12-19)
+
+Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged):
+
+- Root `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako` and
+  `migrations/versions/0001_baseline.py`; the old `app/alembic.ini` stub is
+  removed. The URL is read through `app.database.db_url()`, never stored in
+  `alembic.ini`, and logs/errors show only the redacted URL.
+- `0001_baseline` creates `users`, `datasets`, `analysis_jobs`, `share_links`
+  and `secret_values` with the current model foreign keys, indexes, uniqueness,
+  nullability, defaults and JSON/JSONB variant. It does not add
+  `client_sessions` and does not repair legacy schemas.
+- `python -m app.migrate` provides `upgrade [revision]`, `current`, `history`,
+  `check` and `stamp <revision>`. `upgrade` refuses an existing database with
+  no `alembic_version` table; `stamp` compares the live schema with
+  `Base.metadata` and refuses drift before writing anything.
+- `Dockerfile` copies `migrations/` and `alembic.ini`; Compose `migrate` runs
+  `upgrade head`. `create_all()` remains for existing test fixtures. No API,
+  worker or Celery startup runs migrations automatically.
+
+Verified tests (2026-12-19, this workspace): `tests/test_migrations.py` 17
+passed; `tests/test_persistence.py`, `tests/test_jobs.py`,
+`tests/test_secrets.py`, `tests/test_ownership.py` and
+`tests/test_storage_security.py` 207 passed with 18 existing warnings. Only
+SQLite migration runs were executed; PostgreSQL compatibility is not verified.
+F-7 stays open for PostgreSQL CI tests, existing-database adoption/stamping and
+legacy repair migrations.

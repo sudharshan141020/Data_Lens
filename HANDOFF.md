@@ -1306,10 +1306,11 @@ this branch (see below), and frontend support is not approval.
 - `app/models.py`: User, Dataset, AnalysisJob, ShareLink + JobStatus/JobType and
   STAGES (committed `79ecdf3`).
 - `app/storage.py`: local-disk + S3 object-storage interface (committed `79ecdf3`).
-- `app/migrate.py`: migration entry point, currently `python -m app.migrate init`
-  (committed `79ecdf3`).
-- `app/alembic.ini`: stubbed Alembic config for when versioned migrations come
-  (committed `79ecdf3`).
+- `app/migrate.py`: Alembic-backed CLI (`upgrade`, `current`, `history`,
+  `check`, `stamp`).
+- Root `alembic.ini` and `migrations/`: Alembic config, environment and
+  `versions/0001_baseline.py`; the old `app/alembic.ini` stub was removed in
+  F-7 Stage 1.
 - `app/worker.py`: the Celery app (broker/backend, timeouts, retry-on-startup),
   the beat schedule for the stale sweep and the retention pass, plus
   `health_check`. `app/tasks.py`
@@ -1425,3 +1426,48 @@ production-readiness claim.
   `.env.example`, `README.md`, `HANDOFF.md`, `CHANGELOG.md`,
   `PROJECT_STATUS.md`, `DECISIONS.md`, `KNOWN_ISSUES.md`,
   `docs/F3_OWNERSHIP_SECURITY_PLAN.md`.
+
+## F-7 Stage 1 — Alembic foundation (2026-12-19)
+
+Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged;
+Stage 2 not started):
+
+- Config moved to the repo root: `alembic.ini`, `migrations/env.py`,
+  `migrations/script.py.mako`, `migrations/versions/0001_baseline.py`. The old
+  `app/alembic.ini` stub (broken black hook, missing script directory) was
+  removed. The Docker image copies `migrations/` and `alembic.ini`.
+- `migrations/env.py` reads the URL through `app.database.db_url()` and uses
+  `Base.metadata`; no credential is stored in `alembic.ini`. SQLite
+  batch mode is configured for future `ALTER` revisions, SQLite foreign keys
+  are enabled on the migration connection, and the JSON/JSONB variant matches
+  `app.models.JSON_VALUE`.
+- `0001_baseline` creates the five existing tables explicitly (users,
+  datasets, analysis_jobs, share_links, secret_values), preserving foreign
+  keys, indexes, unique indexes, nullability, server defaults and delete
+  actions. It does not add `client_sessions` or any legacy repair. Its
+  downgrade drops all five tables and is for disposable databases only; the
+  CLI never calls it.
+- `python -m app.migrate` now provides `upgrade [revision]`, `current`,
+  `history`, `check`, `stamp <revision>`. `upgrade` refuses an existing
+  database with no `alembic_version` table. `stamp` compares tables, columns,
+  types, nullability, defaults, primary keys, indexes, unique rules and
+  foreign keys (with delete action) against `Base.metadata`; it requires the
+  head revision and refuses any mismatch before writing anything. Compose's
+  one-shot `migrate` service now runs `upgrade head`.
+- `create_all()` stays for the existing test fixtures. API, worker and Celery
+  startup still do not run migrations; production Celery stays disabled.
+- Existing-database findings: no database file or `DATALENS_DB_*` target was
+  available in this workspace, so no real existing database was inspected or
+  changed. Commit history shows pre-`691d48f` schemas lack
+  `share_links.creator_key_hash`, `share_links.size_bytes`, the
+  `ix_share_links_expires_at` index and `secret_values`; `users.is_active` existed
+  before `691d48f`. Such a schema fails stamp verification and needs a separate
+  repair decision later; it is not part of the baseline.
+
+Verified tests (2026-12-19): `tests/test_migrations.py` **17 passed**;
+persistence/jobs/secrets/ownership/storage-security **207 passed**, 18 existing
+warnings. PostgreSQL was not run; PostgreSQL compatibility is not verified.
+
+Remaining F-7 work: PostgreSQL migration tests (CI service and local run),
+existing-database adoption/stamping, legacy drift repair decision, deploy-time
+pre-check gating, and the first real schema change (`client_sessions`).
