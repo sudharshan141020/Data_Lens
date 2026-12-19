@@ -193,6 +193,34 @@ pip install -r requirements.txt
 python run.py
 ```
 
+## Database migrations
+
+Schema changes use Alembic. `alembic.ini` and `migrations/` live at the repo
+root; the database URL comes from `DATALENS_DB_URL` (or `DATALENS_DB_*`), never
+from `alembic.ini`. If `DATALENS_DB_URL` is unset, the CLI targets the default
+local PostgreSQL URL, so set it explicitly for a local file or server.
+
+```bash
+python -m app.migrate upgrade head          # fresh empty database, or apply new revisions
+python -m app.migrate current               # current revision
+python -m app.migrate history               # list revisions
+python -m app.migrate check                 # at head and schema matches the models
+python -m app.migrate stamp 0001_baseline   # existing unversioned schema, verified first
+```
+
+An existing database with no `alembic_version` table is never upgraded or
+stamped automatically. `stamp` compares the live schema with the SQLAlchemy
+models and refuses any drift: missing or extra tables, columns, CHECK
+constraints, indexes, unique rules or foreign keys. Index checks compare
+uniqueness, column order, sort direction, collation, partial-index predicates
+and dialect options; expression indexes or other indexes that cannot be
+inspected reliably are refused. Malformed or unreachable database URLs return
+a controlled non-zero error with the password redacted. The baseline
+downgrade drops all five tables and is for disposable development and test
+databases only. Docker Compose runs `upgrade head` in the one-shot `migrate`
+service. PostgreSQL migration tests are not in CI yet; local migration tests
+use SQLite.
+
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,
 category, region, customer, etc.) are auto-detected from the header names or
@@ -225,6 +253,8 @@ Data_Lens/
                                 alongside the domain-aware one (legacy fields in the API response)
     static/                   — the BUILT frontend (do not hand-edit — see below)
   frontend/                   — frontend SOURCE CODE (edit here, then rebuild)
+  alembic.ini                 — Alembic config (database URL comes from the environment)
+  migrations/                 — Alembic environment and versioned migrations (0001_baseline)
   requirements.txt
   run.py                      — launches the server + opens your browser
   start.bat                   — Windows one-click launcher

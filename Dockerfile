@@ -16,6 +16,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
+COPY migrations/ ./migrations/
+COPY alembic.ini ./
 COPY run.py ./
 
 # The data directory must exist in the image, owned by the runtime user: docker

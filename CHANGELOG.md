@@ -2019,3 +2019,83 @@ finished-job retention mismatch.
 **Tests.** No code changed. The integrated PR #7 branch passed 723 backend tests,
 511 frontend tests, the production static build, and Compose configuration
 validation.
+
+## 2026-12-19 — F-7 Stage 1: Alembic foundation and baseline migration
+
+**Why.** `create_all` cannot change an existing table, and the models already
+changed once after the first schema was introduced. Versioned migrations need a
+baseline, a CLI and protection against silently stamping a drifted database.
+
+**What changed.**
+- Added root `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako` and
+  `migrations/versions/0001_baseline.py`; removed the broken `app/alembic.ini`
+  stub. The baseline explicitly creates `users`, `datasets`, `analysis_jobs`,
+  `share_links` and `secret_values` with the current foreign keys, indexes,
+  unique rules, nullability, defaults and SQLite JSON / PostgreSQL JSONB
+  variant. It contains no `client_sessions` table and no legacy repair.
+- `app/migrate.py` is now an Alembic-backed CLI: `upgrade [revision]`,
+  `current`, `history`, `check`, and verified `stamp <revision>`. The URL comes
+  from `app.database.db_url()`, never from `alembic.ini`; output and errors
+  redact the password. `upgrade` refuses an existing database with no
+  `alembic_version` table; `stamp` compares the live schema with the models and
+  refuses any drift before writing. Baseline downgrade is documented as
+  destructive and is never run automatically.
+- `Dockerfile` copies `migrations/` and `alembic.ini`; Compose's `migrate`
+  service runs `upgrade head`. `requirements.txt` adds `alembic>=1.13`.
+- `create_all()` stays for existing test fixtures. No API/worker startup runs
+  migrations; production Celery stays disabled.
+- Added `tests/test_migrations.py` (SQLite only) and updated `README.md`,
+  `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md` and `DECISIONS.md`.
+
+**Existing databases.** No database was available to inspect here. History
+shows pre-`691d48f` databases lack `share_links.creator_key_hash`,
+`share_links.size_bytes`, `ix_share_links_expires_at` and `secret_values`
+(`users.is_active` already existed). Such schemas fail stamp verification and
+need a separate repair decision.
+
+**Tests.** `tests/test_migrations.py`: 17 passed. Related persistence, jobs,
+secrets, ownership and storage-security tests: 207 passed, 18 existing warnings.
+PostgreSQL migration compatibility is not verified yet.
+
+**Files:** `alembic.ini` (new), `migrations/env.py` (new),
+`migrations/script.py.mako` (new), `migrations/versions/0001_baseline.py` (new),
+`app/migrate.py`, `app/alembic.ini` (deleted), `Dockerfile`, `docker-compose.yml`,
+`requirements.txt`, `tests/test_migrations.py` (new), `README.md`,
+`KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `DECISIONS.md`,
+`CHANGELOG.md`.
+
+## 2026-12-19 — F-7 Stage 1 review fixes: drift detection and CLI error handling
+
+**Why.** Independent review found incomplete stamp drift detection and an
+uncontrolled CLI error path for malformed database URLs, plus weak failure
+tests.
+
+**What changed.**
+- `app/migrate.py`: `stamp`/`check` schema comparison now covers CHECK
+  constraints (including expressions), index predicates and partial indexes,
+  expression indexes (fail closed instead of skipping), uniqueness, column
+  order, sort direction, collation, dialect index options (including
+  PostgreSQL `postgresql_where`, `postgresql_using`, `postgresql_include`),
+  unexpected indexes and unexpected unique constraints. Reflection warnings
+  and uninspectable indexes/constraints are reported as differences.
+- `upgrade`, `current`, `check` and `stamp` now build the Alembic config and
+  engine inside controlled exception handling, redact error text (including
+  malformed credential URLs), return non-zero without Python tracebacks, and
+  dispose engines when created.
+- `tests/test_migrations.py`: added drift tests for CHECK constraints, partial,
+  expression and changed indexes, unique constraints, foreign keys (missing,
+  extra, changed delete action), type, nullability and server-default drift,
+  non-head revisions, `stamp head`, default `upgrade`, empty version table and
+  exact-state preservation on migration failure. Added subprocess tests for
+  password-bearing malformed and unreachable URLs for all four database
+  commands. Corrected the legacy fixture documentation.
+
+**Tests.** `tests/test_migrations.py`: 30 passed, 0 warnings. Related
+persistence, jobs, secrets, ownership and storage-security tests: 207 passed,
+18 existing warnings. Full backend suite: 753 passed, 29 existing warnings.
+`git diff --check` clean; SQLite autogenerate comparison shows no differences.
+PostgreSQL live migration compatibility remains unverified.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`DECISIONS.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.

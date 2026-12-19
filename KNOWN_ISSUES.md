@@ -12,8 +12,14 @@ production-readiness claim.
   limit.
 - **F-4 — Object written before the row is committed.** A queued upload's
   object is written before its job row commits.
-- **F-7 — No versioned migrations.** `create_all` cannot add a column to an
-  existing table; Alembic is stubbed but not in use.
+- **F-7 — Versioned migrations (Stage 1 only).** Alembic baseline
+  `0001_baseline` and the `python -m app.migrate` CLI are in place. `upgrade`
+  refuses an existing database with no `alembic_version` table; `stamp`
+  verifies the schema against the models first and refuses drift, including
+  CHECK constraints and index semantics, and fails closed for uninspectable
+  indexes. Still open: PostgreSQL migration tests (CI and local checks are
+  SQLite only), adoption and stamping of any real existing database, legacy
+  schema repair migrations, and startup/deploy schema enforcement.
 - **Production Celery remains disabled.** Do not enable it until F-2 is
   resolved, the F-3 ownership work has passed review, and production use is
   approved.
