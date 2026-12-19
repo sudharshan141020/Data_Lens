@@ -33,15 +33,19 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import warnings
 from pathlib import Path
 
 from alembic import command as alembic_command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import UniqueConstraint, inspect
+from sqlalchemy import CheckConstraint, Column, UniqueConstraint, inspect, text
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.schema import DefaultClause
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import UnaryExpression
 
 import app.models  # noqa: F401 - register the five tables on Base.metadata
 from app.database import Base, db_url, make_engine, redacted_db_url
@@ -68,6 +72,12 @@ def _redact_message(message: str) -> str:
             message = message.replace(password, "***")
     except Exception:  # noqa: BLE001 - redaction must not raise on a bad URL
         pass
+    # An unparseable URL can still contain a password in an error message.
+    message = re.sub(
+        r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]*:)[^@\s]*@",
+        r"\1***@",
+        message,
+    )
     return message
 
 
@@ -130,14 +140,178 @@ def _canonical_default(value) -> str | None:
     return text
 
 
+def _canonical_sql(value) -> str | None:
+    """Normalize SQL text so reflected and model expressions compare fairly."""
+    if value is None:
+        return None
+    if hasattr(value, "compile"):
+        try:
+            value = str(value.compile(compile_kwargs={"literal_binds": True}))
+        except Exception:  # noqa: BLE001 - fall back to text form
+            value = str(value)
+    normalized = re.sub(r"::[a-z0-9_ ]+", "", str(value).strip().lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    while normalized.startswith("(") and normalized.endswith(")"):
+        normalized = normalized[1:-1].strip()
+    return normalized
+
+
+def _canonical_option(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (list, tuple)):
+        return tuple(_canonical_option(item) for item in value)
+    if isinstance(value, set):
+        return tuple(sorted(repr(_canonical_option(item)) for item in value))
+    return _canonical_sql(value)
+
+
+def _option_map(raw: dict | None) -> tuple:
+    options = {}
+    for key, value in (raw or {}).items():
+        canonical = _canonical_option(value)
+        if canonical is not None and canonical != ():
+            options[str(key).lower()] = canonical
+    return tuple(sorted(options.items()))
+
+
+def _expected_index_signature(index):
+    columns = []
+    expressions = []
+    for expression in index.expressions:
+        direction = "asc"
+        element = expression
+        if isinstance(expression, UnaryExpression):
+            if isinstance(expression.modifier, operators.desc_op):
+                direction = "desc"
+            elif isinstance(expression.modifier, operators.asc_op):
+                direction = "asc"
+            else:
+                expressions.append((_canonical_sql(expression), direction))
+                continue
+            element = expression.element
+        if isinstance(element, Column):
+            collation = (getattr(element.type, "collation", None) or "binary").lower()
+            columns.append((element.name, direction, collation))
+        else:
+            expressions.append((_canonical_sql(expression), direction))
+    return (
+        index.name,
+        tuple(columns),
+        tuple(expressions),
+        bool(index.unique),
+        _option_map(dict(index.dialect_kwargs)),
+    )
+
+
+def _sqlite_index_columns(connection, index_name: str):
+    quoted = index_name.replace('"', '""')
+    rows = connection.exec_driver_sql(f'PRAGMA index_xinfo("{quoted}")').fetchall()
+    columns = []
+    for row in rows:
+        _seqno, cid, name, desc, collation, key = row[:6]
+        if not key:
+            continue
+        if cid == -2 or name is None:
+            return None
+        columns.append(
+            (name, "desc" if desc else "asc", (collation or "binary").lower())
+        )
+    return tuple(columns)
+
+
+def _reflected_indexes(connection, inspector, table_name: str, dialect_name: str):
+    """Return (inspectable signatures, uninspectable index reasons)."""
+    signatures = []
+    uninspectable = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SAWarning)
+        reflected = inspector.get_indexes(table_name)
+    for warning in caught:
+        if issubclass(warning.category, SAWarning):
+            message = _canonical_sql(str(warning.message)) or "reflection warning"
+            uninspectable.append((None, f"reflection warning: {message}"))
+    seen_names = set()
+    for index in reflected:
+        name = index.get("name")
+        seen_names.add(name)
+        raw_columns = index.get("column_names")
+        if not raw_columns or any(column is None for column in raw_columns):
+            uninspectable.append((name, "columns or expressions were not reflected"))
+            continue
+        if dialect_name == "sqlite":
+            try:
+                columns = _sqlite_index_columns(connection, name)
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                uninspectable.append((name, f"index details could not be read: {exc}"))
+                continue
+            if columns is None:
+                uninspectable.append((name, "index expressions cannot be verified"))
+                continue
+        else:
+            columns = tuple((column, "asc", "binary") for column in raw_columns)
+        signatures.append(
+            (
+                name,
+                columns,
+                (),
+                bool(index.get("unique")),
+                _option_map(index.get("dialect_options") or {}),
+            )
+        )
+    if dialect_name == "sqlite":
+        rows = connection.execute(
+            text(
+                "SELECT name, sql FROM sqlite_master "
+                "WHERE type = 'index' AND tbl_name = :table AND sql IS NOT NULL"
+            ),
+            {"table": table_name},
+        ).fetchall()
+        for name, sql in rows:
+            if name not in seen_names:
+                detail = _canonical_sql(sql) or "no SQL text"
+                uninspectable.append((name, f"skipped by reflection: {detail}"))
+    return signatures, uninspectable
+
+
+def _inspect_fail_closed(call, table_name: str, differences: list[str]):
+    """Run a reflection call and turn SAWarning into a schema difference."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SAWarning)
+        result = call()
+    for warning in caught:
+        if issubclass(warning.category, SAWarning):
+            message = _canonical_sql(str(warning.message)) or "reflection warning"
+            differences.append(
+                f"{table_name}: cannot verify schema reliably: {message}"
+            )
+    return result
+
+
+def _describe_index(signature) -> str:
+    name, columns, expressions, unique, options = signature
+    parts = [
+        f"{column} {direction} collate {collation}"
+        for column, direction, collation in columns
+    ]
+    parts.extend(
+        f"expression {expression} {direction}"
+        for expression, direction in expressions
+    )
+    option_text = f", options={dict(options)}" if options else ""
+    return f"{name} on [{', '.join(parts)}] (unique={unique}{option_text})"
+
+
 def schema_differences(engine: Engine) -> list[str]:
     """Compare the live database schema with ``Base.metadata``.
 
     Returns a sorted list of human-readable differences; an empty list means
     the schema matches the five model tables exactly. The Alembic version table
-    is ignored. Constraint and index names are compared for indexes; foreign
-    keys and unique rules are compared by shape so SQLite's reflection (which
-    may omit constraint names) is reliable.
+    is ignored. CHECK constraints, index columns, ordering, uniqueness,
+    direction, collation, predicates and dialect options are compared. Foreign
+    keys and unique constraints are compared by shape so SQLite's reflection
+    (which may omit constraint names) is reliable. Indexes or constraints that
+    cannot be inspected reliably are reported as differences (fail closed).
     """
     dialect = engine.dialect
     differences: list[str] = []
@@ -198,40 +372,38 @@ def schema_differences(engine: Engine) -> list[str]:
                 )
 
             expected_indexes = {
-                (
-                    index.name,
-                    tuple(column.name for column in index.columns),
-                    bool(index.unique),
-                )
-                for index in table.indexes
+                _expected_index_signature(index) for index in table.indexes
             }
-            actual_indexes = set()
-            for index in inspector.get_indexes(table_name):
-                column_names = tuple(index.get("column_names") or ())
-                if any(column is None for column in column_names):
-                    continue
-                actual_indexes.add(
-                    (index.get("name"), column_names, bool(index.get("unique")))
-                )
-            for name, columns, unique in sorted(expected_indexes - actual_indexes):
+            actual_index_list, uninspectable_indexes = _reflected_indexes(
+                connection, inspector, table_name, dialect.name
+            )
+            actual_indexes = set(actual_index_list)
+            for name, reason in sorted(
+                uninspectable_indexes, key=lambda item: (item[0] or "", item[1])
+            ):
+                label = f"index {name!r}" if name else "indexes"
+                differences.append(f"{table_name}: cannot verify {label}: {reason}")
+            for signature in sorted(expected_indexes - actual_indexes, key=repr):
                 differences.append(
-                    f"{table_name}: missing index {name} on {list(columns)} "
-                    f"(unique={unique})"
+                    f"{table_name}: missing index {_describe_index(signature)}"
                 )
-            for name, columns, unique in sorted(actual_indexes - expected_indexes):
+            for signature in sorted(actual_indexes - expected_indexes, key=repr):
                 differences.append(
-                    f"{table_name}: unexpected index {name} on {list(columns)} "
-                    f"(unique={unique})"
+                    f"{table_name}: unexpected index {_describe_index(signature)}"
                 )
 
             expected_unique = {
-                tuple(sorted(column.name for column in constraint.columns))
+                tuple(column.name for column in constraint.columns)
                 for constraint in table.constraints
                 if isinstance(constraint, UniqueConstraint)
             }
             actual_unique = {
-                tuple(sorted(constraint.get("column_names") or []))
-                for constraint in inspector.get_unique_constraints(table_name)
+                tuple(constraint.get("column_names") or [])
+                for constraint in _inspect_fail_closed(
+                    lambda: inspector.get_unique_constraints(table_name),
+                    table_name,
+                    differences,
+                )
             }
             for columns in sorted(expected_unique - actual_unique):
                 differences.append(
@@ -240,6 +412,37 @@ def schema_differences(engine: Engine) -> list[str]:
             for columns in sorted(actual_unique - expected_unique):
                 differences.append(
                     f"{table_name}: unexpected unique constraint on {list(columns)}"
+                )
+
+            expected_checks = {
+                (constraint.name, _canonical_sql(constraint.sqltext))
+                for constraint in table.constraints
+                if isinstance(constraint, CheckConstraint)
+            }
+            actual_checks = {
+                (
+                    constraint.get("name"),
+                    _canonical_sql(constraint.get("sqltext")),
+                )
+                for constraint in _inspect_fail_closed(
+                    lambda: inspector.get_check_constraints(table_name),
+                    table_name,
+                    differences,
+                )
+            }
+            for name, expression in sorted(
+                expected_checks - actual_checks, key=lambda item: (item[0] or "", item[1] or "")
+            ):
+                differences.append(
+                    f"{table_name}: missing check constraint {name or '<unnamed>'} "
+                    f"({expression})"
+                )
+            for name, expression in sorted(
+                actual_checks - expected_checks, key=lambda item: (item[0] or "", item[1] or "")
+            ):
+                differences.append(
+                    f"{table_name}: unexpected check constraint {name or '<unnamed>'} "
+                    f"({expression})"
                 )
 
             def foreign_key_shape(columns, referred_table, referred_columns, ondelete):
@@ -291,10 +494,11 @@ def schema_differences(engine: Engine) -> list[str]:
 
 def upgrade(revision: str = "head") -> int:
     """Apply migrations to an empty or already versioned database."""
-    print(f"Database: {redacted_db_url()}", file=sys.stderr)
-    config = _alembic_config()
-    engine = make_engine(db_url())
+    engine: Engine | None = None
     try:
+        print(f"Database: {redacted_db_url()}", file=sys.stderr)
+        config = _alembic_config()
+        engine = make_engine(db_url())
         with engine.connect() as connection:
             tables = set(inspect(connection).get_table_names())
         if _MANAGED_TABLE not in tables and _user_tables(tables):
@@ -314,15 +518,17 @@ def upgrade(revision: str = "head") -> int:
         print(f"Migration failed: {_redact_message(str(exc))}", file=sys.stderr)
         return 1
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
 
 def current() -> int:
     """Print the database's current revision (read-only)."""
-    print(f"Database: {redacted_db_url()}", file=sys.stderr)
-    config = _alembic_config()
-    engine = make_engine(db_url())
+    engine: Engine | None = None
     try:
+        print(f"Database: {redacted_db_url()}", file=sys.stderr)
+        config = _alembic_config()
+        engine = make_engine(db_url())
         with engine.connect() as connection:
             tables = set(inspect(connection).get_table_names())
             if _MANAGED_TABLE not in tables:
@@ -339,7 +545,8 @@ def current() -> int:
         print(f"Could not read current revision: {_redact_message(str(exc))}", file=sys.stderr)
         return 1
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
 
 def history() -> int:
@@ -355,10 +562,11 @@ def history() -> int:
 
 def check() -> int:
     """Fail unless the database is at head and its schema matches the models."""
-    print(f"Database: {redacted_db_url()}", file=sys.stderr)
-    config = _alembic_config()
-    engine = make_engine(db_url())
+    engine: Engine | None = None
     try:
+        print(f"Database: {redacted_db_url()}", file=sys.stderr)
+        config = _alembic_config()
+        engine = make_engine(db_url())
         with engine.connect() as connection:
             tables = set(inspect(connection).get_table_names())
             if _MANAGED_TABLE not in tables:
@@ -392,7 +600,8 @@ def check() -> int:
         print(f"Check failed: {_redact_message(str(exc))}", file=sys.stderr)
         return 1
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
 
 def stamp(revision: str) -> int:
@@ -402,9 +611,10 @@ def stamp(revision: str) -> int:
     refused. The database is not changed until verification passes, and stamp
     only writes the version table; existing rows are left untouched.
     """
-    print(f"Database: {redacted_db_url()}", file=sys.stderr)
-    config = _alembic_config()
+    engine: Engine | None = None
     try:
+        print(f"Database: {redacted_db_url()}", file=sys.stderr)
+        config = _alembic_config()
         script = ScriptDirectory.from_config(config)
         head = script.get_current_head()
         if revision == "head":
@@ -427,43 +637,43 @@ def stamp(revision: str) -> int:
             return 1
 
         engine = make_engine(db_url())
-        try:
-            with engine.connect() as connection:
-                tables = set(inspect(connection).get_table_names())
-                if _MANAGED_TABLE in tables:
-                    print(
-                        "Refusing to stamp: database already has an "
-                        f"{_MANAGED_TABLE} table. Use `upgrade` for a versioned database.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if not _user_tables(tables):
-                    print(
-                        "Refusing to stamp: database has no tables. "
-                        "Use `python -m app.migrate upgrade head` for a fresh database.",
-                        file=sys.stderr,
-                    )
-                    return 1
-
-            differences = schema_differences(engine)
-            if differences:
+        with engine.connect() as connection:
+            tables = set(inspect(connection).get_table_names())
+            if _MANAGED_TABLE in tables:
                 print(
-                    "Refusing to stamp: existing schema does not match the "
-                    "expected baseline:",
+                    "Refusing to stamp: database already has an "
+                    f"{_MANAGED_TABLE} table. Use `upgrade` for a versioned database.",
                     file=sys.stderr,
                 )
-                for difference in differences:
-                    print(f"  - {difference}", file=sys.stderr)
+                return 1
+            if not _user_tables(tables):
+                print(
+                    "Refusing to stamp: database has no tables. "
+                    "Use `python -m app.migrate upgrade head` for a fresh database.",
+                    file=sys.stderr,
+                )
                 return 1
 
-            alembic_command.stamp(config, resolved)
-            print(f"Verified existing schema and stamped it at {resolved}.")
-            return 0
-        finally:
-            engine.dispose()
+        differences = schema_differences(engine)
+        if differences:
+            print(
+                "Refusing to stamp: existing schema does not match the "
+                "expected baseline:",
+                file=sys.stderr,
+            )
+            for difference in differences:
+                print(f"  - {difference}", file=sys.stderr)
+            return 1
+
+        alembic_command.stamp(config, resolved)
+        print(f"Verified existing schema and stamped it at {resolved}.")
+        return 0
     except Exception as exc:  # noqa: BLE001
         print(f"Stamp failed: {_redact_message(str(exc))}", file=sys.stderr)
         return 1
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 
 def main(argv: list[str] | None = None) -> int:
