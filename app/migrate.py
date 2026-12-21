@@ -11,22 +11,27 @@ Commands::
     python -m app.migrate current              show the current revision
     python -m app.migrate history              list revisions
     python -m app.migrate check                verify revision and schema at head
-    python -m app.migrate stamp <revision>     mark a verified existing schema
+    python -m app.migrate adopt <revision>     verify and stamp an existing schema
+    python -m app.migrate stamp <revision>     alias for adopt (kept for compatibility)
 
 Safety rules:
 
 - A fresh empty database can run ``upgrade head``.
 - An existing database with no ``alembic_version`` table is never upgraded or
-  stamped automatically.
-- ``stamp`` first compares the live schema with the SQLAlchemy models and
-  refuses any mismatch: missing or extra tables, columns, type, nullability,
-  default, primary key, index (columns, order, direction, NULL ordering,
-  collation, uniqueness, predicates and dialect options), unique rule
-  (including dialect options) or foreign key (columns, referenced schema,
+  stamped automatically. ``upgrade`` refuses it unless the explicit
+  ``DATALENS_MIGRATE_ADOPT_REVISION`` setting names a revision; that setting
+  still runs the same complete verification before stamping.
+- ``adopt`` and ``stamp`` compare the live schema with the expected schema for
+  the named revision and refuse any mismatch: missing or extra tables, columns,
+  type, nullability, default, primary key, index (columns, order, direction,
+  NULL ordering, collation, uniqueness, predicates and dialect options), unique
+  rule (including dialect options) or foreign key (columns, referenced schema,
   table and columns, delete/update actions, match, deferrability and initial
-  ordering). Nothing is created, dropped or rewritten by ``stamp``.
-- ``stamp`` accepts only the current head revision, because the live schema is
-  compared with the models that describe that revision.
+  ordering). Nothing is created, dropped or rewritten by adoption.
+- A named revision can be adopted even when later revisions exist. The expected
+  schema is replayed from the migration scripts up to that revision, so adding
+  a later revision does not silently change the verification target. A
+  migration operation that cannot be replayed fails closed.
 - Migrations are never run automatically from API or Celery startup.
 - ``create_all`` in ``app.database`` is kept for existing test fixtures.
 """
@@ -34,8 +39,11 @@ Safety rules:
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import os
 import re
 import sys
+import uuid
 import warnings
 from pathlib import Path
 
@@ -43,7 +51,16 @@ from alembic import command as alembic_command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import CheckConstraint, Column, UniqueConstraint, inspect, text
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Index,
+    MetaData,
+    Table,
+    UniqueConstraint,
+    inspect,
+    text,
+)
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import SAWarning
 from sqlalchemy.schema import DefaultClause
@@ -56,6 +73,7 @@ from app.database import Base, db_url, make_engine, redacted_db_url
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _MANAGED_TABLE = "alembic_version"
 _IGNORED_TABLES = {_MANAGED_TABLE, "sqlite_sequence"}
+ADOPT_REVISION_ENV = "DATALENS_MIGRATE_ADOPT_REVISION"
 
 
 def _alembic_config() -> Config:
@@ -90,6 +108,174 @@ def _head_revision(config: Config) -> str | None:
 
 def _user_tables(table_names: set[str]) -> set[str]:
     return table_names - _IGNORED_TABLES
+
+
+class _SchemaReplayError(ValueError):
+    """A revision's expected schema cannot be replayed safely."""
+
+
+class _SchemaRecorder:
+    """Record migration operations into an expected SQLAlchemy MetaData.
+
+    Adoption verifies an existing database against the named revision, not
+    against whatever models exist later. Replaying the revision chain gives
+    that expected schema without a second hand-written copy. Unknown or
+    destructive operations fail closed: adoption refuses instead of accepting
+    a schema it cannot verify.
+    """
+
+    def __init__(self) -> None:
+        self.metadata = MetaData()
+
+    def _table(self, name: str) -> Table:
+        table = self.metadata.tables.get(name)
+        if table is None:
+            raise _SchemaReplayError(
+                f"cannot replay operation for missing table {name!r}"
+            )
+        return table
+
+    def create_table(self, name: str, *columns, **kwargs):
+        if name in self.metadata.tables:
+            raise _SchemaReplayError(f"cannot replay duplicate table {name!r}")
+        return Table(name, self.metadata, *columns, **kwargs)
+
+    def create_index(
+        self,
+        index_name: str,
+        table_name: str,
+        columns,
+        unique: bool = False,
+        **kwargs,
+    ):
+        table = self._table(table_name)
+        terms = []
+        for column in columns:
+            if isinstance(column, str):
+                if column not in table.c:
+                    raise _SchemaReplayError(
+                        f"cannot replay index {index_name!r} on missing column "
+                        f"{table_name}.{column}"
+                    )
+                terms.append(table.c[column])
+            else:
+                terms.append(column)
+        index = Index(index_name, *terms, unique=bool(unique), **kwargs)
+        if index.table is None:
+            table.append_constraint(index)
+        return index
+
+    def drop_table(self, name: str, **kwargs):
+        table = self._table(name)
+        self.metadata.remove(table)
+
+    def drop_index(self, index_name: str, table_name: str | None = None, **kwargs):
+        for table in list(self.metadata.tables.values()):
+            if table_name is not None and table.name != table_name:
+                continue
+            for index in list(table.indexes):
+                if index.name == index_name:
+                    table.indexes.discard(index)
+                    return
+        raise _SchemaReplayError(f"cannot replay drop of missing index {index_name!r}")
+
+    def add_column(self, table_name: str, column: Column, **kwargs):
+        self._table(table_name).append_column(column)
+
+    def __getattr__(self, name: str):
+        raise _SchemaReplayError(
+            f"operation op.{name}() cannot be replayed for adoption verification"
+        )
+
+
+def _resolve_revision(script: ScriptDirectory, revision: str) -> str | None:
+    if revision == "head":
+        return script.get_current_head()
+    try:
+        found = script.get_revision(revision)
+    except Exception:  # noqa: BLE001 - unknown revision
+        found = None
+    return found.revision if found is not None else None
+
+
+def _revision_chain(script: ScriptDirectory, resolved: str):
+    """Return the linear revision history from base through ``resolved``."""
+    chain = []
+    seen = set()
+    current = resolved
+    while current is not None:
+        if current in seen:
+            raise _SchemaReplayError(f"revision cycle at {current!r}")
+        seen.add(current)
+        revision = script.get_revision(current)
+        if revision is None:
+            raise _SchemaReplayError(f"missing revision {current!r}")
+        if isinstance(revision.down_revision, tuple):
+            raise _SchemaReplayError(
+                f"merge revision {current!r} cannot be verified safely"
+            )
+        if getattr(revision, "dependencies", None):
+            raise _SchemaReplayError(
+                f"revision {current!r} has dependencies that cannot be verified safely"
+            )
+        chain.append(revision)
+        current = revision.down_revision
+    chain.reverse()
+    return chain
+
+
+def _load_revision_module(revision):
+    path = Path(revision.path)
+    if not path.is_file():
+        raise _SchemaReplayError(
+            f"revision {revision.revision!r} script is missing"
+        )
+    module_name = f"_datalens_migration_{revision.revision}_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise _SchemaReplayError(
+            f"revision {revision.revision!r} script cannot be loaded"
+        )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _expected_metadata_for_revision(config: Config, resolved: str) -> MetaData:
+    """Build the expected schema at ``resolved`` by replaying its migrations."""
+    script = ScriptDirectory.from_config(config)
+    recorder = _SchemaRecorder()
+    for revision in _revision_chain(script, resolved):
+        module = _load_revision_module(revision)
+        upgrade_callable = getattr(module, "upgrade", None)
+        if not callable(upgrade_callable):
+            raise _SchemaReplayError(
+                f"revision {revision.revision!r} has no upgrade() function"
+            )
+        original_op = getattr(module, "op", None)
+        had_op = hasattr(module, "op")
+        module.op = recorder
+        try:
+            upgrade_callable()
+        except _SchemaReplayError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed with a clear cause
+            raise _SchemaReplayError(
+                f"replaying revision {revision.revision!r} failed: {exc}"
+            ) from exc
+        finally:
+            if had_op:
+                module.op = original_op
+            else:
+                try:
+                    del module.op
+                except AttributeError:
+                    pass
+    if not recorder.metadata.tables:
+        raise _SchemaReplayError(
+            f"revision {resolved!r} defines no tables to verify"
+        )
+    return recorder.metadata
 
 
 def _type_name(type_, dialect) -> str:
@@ -719,29 +905,31 @@ def _describe_unique_constraint(signature) -> str:
     return text
 
 
-def schema_differences(engine: Engine) -> list[str]:
-    """Compare the live database schema with ``Base.metadata``.
+def schema_differences(engine: Engine, metadata: MetaData | None = None) -> list[str]:
+    """Compare the live database schema with expected SQLAlchemy metadata.
 
-    Returns a sorted list of human-readable differences; an empty list means
-    the schema matches the five model tables exactly. The Alembic version table
-    is ignored. CHECK constraints, index columns, ordering, uniqueness,
-    direction, NULL ordering, collation, predicates and dialect options are
-    compared. PostgreSQL index collations are read from `pg_catalog`
-    (`indcollation`) and compared with each column's declared/default
-    collation. Foreign keys are compared by columns, referenced schema, table
-    and columns, delete/update actions, match, deferrability and initially.
-    Unique constraints include their dialect options. Indexes or constraints
-    that cannot be inspected reliably are reported as differences (fail
-    closed).
+    ``metadata`` defaults to ``Base.metadata``. Adoption passes the metadata
+    replayed for a named revision instead. Returns a sorted list of
+    human-readable differences; an empty list means the schema matches the
+    expected tables exactly. The Alembic version table is ignored. CHECK
+    constraints, index columns, ordering, uniqueness, direction, NULL
+    ordering, collation, predicates and dialect options are compared.
+    PostgreSQL index collations are read from `pg_catalog` (`indcollation`) and
+    compared with each column's declared/default collation. Foreign keys are
+    compared by columns, referenced schema, table and columns, delete/update
+    actions, match, deferrability and initially. Unique constraints include
+    their dialect options. Indexes or constraints that cannot be inspected
+    reliably are reported as differences (fail closed).
     """
     dialect = engine.dialect
     differences: list[str] = []
+    expected_metadata = metadata if metadata is not None else Base.metadata
 
     with engine.connect() as connection:
         inspector = inspect(connection)
         default_schema = getattr(inspector, "default_schema_name", None)
         actual_tables = set(inspector.get_table_names()) - _IGNORED_TABLES
-        expected_tables = dict(Base.metadata.tables)
+        expected_tables = dict(expected_metadata.tables)
 
         for name in sorted(set(expected_tables) - actual_tables):
             differences.append(f"missing table: {name}")
@@ -932,8 +1120,72 @@ def schema_differences(engine: Engine) -> list[str]:
     return sorted(differences)
 
 
+def _verified_adopt(config: Config, revision: str, action: str, engine: Engine) -> int:
+    """Verify an existing unversioned schema against ``revision``, then stamp."""
+    script = ScriptDirectory.from_config(config)
+    resolved = _resolve_revision(script, revision)
+    if resolved is None:
+        print(f"Refusing to {action}: unknown revision {revision!r}.", file=sys.stderr)
+        return 1
+
+    with engine.connect() as connection:
+        tables = set(inspect(connection).get_table_names())
+    if _MANAGED_TABLE in tables:
+        print(
+            f"Refusing to {action}: database already has an "
+            f"{_MANAGED_TABLE} table. Use `upgrade` for a versioned database.",
+            file=sys.stderr,
+        )
+        return 1
+    if not _user_tables(tables):
+        print(
+            f"Refusing to {action}: database has no tables. "
+            "Use `python -m app.migrate upgrade head` for a fresh database.",
+            file=sys.stderr,
+        )
+        return 1
+
+    expected_metadata = _expected_metadata_for_revision(config, resolved)
+    differences = schema_differences(engine, expected_metadata)
+    if differences:
+        print(
+            f"Refusing to {action}: existing schema does not match "
+            f"revision {resolved}:",
+            file=sys.stderr,
+        )
+        for difference in differences:
+            print(f"  - {difference}", file=sys.stderr)
+        return 1
+
+    alembic_command.stamp(config, resolved)
+    print(f"Verified existing schema and stamped it at {resolved}.")
+    return 0
+
+
+def _adopt_command(revision: str, action: str) -> int:
+    engine: Engine | None = None
+    label = "Adoption" if action == "adopt" else "Stamp"
+    try:
+        print(f"Database: {redacted_db_url()}", file=sys.stderr)
+        config = _alembic_config()
+        engine = make_engine(db_url())
+        return _verified_adopt(config, revision, action, engine)
+    except Exception as exc:  # noqa: BLE001 - CLI must print and return non-zero
+        print(f"{label} failed: {_redact_message(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
 def upgrade(revision: str = "head") -> int:
-    """Apply migrations to an empty or already versioned database."""
+    """Apply migrations to an empty or already versioned database.
+
+    An existing database without ``alembic_version`` is refused unless
+    ``DATALENS_MIGRATE_ADOPT_REVISION`` names a revision. That opt-in setting
+    still verifies the complete schema against the named revision before any
+    stamp is written.
+    """
     engine: Engine | None = None
     try:
         print(f"Database: {redacted_db_url()}", file=sys.stderr)
@@ -942,13 +1194,25 @@ def upgrade(revision: str = "head") -> int:
         with engine.connect() as connection:
             tables = set(inspect(connection).get_table_names())
         if _MANAGED_TABLE not in tables and _user_tables(tables):
+            adopt_revision = os.environ.get(ADOPT_REVISION_ENV, "").strip()
+            if not adopt_revision:
+                print(
+                    "Refusing to upgrade an existing database that has no Alembic "
+                    "version table. Back it up, verify its schema, then either run "
+                    "`python -m app.migrate adopt 0001_baseline` explicitly, or set "
+                    f"{ADOPT_REVISION_ENV}=0001_baseline for this start only. "
+                    "Adoption verifies the complete schema first and refuses drift.",
+                    file=sys.stderr,
+                )
+                return 1
             print(
-                "Refusing to upgrade an existing database that has no Alembic "
-                "version table. Verify its schema first, then run "
-                "`python -m app.migrate stamp 0001_baseline` explicitly.",
+                "Existing unversioned database: verifying adoption at "
+                f"{adopt_revision} before upgrade.",
                 file=sys.stderr,
             )
-            return 1
+            status = _verified_adopt(config, adopt_revision, "adopt", engine)
+            if status != 0:
+                return status
         alembic_command.upgrade(config, revision)
         with engine.connect() as connection:
             current = MigrationContext.configure(connection).get_current_revision()
@@ -1044,76 +1308,19 @@ def check() -> int:
             engine.dispose()
 
 
-def stamp(revision: str) -> int:
-    """Verify an existing unversioned schema and stamp it at head.
+def adopt(revision: str) -> int:
+    """Verify an existing unversioned schema against ``revision`` and stamp it.
 
-    The live schema must match the SQLAlchemy models exactly. Any mismatch is
-    refused. The database is not changed until verification passes, and stamp
-    only writes the version table; existing rows are left untouched.
+    The expected schema is replayed from the migration chain up to the named
+    revision. Any mismatch is refused and nothing is written. Existing rows and
+    objects are left untouched.
     """
-    engine: Engine | None = None
-    try:
-        print(f"Database: {redacted_db_url()}", file=sys.stderr)
-        config = _alembic_config()
-        script = ScriptDirectory.from_config(config)
-        head = script.get_current_head()
-        if revision == "head":
-            resolved = head
-        else:
-            try:
-                found = script.get_revision(revision)
-            except Exception:  # noqa: BLE001 - unknown revision
-                found = None
-            resolved = found.revision if found is not None else None
-        if resolved is None:
-            print(f"Refusing to stamp: unknown revision {revision!r}.", file=sys.stderr)
-            return 1
-        if resolved != head:
-            print(
-                "Refusing to stamp: verification compares the live schema with the "
-                f"current models, so only head ({head}) can be stamped.",
-                file=sys.stderr,
-            )
-            return 1
+    return _adopt_command(revision, "adopt")
 
-        engine = make_engine(db_url())
-        with engine.connect() as connection:
-            tables = set(inspect(connection).get_table_names())
-            if _MANAGED_TABLE in tables:
-                print(
-                    "Refusing to stamp: database already has an "
-                    f"{_MANAGED_TABLE} table. Use `upgrade` for a versioned database.",
-                    file=sys.stderr,
-                )
-                return 1
-            if not _user_tables(tables):
-                print(
-                    "Refusing to stamp: database has no tables. "
-                    "Use `python -m app.migrate upgrade head` for a fresh database.",
-                    file=sys.stderr,
-                )
-                return 1
 
-        differences = schema_differences(engine)
-        if differences:
-            print(
-                "Refusing to stamp: existing schema does not match the "
-                "expected baseline:",
-                file=sys.stderr,
-            )
-            for difference in differences:
-                print(f"  - {difference}", file=sys.stderr)
-            return 1
-
-        alembic_command.stamp(config, resolved)
-        print(f"Verified existing schema and stamped it at {resolved}.")
-        return 0
-    except Exception as exc:  # noqa: BLE001
-        print(f"Stamp failed: {_redact_message(str(exc))}", file=sys.stderr)
-        return 1
-    finally:
-        if engine is not None:
-            engine.dispose()
+def stamp(revision: str) -> int:
+    """Compatibility alias for :func:`adopt`."""
+    return _adopt_command(revision, "stamp")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1127,8 +1334,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("history", help="List migration revisions.")
     sub.add_parser("check", help="Verify the database is at head and matches the models.")
 
+    p_adopt = sub.add_parser(
+        "adopt",
+        help="Verify an existing unversioned schema against a named revision, then stamp it.",
+    )
+    p_adopt.add_argument("revision")
+
     p_stamp = sub.add_parser(
-        "stamp", help="Verify an existing unversioned schema, then mark it at a revision."
+        "stamp", help="Compatibility alias for adopt: verify, then stamp a named revision."
     )
     p_stamp.add_argument("revision")
 
@@ -1141,6 +1354,8 @@ def main(argv: list[str] | None = None) -> int:
         return history()
     if args.command == "check":
         return check()
+    if args.command == "adopt":
+        return adopt(args.revision)
     if args.command == "stamp":
         return stamp(args.revision)
     parser.print_help()

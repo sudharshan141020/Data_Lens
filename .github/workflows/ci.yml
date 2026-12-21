@@ -103,7 +103,7 @@ jobs:
               "PostgreSQL JUnit results: "
               f"tests={tests} failures={failures} errors={errors} skipped={skipped}"
           )
-          if tests < 10 or failures or errors or skipped:
+          if tests < 16 or failures or errors or skipped:
               raise SystemExit("PostgreSQL migration test inventory check failed")
           PY
       - uses: actions/upload-artifact@v4
