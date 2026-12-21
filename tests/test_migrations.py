@@ -2,7 +2,9 @@
 
 These tests exercise the real Alembic upgrade path (not ``create_all``) and
 cover the protection rules for unversioned existing databases. The production
-target is PostgreSQL; PostgreSQL is NOT verified by this suite.
+target is PostgreSQL; PostgreSQL is NOT verified by this suite. The focused
+PostgreSQL-shaped reflection tests at the bottom check reflection behavior
+without a live PostgreSQL server.
 """
 
 from __future__ import annotations
@@ -13,14 +15,27 @@ import re
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
 from alembic import command as alembic_command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Column, Index, MetaData, String, Table, event, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import (
+    Column,
+    ForeignKey,
+    Index,
+    MetaData,
+    String,
+    Table,
+    UniqueConstraint,
+    event,
+    inspect,
+    text,
+)
+from sqlalchemy.dialects.postgresql.base import PGDialect
+from sqlalchemy.exc import IntegrityError, SAWarning
 
 from app import migrate
 from app.database import Base, create_all, make_engine, reset_engine
@@ -946,10 +961,12 @@ def test_postgresql_index_options_are_part_of_the_index_signature():
         postgresql_include=["id"],
     )
 
-    signature = migrate._expected_index_signature(index)
+    signature = migrate._expected_index_signature(
+        index, "postgresql", {"id": "none", "email": "default"}
+    )
     options = dict(signature[4])
     assert options["postgresql_where"] == "id is not null"
-    assert options["postgresql_using"] == "btree"
+    assert "postgresql_using" not in options
     assert options["postgresql_include"] == ("id",)
 
     changed = migrate._option_map(
@@ -1099,3 +1116,784 @@ def test_baseline_downgrade_drops_all_model_tables(sqlite_url):
         assert count == 0
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL-shaped reflection hardening (no live PostgreSQL server needed)
+# ---------------------------------------------------------------------------
+
+
+def test_postgresql_index_direction_and_null_ordering_use_reflection():
+    metadata = MetaData()
+    table = Table("items", metadata, Column("email", String(254)))
+    asc_index = Index("ix_asc", table.c.email)
+    desc_index = Index("ix_desc", table.c.email.desc())
+    desc_last_index = Index("ix_desc_last", table.c.email.desc().nulls_last())
+    asc_first_index = Index("ix_asc_first", table.c.email.asc().nulls_first())
+    column_collations = {"email": "default"}
+
+    expected_asc = migrate._expected_index_signature(
+        asc_index, "postgresql", column_collations
+    )
+    expected_desc = migrate._expected_index_signature(
+        desc_index, "postgresql", column_collations
+    )
+    expected_desc_last = migrate._expected_index_signature(
+        desc_last_index, "postgresql", column_collations
+    )
+    expected_asc_first = migrate._expected_index_signature(
+        asc_first_index, "postgresql", column_collations
+    )
+    assert expected_asc[1][0] == ("email", "asc", "nulls_last", "default")
+    assert expected_desc[1][0] == ("email", "desc", "nulls_first", "default")
+    assert expected_desc_last[1][0] == ("email", "desc", "nulls_last", "default")
+    assert expected_asc_first[1][0] == ("email", "asc", "nulls_first", "default")
+
+    def reflected(name, sorting=None):
+        data = {
+            "name": name,
+            "column_names": ["email"],
+            "unique": False,
+            "dialect_options": {"postgresql_include": []},
+        }
+        if sorting is not None:
+            data["column_sorting"] = sorting
+        signature, reason = migrate._index_signature_from_reflection(
+            data,
+            "postgresql",
+            index_collations={name: ("default",)},
+        )
+        assert reason is None
+        return signature
+
+    asc_reflected = reflected("ix_asc")
+    desc_reflected = reflected("ix_desc", {"email": ("desc",)})
+    desc_last_reflected = reflected(
+        "ix_desc_last", {"email": ("desc", "nulls_last")}
+    )
+    asc_first_reflected = reflected("ix_asc_first", {"email": ("nulls_first",)})
+
+    assert asc_reflected == expected_asc
+    assert desc_reflected == expected_desc
+    assert desc_last_reflected == expected_desc_last
+    assert asc_first_reflected == expected_asc_first
+    assert desc_reflected != expected_asc
+    assert desc_last_reflected != expected_desc
+    assert asc_first_reflected != expected_asc
+
+    bad_data = {
+        "name": "ix_asc",
+        "column_names": ["email"],
+        "column_sorting": {"email": ("desc", "asc")},
+        "unique": False,
+    }
+    signature, reason = migrate._index_signature_from_reflection(
+        bad_data,
+        "postgresql",
+        index_collations={"ix_asc": ("default",)},
+    )
+    assert signature is None
+    assert "conflicting sort directions" in reason
+
+
+def test_postgresql_index_collation_compares_with_column_collation():
+    metadata = MetaData()
+    table = Table(
+        "items",
+        metadata,
+        Column("default_col", String(10)),
+        Column("declared_col", String(10, collation="C")),
+    )
+    default_index = Index("ix_default", table.c.default_col)
+    declared_index = Index("ix_declared", table.c.declared_col)
+    column_collations = {"default_col": "default", "declared_col": "c"}
+
+    expected_default = migrate._expected_index_signature(
+        default_index, "postgresql", column_collations
+    )
+    expected_declared = migrate._expected_index_signature(
+        declared_index, "postgresql", column_collations
+    )
+    assert expected_default[1][0] == ("default_col", "asc", "nulls_last", "default")
+    assert expected_declared[1][0] == ("declared_col", "asc", "nulls_last", "c")
+
+    def reflected(name, column, collation):
+        signature, reason = migrate._index_signature_from_reflection(
+            {
+                "name": name,
+                "column_names": [column],
+                "unique": False,
+                "dialect_options": {"postgresql_include": []},
+            },
+            "postgresql",
+            index_collations={name: (collation,)},
+        )
+        assert reason is None
+        return signature
+
+    assert reflected("ix_default", "default_col", "default") == expected_default
+    assert reflected("ix_default", "default_col", "c") != expected_default
+    assert reflected("ix_declared", "declared_col", "c") == expected_declared
+    assert reflected("ix_declared", "declared_col", "default") != expected_declared
+
+    class _CatalogConnection:
+        def __init__(self, column_rows, index_rows):
+            self.column_rows = column_rows
+            self.index_rows = index_rows
+            self.statements = []
+
+        def execute(self, statement, params):
+            sql = str(statement)
+            self.statements.append(sql)
+            if "indcollation" in sql:
+                return _FakeResult(self.index_rows)
+            return _FakeResult(self.column_rows)
+
+    connection = _CatalogConnection(
+        [
+            ("email", 100, "default", "pg_catalog"),
+            ("expires_at", 0, None, None),
+        ],
+        [
+            ("ix_items_email", 1, 100, "default", "pg_catalog"),
+            ("ix_items_expires_at", 1, 0, None, None),
+        ],
+    )
+    column_labels, index_labels = migrate._postgresql_catalog_collations(
+        connection, "items"
+    )
+    assert any("indcollation" in sql for sql in connection.statements)
+    assert column_labels == {"email": "default", "expires_at": "none"}
+    assert index_labels == {
+        "ix_items_email": ("default",),
+        "ix_items_expires_at": ("none",),
+    }
+    assert migrate._collation_label(950, "C", "my_schema") == "my_schema.c"
+
+    broken = _CatalogConnection(
+        [("email", 100, "default", "pg_catalog")],
+        [("ix_items_email", 1, 999, None, None)],
+    )
+    with pytest.raises(ValueError, match="could not be resolved"):
+        migrate._postgresql_catalog_collations(broken, "items")
+
+
+def test_postgresql_expression_index_reflection_fails_closed():
+    signature, reason = migrate._index_signature_from_reflection(
+        {
+            "name": "ix_items_lower_email",
+            "column_names": [None],
+            "expressions": ["lower(email)"],
+            "unique": False,
+        },
+        "postgresql",
+        index_collations={"ix_items_lower_email": ("default",)},
+    )
+    assert signature is None
+    assert "expressions cannot be verified" in reason
+
+    signature, reason = migrate._index_signature_from_reflection(
+        {
+            "name": "ix_items_email",
+            "column_names": ["email"],
+            "unique": False,
+        },
+        "postgresql",
+        index_collations={},
+    )
+    assert signature is None
+    assert "collation could not be inspected" in reason
+
+
+def test_dialect_option_normalization_is_recursive_and_normalizes_pg_defaults():
+    left = migrate._option_map(
+        {
+            "postgresql_with": {
+                "fillfactor": "70",
+                "autovacuum_enabled": "false",
+            },
+            "postgresql_ops": {"email": "text_pattern_ops"},
+        }
+    )
+    right = migrate._option_map(
+        {
+            "postgresql_ops": {"email": "TEXT_PATTERN_OPS"},
+            "postgresql_with": {
+                "autovacuum_enabled": "false",
+                "fillfactor": 70,
+            },
+        }
+    )
+    assert left == right
+    assert dict(left)["postgresql_with"] == (
+        ("autovacuum_enabled", "false"),
+        ("fillfactor", "70"),
+    )
+    assert dict(left)["postgresql_ops"] == (("email", "text_pattern_ops"),)
+
+    nested_left = migrate._canonical_option(
+        {"b": {"y": 2, "x": "1"}, "a": [{"q": 1, "p": 2}]}
+    )
+    nested_right = migrate._canonical_option(
+        {"a": [{"p": "2", "q": "1"}], "b": {"x": 1, "y": "2"}}
+    )
+    assert nested_left == nested_right
+
+    defaults = migrate._option_map(
+        {
+            "postgresql_using": "BTREE",
+            "postgresql_include": [],
+            "postgresql_nulls_not_distinct": False,
+            "postgresql_with": {},
+        }
+    )
+    assert defaults == ()
+
+    meaningful = dict(
+        migrate._option_map(
+            {
+                "postgresql_using": "gin",
+                "postgresql_include": ["id"],
+                "postgresql_nulls_not_distinct": True,
+                "postgresql_where": text("email IS NOT NULL"),
+                "postgresql_ops": {"email": "text_pattern_ops"},
+                "postgresql_with": {"fillfactor": "70"},
+                "postgresql_tablespace": "fastspace",
+                "postgresql_invalid": True,
+            }
+        )
+    )
+    assert meaningful["postgresql_using"] == "gin"
+    assert meaningful["postgresql_include"] == ("id",)
+    assert meaningful["postgresql_nulls_not_distinct"] is True
+    assert meaningful["postgresql_where"] == "email is not null"
+    assert meaningful["postgresql_ops"] == (("email", "text_pattern_ops"),)
+    assert meaningful["postgresql_with"] == (("fillfactor", "70"),)
+    assert meaningful["postgresql_tablespace"] == "fastspace"
+    assert meaningful["postgresql_invalid"] is True
+
+
+def test_postgresql_unique_constraint_options_and_backing_index():
+    metadata = MetaData()
+    table = Table(
+        "items",
+        metadata,
+        Column("id", String(36), primary_key=True),
+        Column("email", String(254)),
+        Column("extra", String(36)),
+    )
+    constraint = UniqueConstraint(
+        table.c.email,
+        name="uq_items_email",
+        postgresql_include=["extra"],
+        postgresql_nulls_not_distinct=True,
+    )
+    expected = migrate._expected_unique_signature(constraint)
+    reflected = {
+        "name": "uq_items_email",
+        "column_names": ["email"],
+        "dialect_options": {
+            "postgresql_include": ["extra"],
+            "postgresql_nulls_not_distinct": True,
+        },
+    }
+    assert migrate._actual_unique_signature(reflected) == expected
+
+    changed_nulls = {
+        **reflected,
+        "dialect_options": {
+            "postgresql_include": ["extra"],
+            "postgresql_nulls_not_distinct": False,
+        },
+    }
+    changed_include = {
+        **reflected,
+        "dialect_options": {
+            "postgresql_include": ["id"],
+            "postgresql_nulls_not_distinct": True,
+        },
+    }
+    assert migrate._actual_unique_signature(changed_nulls) != expected
+    assert migrate._actual_unique_signature(changed_include) != expected
+
+    simple_metadata = MetaData()
+    simple_table = Table(
+        "simple_items",
+        simple_metadata,
+        Column("id", String(36), primary_key=True),
+        Column("email", String(254)),
+    )
+    simple = UniqueConstraint(simple_table.c.email, name="uq_simple_email")
+    expected_simple = migrate._expected_unique_signature(simple)
+    actual_simple = migrate._actual_unique_signature(
+        {
+            "name": "uq_simple_email",
+            "column_names": ["email"],
+            "dialect_options": {
+                "postgresql_include": [],
+                "postgresql_nulls_not_distinct": False,
+            },
+        }
+    )
+    assert actual_simple == expected_simple
+    assert expected_simple[1] == ()
+
+    class _BackingIndexInspector:
+        def get_indexes(self, table_name):
+            return [
+                {
+                    "name": "uq_items_email",
+                    "column_names": ["email"],
+                    "unique": True,
+                    "duplicates_constraint": "uq_items_email",
+                    "dialect_options": {
+                        "postgresql_include": ["extra"],
+                        "postgresql_nulls_not_distinct": True,
+                    },
+                },
+                {
+                    "name": "ix_items_extra",
+                    "column_names": ["extra"],
+                    "unique": False,
+                    "dialect_options": {"postgresql_include": []},
+                },
+            ]
+
+    signatures, uninspectable = migrate._reflected_indexes(
+        None,
+        _BackingIndexInspector(),
+        "items",
+        "postgresql",
+        index_collations={"ix_items_extra": ("default",)},
+    )
+    assert [signature[0] for signature in signatures] == ["ix_items_extra"]
+    assert uninspectable == []
+
+
+def test_foreign_key_options_schema_normalization_and_reflection_warnings():
+    metadata = MetaData()
+    Table("parent", metadata, Column("id", String(36), primary_key=True))
+    child = Table(
+        "child",
+        metadata,
+        Column("id", String(36), primary_key=True),
+        Column(
+            "parent_id",
+            String(36),
+            ForeignKey(
+                "parent.id",
+                ondelete="cascade",
+                onupdate="restrict",
+                match="FULL",
+                deferrable=True,
+                initially="DEFERRED",
+            ),
+        ),
+    )
+    fk = next(iter(child.foreign_keys))
+    expected = migrate._expected_foreign_key_shape(fk, "public")
+    base_reflected = {
+        "constrained_columns": ["parent_id"],
+        "referred_schema": "public",
+        "referred_table": "parent",
+        "referred_columns": ["id"],
+        "options": {
+            "ondelete": "CASCADE",
+            "onupdate": "RESTRICT",
+            "match": "FULL",
+            "deferrable": True,
+            "initially": "DEFERRED",
+        },
+    }
+    assert migrate._actual_foreign_key_shape(base_reflected, "public") == expected
+    assert (
+        migrate._actual_foreign_key_shape(
+            {**base_reflected, "referred_schema": None}, "public"
+        )
+        == expected
+    )
+    assert (
+        migrate._actual_foreign_key_shape(
+            {**base_reflected, "referred_schema": "other"}, "public"
+        )
+        != expected
+    )
+    for field, value in [
+        ("ondelete", "SET NULL"),
+        ("onupdate", "CASCADE"),
+        ("match", "SIMPLE"),
+        ("deferrable", False),
+        ("initially", "IMMEDIATE"),
+    ]:
+        options = dict(base_reflected["options"])
+        options[field] = value
+        assert (
+            migrate._actual_foreign_key_shape(
+                {**base_reflected, "options": options}, "public"
+            )
+            != expected
+        ), field
+
+    with pytest.raises(ValueError, match="not inspected"):
+        migrate._actual_foreign_key_shape(
+            {
+                **base_reflected,
+                "options": {"ondelete": "cascade", "unexpected_option": "x"},
+            },
+            "public",
+        )
+    with pytest.raises(ValueError, match="not reflected"):
+        migrate._actual_foreign_key_shape({"referred_table": "parent"}, "public")
+
+    class _WarningInspector:
+        def get_foreign_keys(self, table_name):
+            warnings.warn("foreign key reflection incomplete", SAWarning)
+            return []
+
+    differences = []
+    assert (
+        migrate._inspect_fail_closed(
+            lambda: _WarningInspector().get_foreign_keys("child"),
+            "child",
+            differences,
+        )
+        == []
+    )
+    assert any(
+        "child: cannot verify schema reliably: foreign key reflection incomplete"
+        in difference
+        for difference in differences
+    )
+
+    schema_metadata = MetaData()
+    schemed_parent = Table(
+        "parent",
+        schema_metadata,
+        Column("id", String(36), primary_key=True),
+        schema="public",
+    )
+    schemed_child = Table(
+        "schemed_child",
+        schema_metadata,
+        Column("id", String(36), primary_key=True),
+        Column("parent_id", String(36), ForeignKey("public.parent.id")),
+    )
+    schemed_fk = next(iter(schemed_child.foreign_keys))
+    assert migrate._expected_foreign_key_shape(schemed_fk, "public")[3] is None
+    assert schemed_parent.name == "parent"
+
+
+class _FakeResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakePGConnection:
+    def __init__(self, inspector):
+        self.inspector = inspector
+        self.statements = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        self.statements.append(sql)
+        table = (params or {}).get("table_name")
+        if "indcollation" in sql:
+            return _FakeResult(self.inspector.catalog_index_rows.get(table, []))
+        return _FakeResult(self.inspector.catalog_column_rows.get(table, []))
+
+
+class _FakePGEngine:
+    def __init__(self, inspector):
+        self.inspector = inspector
+        self.dialect = PGDialect()
+
+    def connect(self):
+        return _FakePGConnection(self.inspector)
+
+
+class _FakePGInspector:
+    default_schema_name = "public"
+
+    def __init__(self):
+        self.dialect = PGDialect()
+        self.tables = set(Base.metadata.tables)
+        self.columns = {}
+        self.pk = {}
+        self.indexes = {}
+        self.unique = {}
+        self.checks = {}
+        self.foreign_keys = {}
+        self.catalog_column_rows = {}
+        self.catalog_index_rows = {}
+        self.fk_warning = False
+        for table_name, table in Base.metadata.tables.items():
+            self._build_table(table_name, table)
+
+    def _collation_for(self, column):
+        if isinstance(column.type, String):
+            return (100, "default", "pg_catalog")
+        return (0, None, None)
+
+    def _build_table(self, table_name, table):
+        columns = []
+        column_rows = []
+        columns_by_name = {column.name: column for column in table.columns}
+        for column in table.columns:
+            default = (
+                migrate._default_to_text(column.server_default, self.dialect)
+                if column.server_default is not None
+                else None
+            )
+            if (
+                isinstance(default, str)
+                and default.startswith("'")
+                and default.endswith("'")
+            ):
+                default = default + "::character varying"
+            columns.append(
+                {
+                    "name": column.name,
+                    "type": column.type,
+                    "nullable": bool(column.nullable),
+                    "default": default,
+                }
+            )
+            oid, collname, namespace = self._collation_for(column)
+            column_rows.append((column.name, oid, collname, namespace))
+        self.columns[table_name] = columns
+        self.catalog_column_rows[table_name] = column_rows
+        self.pk[table_name] = {
+            "constrained_columns": [
+                column.name for column in table.primary_key.columns
+            ]
+        }
+
+        indexes = []
+        index_rows = []
+        for index in table.indexes:
+            names = []
+            sorting = {}
+            for expression in index.expressions:
+                (
+                    element,
+                    direction,
+                    nulls,
+                    is_column,
+                ) = migrate._expected_expression_parts(expression, "postgresql")
+                assert is_column
+                names.append(element.name)
+                if direction == "desc":
+                    tokens = ["desc"]
+                    if nulls != "nulls_first":
+                        tokens.append(nulls)
+                    sorting[element.name] = tuple(tokens)
+                elif nulls != "nulls_last":
+                    sorting[element.name] = (nulls,)
+            entry = {
+                "name": index.name,
+                "column_names": names,
+                "unique": bool(index.unique),
+                "dialect_options": {"postgresql_include": []},
+            }
+            if sorting:
+                entry["column_sorting"] = sorting
+            indexes.append(entry)
+            for ordinal, name in enumerate(names, 1):
+                oid, collname, namespace = self._collation_for(columns_by_name[name])
+                index_rows.append((index.name, ordinal, oid, collname, namespace))
+        self.indexes[table_name] = indexes
+        self.catalog_index_rows[table_name] = index_rows
+
+        uniques = []
+        for constraint in table.constraints:
+            if isinstance(constraint, UniqueConstraint):
+                options = {
+                    "postgresql_include": [],
+                    "postgresql_nulls_not_distinct": False,
+                }
+                options.update(dict(getattr(constraint, "dialect_kwargs", {}) or {}))
+                uniques.append(
+                    {
+                        "name": constraint.name,
+                        "column_names": [
+                            column.name for column in constraint.columns
+                        ],
+                        "dialect_options": options,
+                    }
+                )
+        self.unique[table_name] = uniques
+        self.checks[table_name] = []
+
+        fks = []
+        for fk in table.foreign_keys:
+            options = {}
+            if fk.ondelete:
+                options["ondelete"] = fk.ondelete
+            if fk.onupdate:
+                options["onupdate"] = fk.onupdate
+            if fk.match:
+                options["match"] = fk.match
+            if fk.deferrable:
+                options["deferrable"] = True
+            if fk.initially:
+                options["initially"] = fk.initially
+            fks.append(
+                {
+                    "name": fk.constraint.name,
+                    "constrained_columns": [fk.parent.name],
+                    "referred_schema": "public",
+                    "referred_table": fk.column.table.name,
+                    "referred_columns": [fk.column.name],
+                    "options": options,
+                }
+            )
+        self.foreign_keys[table_name] = fks
+
+    def get_table_names(self, *args, **kwargs):
+        return sorted(self.tables)
+
+    def get_columns(self, table_name, *args, **kwargs):
+        return list(self.columns[table_name])
+
+    def get_pk_constraint(self, table_name, *args, **kwargs):
+        return dict(self.pk[table_name])
+
+    def get_indexes(self, table_name, *args, **kwargs):
+        return [dict(item) for item in self.indexes[table_name]]
+
+    def get_unique_constraints(self, table_name, *args, **kwargs):
+        return [dict(item) for item in self.unique[table_name]]
+
+    def get_check_constraints(self, table_name, *args, **kwargs):
+        return list(self.checks[table_name])
+
+    def get_foreign_keys(self, table_name, *args, **kwargs):
+        if self.fk_warning:
+            warnings.warn("foreign key reflection incomplete", SAWarning)
+        return [dict(item) for item in self.foreign_keys[table_name]]
+
+
+def test_postgresql_schema_reflection_baseline_matches(monkeypatch):
+    inspector = _FakePGInspector()
+    monkeypatch.setattr(migrate, "inspect", lambda connection: inspector)
+    assert migrate.schema_differences(_FakePGEngine(inspector)) == []
+
+    inspector = _FakePGInspector()
+    inspector.unique["users"].append(
+        {
+            "name": "uq_users_email_temp",
+            "column_names": ["email"],
+            "dialect_options": {
+                "postgresql_include": [],
+                "postgresql_nulls_not_distinct": True,
+            },
+        }
+    )
+    inspector.indexes["users"].append(
+        {
+            "name": "uq_users_email_temp",
+            "column_names": ["email"],
+            "unique": True,
+            "duplicates_constraint": "uq_users_email_temp",
+            "dialect_options": {
+                "postgresql_include": [],
+                "postgresql_nulls_not_distinct": True,
+            },
+        }
+    )
+    differences = migrate.schema_differences(_FakePGEngine(inspector))
+    assert (
+        "users: unexpected unique constraint on ['email'] "
+        "with options={'postgresql_nulls_not_distinct': True}"
+    ) in differences
+    assert not any(
+        "unexpected index uq_users_email_temp" in difference
+        for difference in differences
+    )
+
+
+def test_postgresql_changed_index_direction_and_collation_are_rejected(monkeypatch):
+    inspector = _FakePGInspector()
+    monkeypatch.setattr(migrate, "inspect", lambda connection: inspector)
+    engine = _FakePGEngine(inspector)
+    index = next(
+        item for item in inspector.indexes["users"] if item["name"] == "ix_users_email"
+    )
+    index["column_sorting"] = {"email": ("desc",)}
+    differences = migrate.schema_differences(engine)
+    assert (
+        "users: missing index ix_users_email on "
+        "[email asc nulls_last collate default] (unique=True)"
+    ) in differences
+    assert (
+        "users: unexpected index ix_users_email on "
+        "[email desc nulls_first collate default] (unique=True)"
+    ) in differences
+
+    inspector = _FakePGInspector()
+    inspector.catalog_index_rows["users"] = [
+        (name, ordinal, 950, "C", "pg_catalog")
+        for name, ordinal, *_rest in inspector.catalog_index_rows["users"]
+    ]
+    differences = migrate.schema_differences(_FakePGEngine(inspector))
+    assert any(
+        "users: unexpected index ix_users_email" in difference
+        and "collate c" in difference
+        for difference in differences
+    )
+
+    inspector = _FakePGInspector()
+    inspector.catalog_index_rows["users"] = [
+        ("ix_users_email", 1, 999, None, None)
+    ]
+    differences = migrate.schema_differences(_FakePGEngine(inspector))
+    assert any(
+        "users: cannot verify indexes reliably: "
+        "PostgreSQL index catalog metadata could not be read:" in difference
+        for difference in differences
+    )
+
+
+def test_postgresql_changed_foreign_key_and_reflection_warning_are_rejected(
+    monkeypatch,
+):
+    inspector = _FakePGInspector()
+    monkeypatch.setattr(migrate, "inspect", lambda connection: inspector)
+    engine = _FakePGEngine(inspector)
+    inspector.foreign_keys["datasets"][0]["options"]["onupdate"] = "cascade"
+    differences = migrate.schema_differences(engine)
+    assert (
+        "datasets: missing foreign key ['owner_id'] -> users['id'] "
+        "(ondelete=cascade)"
+    ) in differences
+    assert (
+        "datasets: unexpected foreign key ['owner_id'] -> users['id'] "
+        "(ondelete=cascade, onupdate=cascade)"
+    ) in differences
+
+    inspector = _FakePGInspector()
+    inspector.foreign_keys["datasets"][0]["referred_schema"] = "other"
+    differences = migrate.schema_differences(_FakePGEngine(inspector))
+    assert any(
+        "datasets: unexpected foreign key ['owner_id'] -> other.users['id']"
+        in difference
+        for difference in differences
+    )
+
+    inspector = _FakePGInspector()
+    inspector.fk_warning = True
+    differences = migrate.schema_differences(_FakePGEngine(inspector))
+    assert any(
+        "cannot verify schema reliably: foreign key reflection incomplete"
+        in difference
+        for difference in differences
+    )

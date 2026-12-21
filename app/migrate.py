@@ -20,8 +20,11 @@ Safety rules:
   stamped automatically.
 - ``stamp`` first compares the live schema with the SQLAlchemy models and
   refuses any mismatch: missing or extra tables, columns, type, nullability,
-  default, primary key, index, unique rule or foreign key (including its
-  delete action). Nothing is created, dropped or rewritten by ``stamp``.
+  default, primary key, index (columns, order, direction, NULL ordering,
+  collation, uniqueness, predicates and dialect options), unique rule
+  (including dialect options) or foreign key (columns, referenced schema,
+  table and columns, delete/update actions, match, deferrability and initial
+  ordering). Nothing is created, dropped or rewritten by ``stamp``.
 - ``stamp`` accepts only the current head revision, because the live schema is
   compared with the models that describe that revision.
 - Migrations are never run automatically from API or Celery startup.
@@ -156,9 +159,26 @@ def _canonical_sql(value) -> str | None:
     return normalized
 
 
+_PG_INDEX_DEFAULT_OPTIONS = {
+    "postgresql_using": "btree",
+    "postgresql_nulls_not_distinct": False,
+}
+_INDEX_COLUMN_NULLS_DEFAULT = "nulls_default"
+
+
 def _canonical_option(value):
     if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, dict):
+        return tuple(
+            sorted(
+                (
+                    (str(key).lower(), _canonical_option(item))
+                    for key, item in value.items()
+                ),
+                key=lambda item: item[0],
+            )
+        )
     if isinstance(value, (list, tuple)):
         return tuple(_canonical_option(item) for item in value)
     if isinstance(value, set):
@@ -169,32 +189,81 @@ def _canonical_option(value):
 def _option_map(raw: dict | None) -> tuple:
     options = {}
     for key, value in (raw or {}).items():
+        name = str(key).lower()
         canonical = _canonical_option(value)
-        if canonical is not None and canonical != ():
-            options[str(key).lower()] = canonical
+        if canonical is None or canonical == ():
+            continue
+        if (
+            name in _PG_INDEX_DEFAULT_OPTIONS
+            and canonical == _canonical_option(_PG_INDEX_DEFAULT_OPTIONS[name])
+        ):
+            continue
+        options[name] = canonical
     return tuple(sorted(options.items()))
 
 
-def _expected_index_signature(index):
+def _expected_expression_parts(expression, dialect_name: str):
+    """Return (element, direction, nulls, is_column) for a model index term."""
+    direction = None
+    nulls = None
+    element = expression
+    while isinstance(element, UnaryExpression):
+        modifier = element.modifier
+        if modifier is operators.desc_op:
+            if direction is not None:
+                return element, None, None, False
+            direction = "desc"
+        elif modifier is operators.asc_op:
+            if direction is not None:
+                return element, None, None, False
+            direction = "asc"
+        elif modifier is operators.nulls_first_op:
+            if nulls is not None:
+                return element, None, None, False
+            nulls = "nulls_first"
+        elif modifier is operators.nulls_last_op:
+            if nulls is not None:
+                return element, None, None, False
+            nulls = "nulls_last"
+        else:
+            return element, None, None, False
+        element = element.element
+    direction = direction or "asc"
+    if not isinstance(element, Column):
+        return element, direction, nulls or _INDEX_COLUMN_NULLS_DEFAULT, False
+    if nulls is None:
+        if dialect_name == "postgresql":
+            nulls = "nulls_first" if direction == "desc" else "nulls_last"
+        else:
+            nulls = _INDEX_COLUMN_NULLS_DEFAULT
+    return element, direction, nulls, True
+
+
+def _expected_index_signature(
+    index, dialect_name: str = "sqlite", column_collations: dict | None = None
+):
     columns = []
     expressions = []
     for expression in index.expressions:
-        direction = "asc"
-        element = expression
-        if isinstance(expression, UnaryExpression):
-            if isinstance(expression.modifier, operators.desc_op):
-                direction = "desc"
-            elif isinstance(expression.modifier, operators.asc_op):
-                direction = "asc"
-            else:
-                expressions.append((_canonical_sql(expression), direction))
-                continue
-            element = expression.element
-        if isinstance(element, Column):
-            collation = (getattr(element.type, "collation", None) or "binary").lower()
-            columns.append((element.name, direction, collation))
+        element, direction, nulls, is_column = _expected_expression_parts(
+            expression, dialect_name
+        )
+        if not is_column:
+            expressions.append((_canonical_sql(expression), direction, nulls))
+            continue
+        declared = getattr(element.type, "collation", None)
+        if declared:
+            collation_schema = getattr(element.type, "collation_schema", None)
+            collation = (
+                f"{collation_schema}.{declared}" if collation_schema else str(declared)
+            ).strip().lower()
+        elif dialect_name == "sqlite":
+            collation = "binary"
+        elif dialect_name == "postgresql" and column_collations is not None:
+            collation = column_collations.get(element.name)
         else:
-            expressions.append((_canonical_sql(expression), direction))
+            collation = None
+        columns.append((element.name, direction, nulls, collation))
     return (
         index.name,
         tuple(columns),
@@ -212,15 +281,212 @@ def _sqlite_index_columns(connection, index_name: str):
         _seqno, cid, name, desc, collation, key = row[:6]
         if not key:
             continue
-        if cid == -2 or name is None:
+        if cid == -2 or name is None or collation is None:
             return None
         columns.append(
-            (name, "desc" if desc else "asc", (collation or "binary").lower())
+            (
+                name,
+                "desc" if desc else "asc",
+                _INDEX_COLUMN_NULLS_DEFAULT,
+                str(collation).lower(),
+            )
         )
     return tuple(columns)
 
 
-def _reflected_indexes(connection, inspector, table_name: str, dialect_name: str):
+_POSTGRESQL_COLUMN_COLLATIONS_SQL = text(
+    """
+    SELECT a.attname, a.attcollation, co.collname, cn.nspname
+    FROM pg_catalog.pg_attribute AS a
+    JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+    LEFT JOIN pg_catalog.pg_collation AS co ON co.oid = a.attcollation
+    LEFT JOIN pg_catalog.pg_namespace AS cn ON cn.oid = co.collnamespace
+    WHERE c.relname = :table_name
+      AND c.relkind IN ('r', 'p')
+      AND pg_catalog.pg_table_is_visible(c.oid)
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+    ORDER BY a.attnum
+    """
+)
+
+_POSTGRESQL_INDEX_COLLATIONS_SQL = text(
+    """
+    SELECT idx.relname AS index_name,
+           coll.ord,
+           coll.collation_oid,
+           co.collname,
+           cn.nspname
+    FROM pg_catalog.pg_class AS idx
+    JOIN pg_catalog.pg_index AS i ON i.indexrelid = idx.oid
+    JOIN pg_catalog.pg_class AS tbl ON tbl.oid = i.indrelid
+    CROSS JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY
+        AS coll(collation_oid, ord)
+    LEFT JOIN pg_catalog.pg_collation AS co ON co.oid = coll.collation_oid
+    LEFT JOIN pg_catalog.pg_namespace AS cn ON cn.oid = co.collnamespace
+    WHERE tbl.relname = :table_name
+      AND pg_catalog.pg_table_is_visible(tbl.oid)
+      AND NOT i.indisprimary
+      AND coll.ord <= i.indnkeyatts
+    ORDER BY idx.relname, coll.ord
+    """
+)
+
+
+def _collation_label(collation_oid, collname, namespace):
+    """Turn a PostgreSQL collation OID row into a stable comparison label."""
+    if collation_oid is None:
+        return None
+    try:
+        oid = int(collation_oid)
+    except (TypeError, ValueError):
+        return None
+    if oid == 0:
+        return "none"
+    if not collname:
+        return None
+    name = str(collname).strip().lower()
+    if namespace and str(namespace).strip().lower() != "pg_catalog":
+        name = f"{str(namespace).strip().lower()}.{name}"
+    return name
+
+
+def _postgresql_catalog_collations(connection, table_name: str):
+    """Read column collations and per-index indcollation labels from pg_catalog."""
+    column_collations = {}
+    rows = connection.execute(
+        _POSTGRESQL_COLUMN_COLLATIONS_SQL, {"table_name": table_name}
+    ).fetchall()
+    for attname, collation_oid, collname, namespace in rows:
+        label = _collation_label(collation_oid, collname, namespace)
+        if label is None:
+            raise ValueError(
+                f"collation for column {attname!r} could not be resolved"
+            )
+        column_collations[attname] = label
+
+    index_rows = connection.execute(
+        _POSTGRESQL_INDEX_COLLATIONS_SQL, {"table_name": table_name}
+    ).fetchall()
+    entries = {}
+    for index_name, ordinal, collation_oid, collname, namespace in index_rows:
+        label = _collation_label(collation_oid, collname, namespace)
+        if label is None:
+            raise ValueError(
+                f"collation for index {index_name!r} column {ordinal} "
+                "could not be resolved"
+            )
+        entries.setdefault(index_name, []).append((int(ordinal), label))
+    index_collations = {}
+    for index_name, positions in entries.items():
+        positions.sort()
+        if [position for position, _label in positions] != list(
+            range(1, len(positions) + 1)
+        ):
+            raise ValueError(
+                f"collation positions for index {index_name!r} are incomplete"
+            )
+        index_collations[index_name] = tuple(label for _position, label in positions)
+    return column_collations, index_collations
+
+
+def _postgresql_index_sorting(column: str, column_sorting: dict):
+    tokens = column_sorting.get(column, ())
+    if tokens is None:
+        tokens = ()
+    if isinstance(tokens, str):
+        tokens = (tokens,)
+    if not isinstance(tokens, (list, tuple)):
+        return None, f"sort details for column {column!r} are not a list"
+    direction = None
+    nulls = None
+    for token in tokens:
+        if not isinstance(token, str):
+            return None, f"unrecognized sort detail {token!r} for column {column!r}"
+        value = token.strip().lower()
+        if value in {"asc", "desc"}:
+            if direction is not None:
+                return None, f"conflicting sort directions for column {column!r}"
+            direction = value
+        elif value in {"nulls_first", "nulls_last"}:
+            if nulls is not None:
+                return None, f"conflicting NULL ordering for column {column!r}"
+            nulls = value
+        else:
+            return None, f"unrecognized sort detail {value!r} for column {column!r}"
+    direction = direction or "asc"
+    if nulls is None:
+        nulls = "nulls_first" if direction == "desc" else "nulls_last"
+    return (direction, nulls), None
+
+
+def _index_signature_from_reflection(
+    index: dict,
+    dialect_name: str,
+    sqlite_columns=None,
+    index_collations: dict | None = None,
+):
+    """Return (signature, None) or (None, reason) from reflected index data."""
+    name = index.get("name")
+    if not isinstance(name, str) or not name:
+        return None, "index name was not reflected"
+    if index.get("expressions"):
+        return None, "index expressions cannot be verified"
+    raw_columns = index.get("column_names")
+    if not raw_columns or not isinstance(raw_columns, (list, tuple)):
+        return None, "columns or expressions were not reflected"
+    if any(column is None for column in raw_columns):
+        return None, "index columns or expressions were not reflected"
+
+    if dialect_name == "sqlite":
+        if sqlite_columns is None:
+            return None, "index columns or expressions were not reflected"
+        columns = tuple(sqlite_columns)
+    elif dialect_name == "postgresql":
+        if index_collations is None:
+            return None, "index collation could not be inspected"
+        collations = index_collations.get(name)
+        if collations is None or len(collations) != len(raw_columns):
+            return None, "index collation could not be inspected"
+        sorting = index.get("column_sorting")
+        if sorting is None:
+            sorting = {}
+        if not isinstance(sorting, dict):
+            return None, "index direction details could not be inspected"
+        if set(sorting) - set(raw_columns):
+            return None, "index direction details could not be matched to columns"
+        reflected_columns = []
+        for column, collation in zip(raw_columns, collations):
+            if collation is None:
+                return None, "index collation could not be inspected"
+            sort_details, reason = _postgresql_index_sorting(column, sorting)
+            if reason:
+                return None, reason
+            direction, nulls = sort_details
+            reflected_columns.append((column, direction, nulls, collation))
+        columns = tuple(reflected_columns)
+    else:
+        return None, f"index reflection for dialect {dialect_name!r} is not supported"
+
+    dialect_options = index.get("dialect_options") or {}
+    if not isinstance(dialect_options, dict):
+        return None, "index dialect options could not be inspected"
+    return (
+        name,
+        columns,
+        (),
+        bool(index.get("unique")),
+        _option_map(dialect_options),
+    ), None
+
+
+def _reflected_indexes(
+    connection,
+    inspector,
+    table_name: str,
+    dialect_name: str = "sqlite",
+    index_collations: dict | None = None,
+):
     """Return (inspectable signatures, uninspectable index reasons)."""
     signatures = []
     uninspectable = []
@@ -231,34 +497,42 @@ def _reflected_indexes(connection, inspector, table_name: str, dialect_name: str
         if issubclass(warning.category, SAWarning):
             message = _canonical_sql(str(warning.message)) or "reflection warning"
             uninspectable.append((None, f"reflection warning: {message}"))
+    if dialect_name not in {"sqlite", "postgresql"}:
+        uninspectable.append(
+            (None, f"index reflection for dialect {dialect_name!r} is not supported")
+        )
+        return signatures, uninspectable
     seen_names = set()
     for index in reflected:
         name = index.get("name")
         seen_names.add(name)
-        raw_columns = index.get("column_names")
-        if not raw_columns or any(column is None for column in raw_columns):
-            uninspectable.append((name, "columns or expressions were not reflected"))
+        if dialect_name == "postgresql" and index.get("duplicates_constraint"):
+            # PostgreSQL exposes a unique constraint's backing index too. The
+            # constraint itself is compared through get_unique_constraints().
             continue
+        sqlite_columns = None
         if dialect_name == "sqlite":
+            if not isinstance(name, str) or not name:
+                uninspectable.append((None, "index name was not reflected"))
+                continue
             try:
-                columns = _sqlite_index_columns(connection, name)
+                sqlite_columns = _sqlite_index_columns(connection, name)
             except Exception as exc:  # noqa: BLE001 - fail closed
                 uninspectable.append((name, f"index details could not be read: {exc}"))
                 continue
-            if columns is None:
+            if sqlite_columns is None:
                 uninspectable.append((name, "index expressions cannot be verified"))
                 continue
-        else:
-            columns = tuple((column, "asc", "binary") for column in raw_columns)
-        signatures.append(
-            (
-                name,
-                columns,
-                (),
-                bool(index.get("unique")),
-                _option_map(index.get("dialect_options") or {}),
-            )
+        signature, reason = _index_signature_from_reflection(
+            index,
+            dialect_name,
+            sqlite_columns=sqlite_columns,
+            index_collations=index_collations,
         )
+        if reason:
+            uninspectable.append((name, reason))
+            continue
+        signatures.append(signature)
     if dialect_name == "sqlite":
         rows = connection.execute(
             text(
@@ -290,16 +564,159 @@ def _inspect_fail_closed(call, table_name: str, differences: list[str]):
 
 def _describe_index(signature) -> str:
     name, columns, expressions, unique, options = signature
-    parts = [
-        f"{column} {direction} collate {collation}"
-        for column, direction, collation in columns
-    ]
-    parts.extend(
-        f"expression {expression} {direction}"
-        for expression, direction in expressions
-    )
+    parts = []
+    for column, direction, nulls, collation in columns:
+        null_text = "" if nulls == _INDEX_COLUMN_NULLS_DEFAULT else f" {nulls}"
+        parts.append(
+            f"{column} {direction}{null_text} collate {collation or '<uninspected>'}"
+        )
+    for expression, direction, nulls in expressions:
+        null_text = "" if nulls == _INDEX_COLUMN_NULLS_DEFAULT else f" {nulls}"
+        parts.append(f"expression {expression} {direction}{null_text}")
     option_text = f", options={dict(options)}" if options else ""
     return f"{name} on [{', '.join(parts)}] (unique={unique}{option_text})"
+
+
+def _normalize_fk_text(value):
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text or text == "no action":
+        return None
+    return text
+
+
+def _normalize_fk_match(value):
+    normalized = _normalize_fk_text(value)
+    return None if normalized == "simple" else normalized
+
+
+def _normalize_fk_deferrable(value):
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"deferrable", "true", "t", "1"}:
+        return True
+    if text in {"not deferrable", "false", "f", "0"}:
+        return False
+    return text
+
+
+def _normalize_schema_name(schema, default_schema):
+    if schema is None:
+        return None
+    text = str(schema).strip()
+    if not text:
+        return None
+    if default_schema and text.lower() == str(default_schema).strip().lower():
+        return None
+    return text
+
+
+def _expected_foreign_key_shape(fk, default_schema):
+    return (
+        (fk.parent.name,),
+        fk.column.table.name,
+        (fk.column.name,),
+        _normalize_schema_name(fk.column.table.schema, default_schema),
+        _normalize_fk_text(fk.ondelete),
+        _normalize_fk_text(fk.onupdate),
+        _normalize_fk_match(fk.match),
+        _normalize_fk_deferrable(fk.deferrable),
+        _normalize_fk_text(fk.initially),
+    )
+
+
+def _actual_foreign_key_shape(fk, default_schema):
+    if not isinstance(fk, dict):
+        raise ValueError("foreign key details were not reflected")
+    constrained = fk.get("constrained_columns")
+    referred_table = fk.get("referred_table")
+    referred_columns = fk.get("referred_columns")
+    if not constrained or not referred_table or not referred_columns:
+        raise ValueError("foreign key columns or referenced table were not reflected")
+    options = fk.get("options") or {}
+    if not isinstance(options, dict):
+        raise ValueError("foreign key options could not be inspected")
+    unknown = set(options) - {
+        "ondelete",
+        "onupdate",
+        "match",
+        "deferrable",
+        "initially",
+    }
+    if unknown:
+        raise ValueError(
+            f"foreign key options were not inspected: {sorted(unknown)}"
+        )
+    return (
+        tuple(constrained),
+        referred_table,
+        tuple(referred_columns),
+        _normalize_schema_name(fk.get("referred_schema"), default_schema),
+        _normalize_fk_text(options.get("ondelete")),
+        _normalize_fk_text(options.get("onupdate")),
+        _normalize_fk_match(options.get("match")),
+        _normalize_fk_deferrable(options.get("deferrable")),
+        _normalize_fk_text(options.get("initially")),
+    )
+
+
+def _describe_foreign_key(shape) -> str:
+    (
+        columns,
+        referred_table,
+        referred_columns,
+        referred_schema,
+        ondelete,
+        onupdate,
+        match,
+        deferrable,
+        initially,
+    ) = shape
+    target = f"{referred_schema}.{referred_table}" if referred_schema else referred_table
+    details = [f"ondelete={ondelete or 'none'}"]
+    if onupdate:
+        details.append(f"onupdate={onupdate}")
+    if match:
+        details.append(f"match={match}")
+    if deferrable:
+        details.append("deferrable=True")
+    if initially:
+        details.append(f"initially={initially}")
+    return (
+        f"{list(columns)} -> {target}{list(referred_columns)} "
+        f"({', '.join(details)})"
+    )
+
+
+def _expected_unique_signature(constraint):
+    return (
+        tuple(column.name for column in constraint.columns),
+        _option_map(dict(getattr(constraint, "dialect_kwargs", {}) or {})),
+    )
+
+
+def _actual_unique_signature(constraint):
+    if not isinstance(constraint, dict):
+        raise ValueError("unique constraint details were not reflected")
+    columns = constraint.get("column_names")
+    if columns is None:
+        raise ValueError("unique constraint columns were not reflected")
+    options = constraint.get("dialect_options") or {}
+    if not isinstance(options, dict):
+        raise ValueError("unique constraint options could not be inspected")
+    return tuple(columns), _option_map(options)
+
+
+def _describe_unique_constraint(signature) -> str:
+    columns, options = signature
+    text = f"on {list(columns)}"
+    if options:
+        text += f" with options={dict(options)}"
+    return text
 
 
 def schema_differences(engine: Engine) -> list[str]:
@@ -308,16 +725,21 @@ def schema_differences(engine: Engine) -> list[str]:
     Returns a sorted list of human-readable differences; an empty list means
     the schema matches the five model tables exactly. The Alembic version table
     is ignored. CHECK constraints, index columns, ordering, uniqueness,
-    direction, collation, predicates and dialect options are compared. Foreign
-    keys and unique constraints are compared by shape so SQLite's reflection
-    (which may omit constraint names) is reliable. Indexes or constraints that
-    cannot be inspected reliably are reported as differences (fail closed).
+    direction, NULL ordering, collation, predicates and dialect options are
+    compared. PostgreSQL index collations are read from `pg_catalog`
+    (`indcollation`) and compared with each column's declared/default
+    collation. Foreign keys are compared by columns, referenced schema, table
+    and columns, delete/update actions, match, deferrability and initially.
+    Unique constraints include their dialect options. Indexes or constraints
+    that cannot be inspected reliably are reported as differences (fail
+    closed).
     """
     dialect = engine.dialect
     differences: list[str] = []
 
     with engine.connect() as connection:
         inspector = inspect(connection)
+        default_schema = getattr(inspector, "default_schema_name", None)
         actual_tables = set(inspector.get_table_names()) - _IGNORED_TABLES
         expected_tables = dict(Base.metadata.tables)
 
@@ -371,47 +793,81 @@ def schema_differences(engine: Engine) -> list[str]:
                     f"{table_name}: primary key is {actual_pk}, expected {expected_pk}"
                 )
 
-            expected_indexes = {
-                _expected_index_signature(index) for index in table.indexes
-            }
-            actual_index_list, uninspectable_indexes = _reflected_indexes(
-                connection, inspector, table_name, dialect.name
-            )
-            actual_indexes = set(actual_index_list)
-            for name, reason in sorted(
-                uninspectable_indexes, key=lambda item: (item[0] or "", item[1])
-            ):
-                label = f"index {name!r}" if name else "indexes"
-                differences.append(f"{table_name}: cannot verify {label}: {reason}")
-            for signature in sorted(expected_indexes - actual_indexes, key=repr):
+            column_collations = None
+            index_collations = None
+            index_catalog_error = None
+            if dialect.name == "postgresql":
+                try:
+                    column_collations, index_collations = (
+                        _postgresql_catalog_collations(connection, table_name)
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed
+                    index_catalog_error = (
+                        "PostgreSQL index catalog metadata could not be read: "
+                        f"{exc}"
+                    )
+            if index_catalog_error is not None:
                 differences.append(
-                    f"{table_name}: missing index {_describe_index(signature)}"
+                    f"{table_name}: cannot verify indexes reliably: "
+                    f"{index_catalog_error}"
                 )
-            for signature in sorted(actual_indexes - expected_indexes, key=repr):
-                differences.append(
-                    f"{table_name}: unexpected index {_describe_index(signature)}"
+            else:
+                expected_indexes = {
+                    _expected_index_signature(
+                        index, dialect.name, column_collations
+                    )
+                    for index in table.indexes
+                }
+                actual_index_list, uninspectable_indexes = _reflected_indexes(
+                    connection,
+                    inspector,
+                    table_name,
+                    dialect.name,
+                    index_collations=index_collations,
                 )
+                actual_indexes = set(actual_index_list)
+                for name, reason in sorted(
+                    uninspectable_indexes, key=lambda item: (item[0] or "", item[1])
+                ):
+                    label = f"index {name!r}" if name else "indexes"
+                    differences.append(
+                        f"{table_name}: cannot verify {label}: {reason}"
+                    )
+                for signature in sorted(expected_indexes - actual_indexes, key=repr):
+                    differences.append(
+                        f"{table_name}: missing index {_describe_index(signature)}"
+                    )
+                for signature in sorted(actual_indexes - expected_indexes, key=repr):
+                    differences.append(
+                        f"{table_name}: unexpected index {_describe_index(signature)}"
+                    )
 
             expected_unique = {
-                tuple(column.name for column in constraint.columns)
+                _expected_unique_signature(constraint)
                 for constraint in table.constraints
                 if isinstance(constraint, UniqueConstraint)
             }
-            actual_unique = {
-                tuple(constraint.get("column_names") or [])
-                for constraint in _inspect_fail_closed(
-                    lambda: inspector.get_unique_constraints(table_name),
-                    table_name,
-                    differences,
-                )
-            }
-            for columns in sorted(expected_unique - actual_unique):
+            actual_unique = set()
+            for constraint in _inspect_fail_closed(
+                lambda: inspector.get_unique_constraints(table_name),
+                table_name,
+                differences,
+            ):
+                try:
+                    actual_unique.add(_actual_unique_signature(constraint))
+                except ValueError as exc:
+                    differences.append(
+                        f"{table_name}: cannot verify unique constraint: {exc}"
+                    )
+            for signature in sorted(expected_unique - actual_unique, key=repr):
                 differences.append(
-                    f"{table_name}: missing unique constraint on {list(columns)}"
+                    f"{table_name}: missing unique constraint "
+                    f"{_describe_unique_constraint(signature)}"
                 )
-            for columns in sorted(actual_unique - expected_unique):
+            for signature in sorted(actual_unique - expected_unique, key=repr):
                 differences.append(
-                    f"{table_name}: unexpected unique constraint on {list(columns)}"
+                    f"{table_name}: unexpected unique constraint "
+                    f"{_describe_unique_constraint(signature)}"
                 )
 
             expected_checks = {
@@ -445,48 +901,32 @@ def schema_differences(engine: Engine) -> list[str]:
                     f"({expression})"
                 )
 
-            def foreign_key_shape(columns, referred_table, referred_columns, ondelete):
-                return (
-                    tuple(columns),
-                    referred_table,
-                    tuple(referred_columns),
-                    (ondelete or "").lower(),
-                )
-
             expected_foreign_keys = {
-                foreign_key_shape(
-                    [fk.parent.name],
-                    fk.column.table.name,
-                    [fk.column.name],
-                    fk.ondelete,
-                )
+                _expected_foreign_key_shape(fk, default_schema)
                 for fk in table.foreign_keys
             }
             actual_foreign_keys = set()
-            for fk in inspector.get_foreign_keys(table_name):
-                actual_foreign_keys.add(
-                    foreign_key_shape(
-                        fk.get("constrained_columns") or [],
-                        fk.get("referred_table"),
-                        fk.get("referred_columns") or [],
-                        (fk.get("options") or {}).get("ondelete"),
+            reflected_foreign_keys = _inspect_fail_closed(
+                lambda: inspector.get_foreign_keys(table_name),
+                table_name,
+                differences,
+            )
+            for fk in reflected_foreign_keys:
+                try:
+                    actual_foreign_keys.add(
+                        _actual_foreign_key_shape(fk, default_schema)
                     )
-                )
-            for columns, referred_table, referred_columns, ondelete in sorted(
-                expected_foreign_keys - actual_foreign_keys
-            ):
+                except ValueError as exc:
+                    differences.append(
+                        f"{table_name}: cannot verify foreign key: {exc}"
+                    )
+            for shape in sorted(expected_foreign_keys - actual_foreign_keys, key=repr):
                 differences.append(
-                    f"{table_name}: missing foreign key {list(columns)} -> "
-                    f"{referred_table}{list(referred_columns)} "
-                    f"(ondelete={ondelete or 'none'})"
+                    f"{table_name}: missing foreign key {_describe_foreign_key(shape)}"
                 )
-            for columns, referred_table, referred_columns, ondelete in sorted(
-                actual_foreign_keys - expected_foreign_keys
-            ):
+            for shape in sorted(actual_foreign_keys - expected_foreign_keys, key=repr):
                 differences.append(
-                    f"{table_name}: unexpected foreign key {list(columns)} -> "
-                    f"{referred_table}{list(referred_columns)} "
-                    f"(ondelete={ondelete or 'none'})"
+                    f"{table_name}: unexpected foreign key {_describe_foreign_key(shape)}"
                 )
 
     return sorted(differences)
