@@ -1,6 +1,6 @@
 # DataLens — Known Issues
 
-Last reviewed: 2026-12-15
+Last reviewed: 2026-12-21
 
 This file records confirmed unresolved problems and residual limits. It is not a
 production-readiness claim.
@@ -12,8 +12,18 @@ production-readiness claim.
   limit.
 - **F-4 — Object written before the row is committed.** A queued upload's
   object is written before its job row commits.
-- **F-7 — No versioned migrations.** `create_all` cannot add a column to an
-  existing table; Alembic is stubbed but not in use.
+- **F-7 — Versioned migrations (Stage 1 only).** Alembic baseline
+  `0001_baseline` and the `python -m app.migrate` CLI are in place. `upgrade`
+  refuses an existing database with no `alembic_version` table; `stamp`
+  verifies the schema against the models first and refuses drift, including
+  CHECK constraints, index semantics (direction, NULL ordering, collation,
+  predicates and dialect options), unique-constraint options and foreign-key
+  options, and fails closed for expression or uninspectable indexes and
+  constraints. PostgreSQL reflection behavior is covered by PostgreSQL-shaped
+  tests, using `pg_catalog` (`indcollation`) collation data, and live
+  PostgreSQL 16 migration tests pass in the dedicated CI job (11 tests, zero
+  skips). Still open: adoption and stamping of any real existing database,
+  legacy schema repair migrations, and startup/deploy schema enforcement.
 - **Production Celery remains disabled.** Do not enable it until F-2 is
   resolved, the F-3 ownership work has passed review, and production use is
   approved.

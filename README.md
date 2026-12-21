@@ -193,6 +193,42 @@ pip install -r requirements.txt
 python run.py
 ```
 
+## Database migrations
+
+Schema changes use Alembic. `alembic.ini` and `migrations/` live at the repo
+root; the database URL comes from `DATALENS_DB_URL` (or `DATALENS_DB_*`), never
+from `alembic.ini`. If `DATALENS_DB_URL` is unset, the CLI targets the default
+local PostgreSQL URL, so set it explicitly for a local file or server.
+
+```bash
+python -m app.migrate upgrade head          # fresh empty database, or apply new revisions
+python -m app.migrate current               # current revision
+python -m app.migrate history               # list revisions
+python -m app.migrate check                 # at head and schema matches the models
+python -m app.migrate stamp 0001_baseline   # existing unversioned schema, verified first
+```
+
+An existing database with no `alembic_version` table is never upgraded or
+stamped automatically. `stamp` compares the live schema with the SQLAlchemy
+models and refuses any drift: missing or extra tables, columns, CHECK
+constraints, indexes, unique rules or foreign keys. Index checks compare
+uniqueness, column order, sort direction, NULL ordering, collation,
+partial-index predicates and dialect options; on PostgreSQL the index-column
+collation is read from `pg_catalog` (`indcollation`) and compared with the
+column's declared/default collation. Foreign-key checks compare constrained
+columns, referenced schema/table/columns, delete/update actions, match,
+deferrability and initial ordering. Unique constraints include their dialect
+options. Expression indexes or other indexes and constraints that cannot be
+inspected reliably are refused. Malformed or unreachable database URLs return
+a controlled non-zero error with the password redacted. The baseline
+downgrade drops all five tables and is for disposable development and test
+databases only. Docker Compose runs `upgrade head` in the one-shot `migrate`
+service. A dedicated `migrations-postgres` CI job runs live PostgreSQL 16
+migration tests against a disposable database per test, with zero skips
+required. The backend CI job continues to run the SQLite tests and excludes
+the PostgreSQL-only module. The live PostgreSQL 16 baseline, drift, stamping,
+JSONB, rollback and redaction tests pass in CI.
+
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,
 category, region, customer, etc.) are auto-detected from the header names or
@@ -225,6 +261,8 @@ Data_Lens/
                                 alongside the domain-aware one (legacy fields in the API response)
     static/                   — the BUILT frontend (do not hand-edit — see below)
   frontend/                   — frontend SOURCE CODE (edit here, then rebuild)
+  alembic.ini                 — Alembic config (database URL comes from the environment)
+  migrations/                 — Alembic environment and versioned migrations (0001_baseline)
   requirements.txt
   run.py                      — launches the server + opens your browser
   start.bat                   — Windows one-click launcher

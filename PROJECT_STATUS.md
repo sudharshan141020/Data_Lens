@@ -284,4 +284,48 @@ claimed production-ready.
 - An orphan anonymous `User` row can remain if a queued publish fails after
   the owner row is written.
 - F-2 (no cap on outstanding jobs), F-4 (object written before row commit) and
-  F-7 (no Alembic migrations) remain open. Production Celery stays disabled.
+  F-7 (versioned migrations) remain open. Production Celery stays disabled.
+
+## F-7 Stage 1 — Alembic foundation (2026-12-19)
+
+Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged):
+
+- Root `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako` and
+  `migrations/versions/0001_baseline.py`; the old `app/alembic.ini` stub is
+  removed. The URL is read through `app.database.db_url()`, never stored in
+  `alembic.ini`, and logs/errors show only the redacted URL.
+- `0001_baseline` creates `users`, `datasets`, `analysis_jobs`, `share_links`
+  and `secret_values` with the current model foreign keys, indexes, uniqueness,
+  nullability, defaults and JSON/JSONB variant. It does not add
+  `client_sessions` and does not repair legacy schemas.
+- `python -m app.migrate` provides `upgrade [revision]`, `current`, `history`,
+  `check` and `stamp <revision>`. `upgrade` refuses an existing database with
+  no `alembic_version` table; `stamp` compares the live schema with
+  `Base.metadata` and refuses drift before writing anything. Drift checks
+  cover CHECK constraints, index semantics (uniqueness, order, direction,
+  NULL ordering, collation, predicates, dialect options), unique-constraint
+  dialect options and foreign keys (constrained columns, referenced
+  schema/table/columns, delete/update actions, match, deferrability and
+  initial ordering), and fail closed for expression or uninspectable
+  indexes/constraints. On PostgreSQL, index-column collation is read from
+  `pg_catalog` (`indcollation`) and compared with the column's declared/default
+  collation. Malformed URLs and engine failures return controlled redacted
+  errors without tracebacks.
+- `.github/workflows/ci.yml` has a separate `migrations-postgres` job with a
+  PostgreSQL 16 service. It requires `DATALENS_TEST_POSTGRES_REQUIRED=1`,
+  fails when configuration is missing, checks JUnit output for zero
+  skips/failures/errors, and runs each test in a disposable database. The
+  backend job excludes only `tests/test_migrations_postgres.py` and still runs
+  the SQLite tests.
+- `Dockerfile` copies `migrations/` and `alembic.ini`; Compose `migrate` runs
+  `upgrade head`. `create_all()` remains for existing test fixtures. No API,
+  worker or Celery startup runs migrations automatically.
+
+Verified tests (2026-12-21, this workspace and GitHub Actions): live
+PostgreSQL 16.16 `tests/test_migrations_postgres.py` **11 passed**, JUnit
+`tests=11 failures=0 errors=0 skipped=0`; `tests/test_migrations.py`
+**39 passed**, 0 warnings locally; full backend CI job **762 passed**, 29
+existing warnings (excludes PostgreSQL-only module); Frontend, E2E and Docker
+checks passed. F-7 stays open for existing-database adoption/stamping, legacy
+repair migrations and startup/deploy schema enforcement. No Stage 2 work or
+`client_sessions` change was started.

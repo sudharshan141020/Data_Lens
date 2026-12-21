@@ -13,6 +13,8 @@ pyarrow>=14.0
 # Database — PostgreSQL metadata, jobs, share links (Phase 3)
 SQLAlchemy>=2.0
 psycopg2-binary>=2.9
+# Versioned schema migrations (F-7)
+alembic>=1.13
 # Background queue — Celery plus its Redis broker transport. The [redis] extra is
 # what installs the redis client: plain "celery" leaves the transport raising
 # ImportError('Missing redis library') on the worker's first connection, so the

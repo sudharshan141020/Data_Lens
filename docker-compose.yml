@@ -3,7 +3,7 @@
 # Services:
 #   db        PostgreSQL — persistent metadata (users, datasets, jobs, share links)
 #   redis     Redis — Celery broker / result backend
-#   migrate   one-shot schema creation, run to completion before api/worker start
+#   migrate   one-shot Alembic upgrade, run to completion before api/worker start
 #   api       FastAPI API gateway (stateless, serves the built frontend too)
 #   worker    Celery worker — executes analysis jobs off the API process
 #   beat      Celery beat — schedules the stale-job sweep (one instance only)
@@ -81,10 +81,12 @@ services:
       retries: 10
       start_period: 5s
 
-  # Creates the tables before anything serves a request. Without it a stack
-  # started with DATALENS_SHARE_STORE=database has no share_links table, and the
-  # first share create answers 500 ("relation does not exist") instead of
-  # working. create_all is idempotent, so this is safe on every start.
+  # Applies versioned Alembic migrations before anything serves a request.
+  # Without it a stack started with DATALENS_SHARE_STORE=database has no
+  # share_links table, and the first share create answers 500 ("relation does
+  # not exist") instead of working. `upgrade head` is a no-op at head, so this
+  # is safe on every start. An existing database with no alembic_version table
+  # is refused, not stamped automatically; verify and stamp it by hand once.
   migrate:
     <<: *image
     restart: "no"
@@ -93,7 +95,7 @@ services:
         condition: service_healthy
     environment:
       <<: *db-env
-    command: ["python", "-m", "app.migrate", "init"]
+    command: ["python", "-m", "app.migrate", "upgrade", "head"]
 
   api:
     <<: *image

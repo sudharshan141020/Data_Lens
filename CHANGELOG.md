@@ -2019,3 +2019,152 @@ finished-job retention mismatch.
 **Tests.** No code changed. The integrated PR #7 branch passed 723 backend tests,
 511 frontend tests, the production static build, and Compose configuration
 validation.
+
+## 2026-12-19 — F-7 Stage 1: Alembic foundation and baseline migration
+
+**Why.** `create_all` cannot change an existing table, and the models already
+changed once after the first schema was introduced. Versioned migrations need a
+baseline, a CLI and protection against silently stamping a drifted database.
+
+**What changed.**
+- Added root `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako` and
+  `migrations/versions/0001_baseline.py`; removed the broken `app/alembic.ini`
+  stub. The baseline explicitly creates `users`, `datasets`, `analysis_jobs`,
+  `share_links` and `secret_values` with the current foreign keys, indexes,
+  unique rules, nullability, defaults and SQLite JSON / PostgreSQL JSONB
+  variant. It contains no `client_sessions` table and no legacy repair.
+- `app/migrate.py` is now an Alembic-backed CLI: `upgrade [revision]`,
+  `current`, `history`, `check`, and verified `stamp <revision>`. The URL comes
+  from `app.database.db_url()`, never from `alembic.ini`; output and errors
+  redact the password. `upgrade` refuses an existing database with no
+  `alembic_version` table; `stamp` compares the live schema with the models and
+  refuses any drift before writing. Baseline downgrade is documented as
+  destructive and is never run automatically.
+- `Dockerfile` copies `migrations/` and `alembic.ini`; Compose's `migrate`
+  service runs `upgrade head`. `requirements.txt` adds `alembic>=1.13`.
+- `create_all()` stays for existing test fixtures. No API/worker startup runs
+  migrations; production Celery stays disabled.
+- Added `tests/test_migrations.py` (SQLite only) and updated `README.md`,
+  `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md` and `DECISIONS.md`.
+
+**Existing databases.** No database was available to inspect here. History
+shows pre-`691d48f` databases lack `share_links.creator_key_hash`,
+`share_links.size_bytes`, `ix_share_links_expires_at` and `secret_values`
+(`users.is_active` already existed). Such schemas fail stamp verification and
+need a separate repair decision.
+
+**Tests.** `tests/test_migrations.py`: 17 passed. Related persistence, jobs,
+secrets, ownership and storage-security tests: 207 passed, 18 existing warnings.
+PostgreSQL migration compatibility is not verified yet.
+
+**Files:** `alembic.ini` (new), `migrations/env.py` (new),
+`migrations/script.py.mako` (new), `migrations/versions/0001_baseline.py` (new),
+`app/migrate.py`, `app/alembic.ini` (deleted), `Dockerfile`, `docker-compose.yml`,
+`requirements.txt`, `tests/test_migrations.py` (new), `README.md`,
+`KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `DECISIONS.md`,
+`CHANGELOG.md`.
+
+## 2026-12-19 — F-7 Stage 1 review fixes: drift detection and CLI error handling
+
+**Why.** Independent review found incomplete stamp drift detection and an
+uncontrolled CLI error path for malformed database URLs, plus weak failure
+tests.
+
+**What changed.**
+- `app/migrate.py`: `stamp`/`check` schema comparison now covers CHECK
+  constraints (including expressions), index predicates and partial indexes,
+  expression indexes (fail closed instead of skipping), uniqueness, column
+  order, sort direction, collation, dialect index options (including
+  PostgreSQL `postgresql_where`, `postgresql_using`, `postgresql_include`),
+  unexpected indexes and unexpected unique constraints. Reflection warnings
+  and uninspectable indexes/constraints are reported as differences.
+- `upgrade`, `current`, `check` and `stamp` now build the Alembic config and
+  engine inside controlled exception handling, redact error text (including
+  malformed credential URLs), return non-zero without Python tracebacks, and
+  dispose engines when created.
+- `tests/test_migrations.py`: added drift tests for CHECK constraints, partial,
+  expression and changed indexes, unique constraints, foreign keys (missing,
+  extra, changed delete action), type, nullability and server-default drift,
+  non-head revisions, `stamp head`, default `upgrade`, empty version table and
+  exact-state preservation on migration failure. Added subprocess tests for
+  password-bearing malformed and unreachable URLs for all four database
+  commands. Corrected the legacy fixture documentation.
+
+**Tests.** `tests/test_migrations.py`: 30 passed, 0 warnings. Related
+persistence, jobs, secrets, ownership and storage-security tests: 207 passed,
+18 existing warnings. Full backend suite: 753 passed, 29 existing warnings.
+`git diff --check` clean; SQLite autogenerate comparison shows no differences.
+PostgreSQL live migration compatibility remains unverified.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`DECISIONS.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 1: PostgreSQL drift-detection hardening
+
+**Why.** Review found that PostgreSQL index direction, NULL ordering and
+collation, foreign-key options and nested dialect options were not compared
+reliably; some code assumed ASC and binary collation.
+
+**What changed.**
+- `app/migrate.py`: index signatures now use reflected `column_sorting` for
+  ASC/DESC and NULLS FIRST/LAST, with identity checks for `.desc()`/`.asc()`.
+  PostgreSQL index-column collations are read from `pg_catalog`
+  (`indcollation`) and compared with each column's declared/default
+  collation. Dialect options recursively normalize dicts with sorted keys and
+  PostgreSQL defaults (`postgresql_using="btree"`, empty
+  `postgresql_include`, `postgresql_nulls_not_distinct=False`), preserving
+  non-default predicates, operator classes, storage parameters, tablespaces
+  and invalid-index flags. Unique constraints compare dialect options and
+  skip backing unique-constraint indexes to avoid duplicate-index failures.
+  Foreign-key reflection uses fail-closed warning handling and compares
+  constrained columns, referenced schema/table/columns, ondelete, onupdate,
+  match, deferrable and initially; default schema values are normalized.
+  Direction, collation and expression details fail closed when they cannot
+  be read reliably.
+- `tests/test_migrations.py`: added PostgreSQL-shaped reflection tests for
+  ASC/DESC, NULLS FIRST/LAST, default and non-default collations, expression
+  refusal, nested option normalization, unique-constraint options, backing
+  indexes, foreign-key option and warning drift, and a fake PostgreSQL engine
+  baseline with negative drift cases.
+- Updated docs to keep live PostgreSQL 16 compatibility explicitly unverified
+  until real PostgreSQL tests pass.
+
+**Tests.** `tests/test_migrations.py`: 39 passed, 0 warnings. No live
+PostgreSQL 16 server was run; PostgreSQL compatibility remains unverified.
+PostgreSQL-shaped tests use fake reflected data and `pg_catalog` rows, not a
+real server.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 1: dedicated PostgreSQL 16 migration CI
+
+**Why.** PostgreSQL 16 validation needed a real server, and missing
+PostgreSQL configuration had to fail instead of skipping tests.
+
+**What changed.**
+- `.github/workflows/ci.yml`: added `migrations-postgres` job with a
+  `postgres:16` service, CI-only credentials/database, explicit health wait,
+  `DATALENS_TEST_POSTGRES_REQUIRED=1`, `tests/test_migrations_postgres.py`
+  run with JUnit output, inventory check requiring at least 10 tests and zero
+  skips/failures/errors, and artifact upload. The backend job now ignores only
+  the PostgreSQL-only module and still runs all SQLite tests.
+- `tests/test_migrations_postgres.py` (new): 11 live PostgreSQL tests using a
+  disposable database per test. They cover fresh/repeated upgrade,
+  current/history/check, JSONB columns and operations, index direction/NULL
+  ordering/collation/predicates/INCLUDE/opclass/storage options, foreign keys
+  and delete actions, verified stamp, drift rejection, transactional rollback
+  after DDL failure, password redaction for malformed/unreachable/bad-credential
+  URLs, and downgrade.
+- Updated docs with verified live PostgreSQL 16 CI results.
+
+**Tests.** PostgreSQL 16.16 CI job: 11 passed; JUnit `tests=11 failures=0
+errors=0 skipped=0`. Backend CI job: 762 passed, 29 existing warnings
+(excludes PostgreSQL-only module). `tests/test_migrations.py`: 39 passed,
+0 warnings locally. Frontend, E2E and Docker CI checks passed.
+
+**Files:** `.github/workflows/ci.yml`, `tests/test_migrations_postgres.py`
+(new), `README.md`, `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`,
+`KNOWN_ISSUES.md`, `CHANGELOG.md`.

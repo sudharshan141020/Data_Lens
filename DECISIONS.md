@@ -135,3 +135,49 @@ both requirements is never reused; `ensure_owner()` fails closed.
   rows can remain if a queued publish fails after the owner row is written.
 - This decision does not make production Celery ready; F-2, F-4 and F-7 stay
   open and production Celery stays disabled.
+
+## ADR-003: Alembic baseline with verified stamping for existing databases
+
+### Context
+
+The schema was created by `create_all`, which cannot alter an existing table.
+The models already drifted once (`users.is_active`, `share_links` columns and
+index, `secret_values`), so an existing database cannot be assumed to match the
+current models.
+
+### Decision
+
+- Use a conventional root `alembic.ini` and `migrations/` layout. `env.py`
+  reads the URL through `app.database.db_url()`; no credential lives in config
+  or logs.
+- `0001_baseline` explicitly creates the five current model tables and is the
+  only revision. It contains no legacy repair and no deferred table.
+- `python -m app.migrate` keeps one CLI: `upgrade`, `current`, `history`,
+  `check`, `stamp`. A fresh empty database may `upgrade head`. An existing
+  database with no `alembic_version` table is refused by `upgrade`.
+- `stamp` compares the live schema (tables, columns, types, nullability,
+  defaults, primary keys, CHECK constraints, index semantics including
+  uniqueness, order, direction, NULL ordering, collation, predicates and
+  dialect options, unique rules with dialect options, and foreign keys with
+  constrained columns, referenced schema/table/columns, delete/update actions,
+  match, deferrability and initial ordering) with `Base.metadata` and refuses
+  any difference before writing the version row. PostgreSQL index-column
+  collation is read from `pg_catalog` (`indcollation`) and compared with the
+  column's declared/default collation. Uninspectable indexes or constraints
+  fail closed. It must be run explicitly after review; it is never automatic.
+- CLI configuration and engine creation run inside controlled error handling:
+  malformed or unreachable URLs return a non-zero exit code with a redacted
+  message and no traceback, and any created engine is disposed.
+- Baseline downgrade exists for disposable development/test databases only
+  and destroys all five tables.
+- `create_all()` stays temporarily for existing test fixtures; API and worker
+  startup do not run migrations.
+
+### Consequences
+
+- Drifted pre-`691d48f` or pre-`803e2e8` databases are refused rather than
+  silently upgraded; repairing them needs a separate reviewed migration.
+- PostgreSQL and SQLite use the same JSON/JSONB variant. PostgreSQL-shaped
+  tests cover the reflection helpers, and live PostgreSQL 16 migration tests
+  pass in the dedicated CI job.
+- Existing-database adoption and legacy repair stay open F-7 work.
