@@ -2138,3 +2138,33 @@ real server.
 **Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
 `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
 `CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 1: dedicated PostgreSQL 16 migration CI
+
+**Why.** PostgreSQL 16 validation needed a real server, and missing
+PostgreSQL configuration had to fail instead of skipping tests.
+
+**What changed.**
+- `.github/workflows/ci.yml`: added `migrations-postgres` job with a
+  `postgres:16` service, CI-only credentials/database, explicit health wait,
+  `DATALENS_TEST_POSTGRES_REQUIRED=1`, `tests/test_migrations_postgres.py`
+  run with JUnit output, inventory check requiring at least 10 tests and zero
+  skips/failures/errors, and artifact upload. The backend job now ignores only
+  the PostgreSQL-only module and still runs all SQLite tests.
+- `tests/test_migrations_postgres.py` (new): 11 live PostgreSQL tests using a
+  disposable database per test. They cover fresh/repeated upgrade,
+  current/history/check, JSONB columns and operations, index direction/NULL
+  ordering/collation/predicates/INCLUDE/opclass/storage options, foreign keys
+  and delete actions, verified stamp, drift rejection, transactional rollback
+  after DDL failure, password redaction for malformed/unreachable/bad-credential
+  URLs, and downgrade.
+- Updated docs with verified live PostgreSQL 16 CI results.
+
+**Tests.** PostgreSQL 16.16 CI job: 11 passed; JUnit `tests=11 failures=0
+errors=0 skipped=0`. Backend CI job: 762 passed, 29 existing warnings
+(excludes PostgreSQL-only module). `tests/test_migrations.py`: 39 passed,
+0 warnings locally. Frontend, E2E and Docker CI checks passed.
+
+**Files:** `.github/workflows/ci.yml`, `tests/test_migrations_postgres.py`
+(new), `README.md`, `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`,
+`KNOWN_ISSUES.md`, `CHANGELOG.md`.

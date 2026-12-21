@@ -311,14 +311,21 @@ Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged):
   `pg_catalog` (`indcollation`) and compared with the column's declared/default
   collation. Malformed URLs and engine failures return controlled redacted
   errors without tracebacks.
+- `.github/workflows/ci.yml` has a separate `migrations-postgres` job with a
+  PostgreSQL 16 service. It requires `DATALENS_TEST_POSTGRES_REQUIRED=1`,
+  fails when configuration is missing, checks JUnit output for zero
+  skips/failures/errors, and runs each test in a disposable database. The
+  backend job excludes only `tests/test_migrations_postgres.py` and still runs
+  the SQLite tests.
 - `Dockerfile` copies `migrations/` and `alembic.ini`; Compose `migrate` runs
   `upgrade head`. `create_all()` remains for existing test fixtures. No API,
   worker or Celery startup runs migrations automatically.
 
-Verified tests (2026-12-21, this workspace, PostgreSQL reflection hardening):
-`tests/test_migrations.py` 39 passed with 0 warnings, including
-PostgreSQL-shaped reflection tests for index direction/NULL ordering, catalog
-collation, dialect options, unique constraints, foreign keys and negative
-drift cases. No live PostgreSQL server was run; PostgreSQL compatibility is
-not verified. F-7 stays open for live PostgreSQL 16 tests (CI and local),
-existing-database adoption/stamping and legacy repair migrations.
+Verified tests (2026-12-21, this workspace and GitHub Actions): live
+PostgreSQL 16.16 `tests/test_migrations_postgres.py` **11 passed**, JUnit
+`tests=11 failures=0 errors=0 skipped=0`; `tests/test_migrations.py`
+**39 passed**, 0 warnings locally; full backend CI job **762 passed**, 29
+existing warnings (excludes PostgreSQL-only module); Frontend, E2E and Docker
+checks passed. F-7 stays open for existing-database adoption/stamping, legacy
+repair migrations and startup/deploy schema enforcement. No Stage 2 work or
+`client_sessions` change was started.

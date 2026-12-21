@@ -1479,6 +1479,15 @@ Stage 2 not started):
   compares constrained columns, referenced schema/table/columns, ondelete,
   onupdate, match, deferrable and initially; default schema values are
   normalized. Expression indexes and uninspectable details fail closed.
+- Dedicated PostgreSQL 16 CI (2026-12-21): `.github/workflows/ci.yml` adds
+  `migrations-postgres` with a `postgres:16` service, explicit health wait,
+  `DATALENS_TEST_POSTGRES_REQUIRED=1`, JUnit verification (zero skips,
+  failures and errors), and artifact upload. `tests/test_migrations_postgres.py`
+  creates a disposable `datalens_test_<uuid>` database per test and drops only
+  that database. The backend job excludes only that module and still runs the
+  SQLite tests. Live CI on PostgreSQL 16.16 passed all 11 tests; the backend
+  job passed 762 tests with 29 existing warnings; frontend, E2E and Docker
+  passed.
 - `create_all()` stays for the existing test fixtures. API, worker and Celery
   startup still do not run migrations; production Celery stays disabled.
 - Existing-database findings: no database file or `DATALENS_DB_*` target was
@@ -1489,12 +1498,12 @@ Stage 2 not started):
   before `691d48f`. Such a schema fails stamp verification and needs a separate
   repair decision later; it is not part of the baseline.
 
-Verified tests (2026-12-21): `tests/test_migrations.py` **39 passed**, 0
-warnings, including PostgreSQL-shaped reflection tests and negative drift
-cases. No live PostgreSQL 16 server was run; PostgreSQL compatibility is not
-verified until live PostgreSQL 16 tests pass.
+Verified tests (2026-12-21): live PostgreSQL 16.16
+`tests/test_migrations_postgres.py` **11 passed**, JUnit `tests=11 failures=0
+errors=0 skipped=0`; `tests/test_migrations.py` **39 passed**, 0 warnings;
+backend CI job **762 passed**, 29 existing warnings (PostgreSQL-only module
+excluded); frontend, E2E and Docker checks passed.
 
-Remaining F-7 work: live PostgreSQL 16 migration tests (CI service and local
-run), existing-database adoption/stamping, legacy drift repair decision,
-deploy-time pre-check gating, and the first real schema change
-(`client_sessions`).
+Remaining F-7 work: existing-database adoption/stamping, legacy drift repair
+decision, deploy-time pre-check gating, and the first real schema change
+(`client_sessions`) as separately approved Stage 2 work.

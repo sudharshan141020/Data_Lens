@@ -223,10 +223,11 @@ inspected reliably are refused. Malformed or unreachable database URLs return
 a controlled non-zero error with the password redacted. The baseline
 downgrade drops all five tables and is for disposable development and test
 databases only. Docker Compose runs `upgrade head` in the one-shot `migrate`
-service. PostgreSQL reflection is covered by PostgreSQL-shaped tests, but live
-PostgreSQL 16 tests have not run yet; PostgreSQL compatibility stays
-unverified until they pass. PostgreSQL migration tests are not in CI yet;
-local migration tests use SQLite.
+service. A dedicated `migrations-postgres` CI job runs live PostgreSQL 16
+migration tests against a disposable database per test, with zero skips
+required. The backend CI job continues to run the SQLite tests and excludes
+the PostgreSQL-only module. The live PostgreSQL 16 baseline, drift, stamping,
+JSONB, rollback and redaction tests pass in CI.
 
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,

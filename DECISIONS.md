@@ -178,8 +178,6 @@ current models.
 - Drifted pre-`691d48f` or pre-`803e2e8` databases are refused rather than
   silently upgraded; repairing them needs a separate reviewed migration.
 - PostgreSQL and SQLite use the same JSON/JSONB variant. PostgreSQL-shaped
-  tests cover the reflection logic, but no live PostgreSQL server has run;
-  PostgreSQL compatibility stays unverified until live PostgreSQL 16 tests
-  pass.
-- Live PostgreSQL CI migration tests and existing-database adoption stay open
-  F-7 work.
+  tests cover the reflection helpers, and live PostgreSQL 16 migration tests
+  pass in the dedicated CI job.
+- Existing-database adoption and legacy repair stay open F-7 work.
