@@ -1451,11 +1451,13 @@ Stage 2 not started):
   `history`, `check`, `stamp <revision>`. `upgrade` refuses an existing
   database with no `alembic_version` table. `stamp` compares tables, columns,
   types, nullability, defaults, primary keys, indexes (uniqueness, column
-  order, direction, collation, predicates and dialect options), CHECK
-  constraints, unique rules and foreign keys (with delete action) against
-  `Base.metadata`; it fails closed for expression or uninspectable indexes
-  and requires the head revision before writing anything. Compose's one-shot
-  `migrate` service now runs `upgrade head`.
+  order, direction, NULL ordering, collation, predicates and dialect options),
+  CHECK constraints, unique rules (with dialect options) and foreign keys
+  (constrained columns, referenced schema/table/columns, delete/update
+  actions, match, deferrability and initial ordering) against
+  `Base.metadata`; it fails closed for expression or uninspectable
+  indexes/constraints and requires the head revision before writing anything.
+  Compose's one-shot `migrate` service now runs `upgrade head`.
 - Review fixes (2026-12-19): `stamp`/`check` now compare CHECK constraints
   and index semantics, reject unexpected indexes and unique constraints, and
   fail closed when an index or constraint cannot be inspected. `upgrade`,
@@ -1464,6 +1466,19 @@ Stage 2 not started):
   and dispose created engines. Tests cover subprocess password-redaction
   failures and the missing drift cases; the legacy fixture is documented as a
   drift simulation, not an exact pre-`691d48f` schema.
+- PostgreSQL reflection hardening (2026-12-21): index signatures use reflected
+  `column_sorting` for ASC/DESC and NULLS FIRST/LAST, with identity checks for
+  `.desc()`/`.asc()`. PostgreSQL index-column collations are read from
+  `pg_catalog` (`indcollation`) and compared with each column's declared/
+  default collation. Dialect options normalize nested dicts with sorted keys
+  and PostgreSQL defaults (`postgresql_using="btree"`, empty
+  `postgresql_include`, `postgresql_nulls_not_distinct=False`) while keeping
+  non-default options. Unique constraints compare dialect options, and
+  backing unique-constraint indexes do not cause duplicate-index failures.
+  Foreign-key reflection is wrapped in fail-closed warning handling and
+  compares constrained columns, referenced schema/table/columns, ondelete,
+  onupdate, match, deferrable and initially; default schema values are
+  normalized. Expression indexes and uninspectable details fail closed.
 - `create_all()` stays for the existing test fixtures. API, worker and Celery
   startup still do not run migrations; production Celery stays disabled.
 - Existing-database findings: no database file or `DATALENS_DB_*` target was
@@ -1474,13 +1489,12 @@ Stage 2 not started):
   before `691d48f`. Such a schema fails stamp verification and needs a separate
   repair decision later; it is not part of the baseline.
 
-Verified tests (2026-12-19, after review fixes): `tests/test_migrations.py`
-**30 passed**, 0 warnings; persistence/jobs/secrets/ownership/storage-security
-**207 passed**, 18 existing warnings; full backend suite **753 passed**, 29
-existing warnings. `git diff --check` clean; SQLite autogenerate comparison
-shows no differences. PostgreSQL was not run; PostgreSQL compatibility is not
-verified.
+Verified tests (2026-12-21): `tests/test_migrations.py` **39 passed**, 0
+warnings, including PostgreSQL-shaped reflection tests and negative drift
+cases. No live PostgreSQL 16 server was run; PostgreSQL compatibility is not
+verified until live PostgreSQL 16 tests pass.
 
-Remaining F-7 work: PostgreSQL migration tests (CI service and local run),
-existing-database adoption/stamping, legacy drift repair decision, deploy-time
-pre-check gating, and the first real schema change (`client_sessions`).
+Remaining F-7 work: live PostgreSQL 16 migration tests (CI service and local
+run), existing-database adoption/stamping, legacy drift repair decision,
+deploy-time pre-check gating, and the first real schema change
+(`client_sessions`).

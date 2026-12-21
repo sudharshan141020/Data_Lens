@@ -157,10 +157,14 @@ current models.
   database with no `alembic_version` table is refused by `upgrade`.
 - `stamp` compares the live schema (tables, columns, types, nullability,
   defaults, primary keys, CHECK constraints, index semantics including
-  expressions, predicates and dialect options, unique rules, foreign keys and
-  delete actions) with `Base.metadata` and refuses any difference before
-  writing the version row. Uninspectable indexes or constraints fail closed.
-  It must be run explicitly after review; it is never automatic.
+  uniqueness, order, direction, NULL ordering, collation, predicates and
+  dialect options, unique rules with dialect options, and foreign keys with
+  constrained columns, referenced schema/table/columns, delete/update actions,
+  match, deferrability and initial ordering) with `Base.metadata` and refuses
+  any difference before writing the version row. PostgreSQL index-column
+  collation is read from `pg_catalog` (`indcollation`) and compared with the
+  column's declared/default collation. Uninspectable indexes or constraints
+  fail closed. It must be run explicitly after review; it is never automatic.
 - CLI configuration and engine creation run inside controlled error handling:
   malformed or unreachable URLs return a non-zero exit code with a redacted
   message and no traceback, and any created engine is disposed.
@@ -173,7 +177,9 @@ current models.
 
 - Drifted pre-`691d48f` or pre-`803e2e8` databases are refused rather than
   silently upgraded; repairing them needs a separate reviewed migration.
-- PostgreSQL and SQLite use the same JSON/JSONB variant; only SQLite migration
-  tests have run so far.
-- PostgreSQL CI migration tests and existing-database adoption stay open F-7
-  work.
+- PostgreSQL and SQLite use the same JSON/JSONB variant. PostgreSQL-shaped
+  tests cover the reflection logic, but no live PostgreSQL server has run;
+  PostgreSQL compatibility stays unverified until live PostgreSQL 16 tests
+  pass.
+- Live PostgreSQL CI migration tests and existing-database adoption stay open
+  F-7 work.

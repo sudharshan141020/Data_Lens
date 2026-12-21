@@ -2099,3 +2099,42 @@ PostgreSQL live migration compatibility remains unverified.
 **Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
 `DECISIONS.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
 `CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 1: PostgreSQL drift-detection hardening
+
+**Why.** Review found that PostgreSQL index direction, NULL ordering and
+collation, foreign-key options and nested dialect options were not compared
+reliably; some code assumed ASC and binary collation.
+
+**What changed.**
+- `app/migrate.py`: index signatures now use reflected `column_sorting` for
+  ASC/DESC and NULLS FIRST/LAST, with identity checks for `.desc()`/`.asc()`.
+  PostgreSQL index-column collations are read from `pg_catalog`
+  (`indcollation`) and compared with each column's declared/default
+  collation. Dialect options recursively normalize dicts with sorted keys and
+  PostgreSQL defaults (`postgresql_using="btree"`, empty
+  `postgresql_include`, `postgresql_nulls_not_distinct=False`), preserving
+  non-default predicates, operator classes, storage parameters, tablespaces
+  and invalid-index flags. Unique constraints compare dialect options and
+  skip backing unique-constraint indexes to avoid duplicate-index failures.
+  Foreign-key reflection uses fail-closed warning handling and compares
+  constrained columns, referenced schema/table/columns, ondelete, onupdate,
+  match, deferrable and initially; default schema values are normalized.
+  Direction, collation and expression details fail closed when they cannot
+  be read reliably.
+- `tests/test_migrations.py`: added PostgreSQL-shaped reflection tests for
+  ASC/DESC, NULLS FIRST/LAST, default and non-default collations, expression
+  refusal, nested option normalization, unique-constraint options, backing
+  indexes, foreign-key option and warning drift, and a fake PostgreSQL engine
+  baseline with negative drift cases.
+- Updated docs to keep live PostgreSQL 16 compatibility explicitly unverified
+  until real PostgreSQL tests pass.
+
+**Tests.** `tests/test_migrations.py`: 39 passed, 0 warnings. No live
+PostgreSQL 16 server was run; PostgreSQL compatibility remains unverified.
+PostgreSQL-shaped tests use fake reflected data and `pg_catalog` rows, not a
+real server.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.

@@ -303,18 +303,22 @@ Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged):
   no `alembic_version` table; `stamp` compares the live schema with
   `Base.metadata` and refuses drift before writing anything. Drift checks
   cover CHECK constraints, index semantics (uniqueness, order, direction,
-  collation, predicates, dialect options) and fail closed for expression or
-  uninspectable indexes. Malformed URLs and engine failures return controlled
-  redacted errors without tracebacks.
+  NULL ordering, collation, predicates, dialect options), unique-constraint
+  dialect options and foreign keys (constrained columns, referenced
+  schema/table/columns, delete/update actions, match, deferrability and
+  initial ordering), and fail closed for expression or uninspectable
+  indexes/constraints. On PostgreSQL, index-column collation is read from
+  `pg_catalog` (`indcollation`) and compared with the column's declared/default
+  collation. Malformed URLs and engine failures return controlled redacted
+  errors without tracebacks.
 - `Dockerfile` copies `migrations/` and `alembic.ini`; Compose `migrate` runs
   `upgrade head`. `create_all()` remains for existing test fixtures. No API,
   worker or Celery startup runs migrations automatically.
 
-Verified tests (2026-12-19, this workspace, after review fixes):
-`tests/test_migrations.py` 30 passed with 0 warnings;
-`tests/test_persistence.py`, `tests/test_jobs.py`, `tests/test_secrets.py`,
-`tests/test_ownership.py` and `tests/test_storage_security.py` 207 passed with
-18 existing warnings; full backend suite 753 passed with 29 existing warnings.
-Only SQLite migration runs were executed; PostgreSQL compatibility is not
-verified. F-7 stays open for PostgreSQL CI tests, existing-database
-adoption/stamping and legacy repair migrations.
+Verified tests (2026-12-21, this workspace, PostgreSQL reflection hardening):
+`tests/test_migrations.py` 39 passed with 0 warnings, including
+PostgreSQL-shaped reflection tests for index direction/NULL ordering, catalog
+collation, dialect options, unique constraints, foreign keys and negative
+drift cases. No live PostgreSQL server was run; PostgreSQL compatibility is
+not verified. F-7 stays open for live PostgreSQL 16 tests (CI and local),
+existing-database adoption/stamping and legacy repair migrations.
