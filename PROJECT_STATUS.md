@@ -329,3 +329,36 @@ existing warnings (excludes PostgreSQL-only module); Frontend, E2E and Docker
 checks passed. F-7 stays open for existing-database adoption/stamping, legacy
 repair migrations and startup/deploy schema enforcement. No Stage 2 work or
 `client_sessions` change was started.
+
+## F-7 Stage 2A — existing-database adoption and Compose startup (2026-12-21)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR pending review;
+Stage 2B not started):
+
+- `python -m app.migrate adopt <revision>` explicitly verifies an existing
+  unversioned database against the named revision and stamps it only on an
+  exact match. `stamp` remains a compatibility alias.
+- The expected schema for a named revision is replayed from the migration
+  chain up to that revision, so `0001_baseline` stays verifiable when later
+  revisions exist. Unsupported replay operations fail closed. Verification
+  still checks every table, column, type, default, constraint, index and
+  foreign key, including PostgreSQL collation and index semantics.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting (empty by default) lets the
+  Compose `migrate` service verify and adopt before `upgrade head`. It never
+  skips verification and does nothing to fresh or already-versioned databases.
+- Docker Compose keeps `upgrade head` as the `migrate` command. Fresh empty
+  volumes create the schema. Existing volumes need explicit adoption after a
+  backup; no volume is ever dropped, reset or overwritten automatically.
+- Historical schema inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`; `691d48f`
+  still lacked `secret_values`; schemas from `803e2e8` onward match the
+  baseline when verification finds no differences. Incompatible schemas are
+  refused and need a separate reviewed repair plan.
+- `docs/DB_ADOPTION_AND_DEPLOY.md` documents inventory, backup and restore
+  checks, fresh versus existing identification, verified adoption, drifted
+  legacy handling, migration execution, pre-deployment checks, version
+  compatibility and rollback/recovery.
+- No new schema revision, `client_sessions` work, repair migration, production
+  database change, Render change or Celery enablement.

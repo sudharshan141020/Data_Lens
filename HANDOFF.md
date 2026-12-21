@@ -1507,3 +1507,39 @@ excluded); frontend, E2E and Docker checks passed.
 Remaining F-7 work: existing-database adoption/stamping, legacy drift repair
 decision, deploy-time pre-check gating, and the first real schema change
 (`client_sessions`) as separately approved Stage 2 work.
+
+## F-7 Stage 2A — existing-database adoption and Compose startup (2026-12-21)
+
+Implemented on branch `f7-stage2a-adoption-gate` (not merged; Stage 2B not
+started):
+
+- `app/migrate.py`: added `adopt <revision>` (with `stamp` kept as a
+  compatibility alias). Adoption replays the migration chain up to the named
+  revision into expected metadata, runs the full strict schema comparison
+  against that revision, and stamps only on an exact match. It preserves all
+  rows and objects and writes only `alembic_version`. The previous head-only
+  stamp restriction is removed, so `0001_baseline` remains verifiable when a
+  later revision exists. Unsupported replay operations fail closed.
+- `upgrade head` still refuses existing unversioned databases by default. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting names a revision; when set,
+  `upgrade` runs the same verified adoption before applying upgrades. Empty by
+  default; it never bypasses verification and skips fresh/versioned databases.
+- `docker-compose.yml`: the one-shot `migrate` service still runs
+  `upgrade head`; it now passes `DATALENS_MIGRATE_ADOPT_REVISION` (default
+  empty). Fresh volumes create the schema. Existing volumes need explicit
+  adoption after a backup, either with
+  `docker compose run --rm migrate python -m app.migrate adopt 0001_baseline`
+  or the opt-in one-start setting. API, worker and beat still wait for migrate
+  and never run migrations themselves.
+- Historical compatibility: `79ecdf3` had `users.is_active` and lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`;
+  `691d48f` still lacked `secret_values`; `803e2e8` onward match the baseline
+  only when live verification finds no differences. Drifted schemas are
+  refused with exact differences and need a separate reviewed repair plan.
+- Added `docs/DB_ADOPTION_AND_DEPLOY.md` and tests for fresh/opt-in Compose
+  startup, explicit adoption, data preservation, drift refusal, historical
+  legacy shapes, later revisions, repeated adoption and password redaction
+  on SQLite and PostgreSQL 16. No new schema revision, `client_sessions`,
+  repair migration, production database change, Render change or Celery
+  enablement.

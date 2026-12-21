@@ -205,29 +205,43 @@ python -m app.migrate upgrade head          # fresh empty database, or apply new
 python -m app.migrate current               # current revision
 python -m app.migrate history               # list revisions
 python -m app.migrate check                 # at head and schema matches the models
-python -m app.migrate stamp 0001_baseline   # existing unversioned schema, verified first
+python -m app.migrate adopt 0001_baseline   # existing unversioned schema, verified first
+python -m app.migrate stamp 0001_baseline   # compatibility alias for adopt
 ```
 
 An existing database with no `alembic_version` table is never upgraded or
-stamped automatically. `stamp` compares the live schema with the SQLAlchemy
-models and refuses any drift: missing or extra tables, columns, CHECK
-constraints, indexes, unique rules or foreign keys. Index checks compare
-uniqueness, column order, sort direction, NULL ordering, collation,
-partial-index predicates and dialect options; on PostgreSQL the index-column
-collation is read from `pg_catalog` (`indcollation`) and compared with the
-column's declared/default collation. Foreign-key checks compare constrained
-columns, referenced schema/table/columns, delete/update actions, match,
-deferrability and initial ordering. Unique constraints include their dialect
-options. Expression indexes or other indexes and constraints that cannot be
-inspected reliably are refused. Malformed or unreachable database URLs return
-a controlled non-zero error with the password redacted. The baseline
-downgrade drops all five tables and is for disposable development and test
-databases only. Docker Compose runs `upgrade head` in the one-shot `migrate`
-service. A dedicated `migrations-postgres` CI job runs live PostgreSQL 16
-migration tests against a disposable database per test, with zero skips
-required. The backend CI job continues to run the SQLite tests and excludes
-the PostgreSQL-only module. The live PostgreSQL 16 baseline, drift, stamping,
-JSONB, rollback and redaction tests pass in CI.
+stamped automatically. `adopt` (and its `stamp` alias) replays the migration
+scripts up to the named revision, compares the complete live schema with that
+expected revision, and refuses any drift: missing or extra tables, columns,
+CHECK constraints, indexes, unique rules or foreign keys. A named revision can
+be adopted even when later revisions exist. Index checks compare uniqueness,
+column order, sort direction, NULL ordering, collation, partial-index
+predicates and dialect options; on PostgreSQL the index-column collation is
+read from `pg_catalog` (`indcollation`) and compared with the column's
+declared/default collation. Foreign-key checks compare constrained columns,
+referenced schema/table/columns, delete/update actions, match, deferrability
+and initial ordering. Unique constraints include their dialect options.
+Expression indexes or other indexes and constraints that cannot be inspected
+reliably are refused. Adoption preserves every row and object and writes only
+`alembic_version`. Malformed or unreachable database URLs return a controlled
+non-zero error with the password redacted. The baseline downgrade drops all
+five tables and is for disposable development and test databases only.
+
+Docker Compose runs `upgrade head` in the one-shot `migrate` service. A fresh
+empty volume creates the schema. An existing unversioned volume is refused by
+`upgrade head` until it is adopted explicitly with
+`docker compose run --rm migrate python -m app.migrate adopt 0001_baseline`, or
+for one start with the opt-in `DATALENS_MIGRATE_ADOPT_REVISION=0001_baseline`
+setting (empty and disabled by default). That setting still runs full schema
+verification and refuses drift. See
+[`docs/DB_ADOPTION_AND_DEPLOY.md`](docs/DB_ADOPTION_AND_DEPLOY.md) for the
+adoption and deployment runbook. API and worker startup still do not run
+migrations.
+
+A dedicated `migrations-postgres` CI job runs live PostgreSQL 16 migration
+tests against a disposable database per test, with zero skips required. The
+backend CI job continues to run the SQLite tests and excludes the
+PostgreSQL-only module.
 
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,

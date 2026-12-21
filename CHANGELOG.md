@@ -2168,3 +2168,46 @@ errors=0 skipped=0`. Backend CI job: 762 passed, 29 existing warnings
 **Files:** `.github/workflows/ci.yml`, `tests/test_migrations_postgres.py`
 (new), `README.md`, `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`,
 `KNOWN_ISSUES.md`, `CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 2A: verified adoption and Compose startup fix
+
+**Why.** Existing Docker Compose volumes created before Alembic had tables but
+no `alembic_version` table. The migrate service refused `upgrade head`, so the
+API and worker did not start. Existing databases also needed an explicit,
+verified way to be stamped at a named revision, including `0001_baseline`
+when later revisions exist.
+
+**What changed.**
+- `app/migrate.py`: added `adopt <revision>` (and kept `stamp` as a
+  compatibility alias). Adoption replays the migration chain up to the named
+  revision, compares the complete live schema with that expected revision,
+  and stamps only on an exact match. Existing rows and objects stay untouched.
+  Unsupported replay operations fail closed.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting allows the Compose migrate
+  service to verify and adopt that revision before `upgrade head`. It is empty
+  and disabled by default and never bypasses schema verification.
+- `docker-compose.yml` and `.env.example`: exposed the opt-in setting and
+  documented explicit adoption for existing volumes. `migrate` still runs
+  `upgrade head`; API and worker never run migrations. No volume is dropped,
+  reset or overwritten.
+- Historical inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`;
+  `691d48f` still lacked `secret_values`; schemas from `803e2e8` onward match
+  the baseline only when verification finds no differences. Drifted schemas
+  are refused and need a separate reviewed repair plan.
+- Added `docs/DB_ADOPTION_AND_DEPLOY.md`: inventory, backup/restore checks,
+  fresh versus existing identification, adoption, drifted legacy handling,
+  migration execution, pre-deployment checks, version compatibility and
+  rollback/recovery.
+- Tests cover fresh and opt-in Compose startup, explicit adoption with data
+  preservation, repeated adoption and upgrade, drift refusal, historical
+  legacy shapes, adoption at a named revision with later revisions, and
+  password redaction on SQLite and PostgreSQL 16.
+
+**Files:** `app/migrate.py`, `docker-compose.yml`, `.env.example`,
+`docs/DB_ADOPTION_AND_DEPLOY.md` (new), `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
