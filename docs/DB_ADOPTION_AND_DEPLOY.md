@@ -162,13 +162,19 @@ For an incompatible schema:
 
 1. Keep the backup and preserve every row and object.
 2. Do not use `stamp`, do not reset the volume, and do not run a downgrade.
-3. Capture the exact difference list from `python -m app.migrate adopt 0001_baseline`.
-4. Write a separate reviewed repair plan or repair migration for that legacy
-   version. A repair must add or change only the missing objects, preserve
-   existing rows and have its own tests and approval. This stage does not
-   execute one.
-5. After the repair, run the same adoption verification again. Do not mark the
-   database adopted until `check` passes.
+3. Capture the exact difference list safely: restore the verified backup to a
+   separate disposable database and run `python -m app.migrate adopt 0001_baseline`
+   there. On drift it refuses and prints the exact differences without
+   changing the live database. Do not run adoption on live just to inspect it.
+4. Use the separate reviewed plans in
+   [`LEGACY_DB_REPAIR_PLANS.md`](LEGACY_DB_REPAIR_PLANS.md) for the known
+   legacy shapes. Those plans are documentation and planning only; no repair
+   migration or repair SQL is implemented or executed. If live inspection
+   shows any other drift pattern, stop and write a separate reviewed plan.
+5. After an approved repair, verify the schema, data preservation, indexes,
+   constraints, foreign keys, nullability and defaults again. Stamp only when
+   verification finds an exact match; do not mark the database adopted until
+   `check` passes.
 
 For a disposable local database with no data that must be kept, recreating the
 volume is a separate, explicitly approved destructive action. It is not part

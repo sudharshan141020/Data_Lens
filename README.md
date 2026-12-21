@@ -235,8 +235,11 @@ for one start with the opt-in `DATALENS_MIGRATE_ADOPT_REVISION=0001_baseline`
 setting (empty and disabled by default). That setting still runs full schema
 verification and refuses drift. See
 [`docs/DB_ADOPTION_AND_DEPLOY.md`](docs/DB_ADOPTION_AND_DEPLOY.md) for the
-adoption and deployment runbook. API and worker startup still do not run
-migrations.
+adoption and deployment runbook, and
+[`docs/LEGACY_DB_REPAIR_PLANS.md`](docs/LEGACY_DB_REPAIR_PLANS.md) for the
+separate planning-only legacy repair and adoption plans. No repair migration
+or repair SQL is implemented or executed. API and worker startup still do not
+run migrations.
 
 A dedicated `migrations-postgres` CI job runs live PostgreSQL 16 migration
 tests against a disposable database per test, with zero skips required. The
