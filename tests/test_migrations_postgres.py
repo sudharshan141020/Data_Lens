@@ -112,11 +112,11 @@ def _tables(engine) -> set[str]:
     return set(inspect(engine).get_table_names())
 
 
-def _counts(engine) -> dict[str, int]:
+def _counts(engine, tables=EXPECTED_TABLES) -> dict[str, int]:
     with engine.connect() as connection:
         return {
             table: connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
-            for table in sorted(EXPECTED_TABLES)
+            for table in sorted(tables)
         }
 
 
