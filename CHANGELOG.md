@@ -2168,3 +2168,119 @@ errors=0 skipped=0`. Backend CI job: 762 passed, 29 existing warnings
 **Files:** `.github/workflows/ci.yml`, `tests/test_migrations_postgres.py`
 (new), `README.md`, `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`,
 `KNOWN_ISSUES.md`, `CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 2A: verified adoption and Compose startup fix
+
+**Why.** Existing Docker Compose volumes created before Alembic had tables but
+no `alembic_version` table. The migrate service refused `upgrade head`, so the
+API and worker did not start. Existing databases also needed an explicit,
+verified way to be stamped at a named revision, including `0001_baseline`
+when later revisions exist.
+
+**What changed.**
+- `app/migrate.py`: added `adopt <revision>` (and kept `stamp` as a
+  compatibility alias). Adoption replays the migration chain up to the named
+  revision, compares the complete live schema with that expected revision,
+  and stamps only on an exact match. Existing rows and objects stay untouched.
+  Unsupported replay operations fail closed.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting allows the Compose migrate
+  service to verify and adopt that revision before `upgrade head`. It is empty
+  and disabled by default and never bypasses schema verification.
+- `docker-compose.yml` and `.env.example`: exposed the opt-in setting and
+  documented explicit adoption for existing volumes. `migrate` still runs
+  `upgrade head`; API and worker never run migrations. No volume is dropped,
+  reset or overwritten.
+- Historical inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`;
+  `691d48f` still lacked `secret_values`; schemas from `803e2e8` onward match
+  the baseline only when verification finds no differences. Drifted schemas
+  are refused and need a separate reviewed repair plan.
+- Added `docs/DB_ADOPTION_AND_DEPLOY.md`: inventory, backup/restore checks,
+  fresh versus existing identification, adoption, drifted legacy handling,
+  migration execution, pre-deployment checks, version compatibility and
+  rollback/recovery.
+- Tests cover fresh and opt-in Compose startup, explicit adoption with data
+  preservation, repeated adoption and upgrade, drift refusal, historical
+  legacy shapes, adoption at a named revision with later revisions, and
+  password redaction on SQLite and PostgreSQL 16.
+
+**Files:** `app/migrate.py`, `docker-compose.yml`, `.env.example`,
+`docs/DB_ADOPTION_AND_DEPLOY.md` (new), `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
+
+## 2026-12-25 — F-7 Stage 2A: read-only schema verify command
+
+**Why.** Operators needed to compare a live database with a named revision
+without risking a stamp or schema/data change. Adoption verifies and stamps on
+an exact match, so it cannot be used only to inspect a database.
+
+**What changed.**
+- `app/migrate.py`: added `python -m app.migrate verify <revision>`. It reuses
+the existing named-revision replay and strict `schema_differences` comparison
+used by adoption, reports exact missing/unexpected tables, columns, indexes and
+constraints, and exits 0 only on an exact match. Invalid or unreplayable
+revisions and inspection errors fail closed with a non-zero exit code and
+redacted passwords.
+- Strict read-only connection path: SQLite uses URI `mode=ro` plus
+`PRAGMA query_only=ON` on every connection; PostgreSQL uses
+`default_transaction_read_only=on`. The command confirms read-only state before
+comparing and never writes `alembic_version`, never calls `stamp`, `upgrade`,
+`downgrade` or repair, and never creates, drops or changes schema objects or
+data.
+- Tests cover SQLite and live PostgreSQL 16: exact baseline match, missing and
+unexpected tables/columns, index direction/collation/predicate drift,
+CHECK/unique/foreign-key constraint drift, invalid and unreplayable revisions,
+password redaction, read-only enforcement and fail-closed checks, existing
+data and `alembic_version` preservation, and comparison with a named revision
+when later revisions exist.
+- `.github/workflows/ci.yml`: extended the PostgreSQL 16 job inventory to
+require 25 tests and at least 9 verify tests, with zero skips/failures/errors.
+- Updated CLI documentation and examples in `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md` and `docs/LEGACY_DB_REPAIR_PLANS.md`, and
+recorded the decision in `DECISIONS.md` (ADR-005). No repair migration or SQL
+was added or executed; adoption safety rules, Compose defaults, retention,
+production Celery and Render configuration are unchanged.
+
+**Tests.** `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+PostgreSQL 16 CI job: 25 passed; JUnit `tests=25 verify_tests=9 failures=0
+errors=0 skipped=0`. Backend CI job: 789 passed, 29 warnings (excludes
+PostgreSQL-only module). Frontend, E2E and Docker CI checks passed.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `docs/LEGACY_DB_REPAIR_PLANS.md`,
+`DECISIONS.md`, `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.
+
+## 2026-12-25 — F-7 Stage 2A: read-only legacy database verification checklist
+
+**Why.** Operators need one safe, repeatable procedure to run
+`python -m app.migrate verify 0001_baseline` on an existing database and keep
+evidence for a separate repair review.
+
+**What changed.**
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`. It covers confirming the
+  connection target without exposing credentials, confirming a verified
+  backup, recording the engine and version, running the read-only verify
+  command, capturing exact output and exit code, classifying the result as
+  matching, known legacy drift or unexpected drift, recording evidence, and
+  confirming that the database was not stamped or changed.
+- Includes SQLite and PostgreSQL examples, safe SQLite file checks, and
+  PostgreSQL password handling through `.pgpass` or a no-echo prompt. It
+  states that `adopt`, `stamp`, `upgrade`, repair SQL and destructive commands
+  are not part of the checklist.
+- Linked the checklist from `README.md` and
+  `docs/DB_ADOPTION_AND_DEPLOY.md`. No application, migration, test, Compose or
+  CI code changed. No database was connected to, adopted or modified, and no
+  repair SQL or repair migration was created or executed.
+
+**Tests.** Documentation-only change. `git diff --check` passed. Documentation
+commit `a7650a7` CI run `51746971881`: all 5 jobs passed.
+
+**Files:** `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.

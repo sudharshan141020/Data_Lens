@@ -12,18 +12,24 @@ production-readiness claim.
   limit.
 - **F-4 — Object written before the row is committed.** A queued upload's
   object is written before its job row commits.
-- **F-7 — Versioned migrations (Stage 1 only).** Alembic baseline
-  `0001_baseline` and the `python -m app.migrate` CLI are in place. `upgrade`
-  refuses an existing database with no `alembic_version` table; `stamp`
-  verifies the schema against the models first and refuses drift, including
-  CHECK constraints, index semantics (direction, NULL ordering, collation,
+- **F-7 — Versioned migrations (Stage 1 and Stage 2A).** Alembic baseline
+  `0001_baseline` and the `python -m app.migrate` CLI are in place. `verify`
+  compares the live schema with a named revision through a read-only
+  connection and never writes or stamps. `adopt` (and its `stamp` alias)
+  replays the migration chain to a named revision and verifies the complete
+  live schema before stamping. `upgrade` still refuses
+  an existing database with no `alembic_version` table unless the explicit
+  `DATALENS_MIGRATE_ADOPT_REVISION` setting names a revision; that setting does
+  not bypass verification. Verification refuses drift, including CHECK
+  constraints, index semantics (direction, NULL ordering, collation,
   predicates and dialect options), unique-constraint options and foreign-key
   options, and fails closed for expression or uninspectable indexes and
-  constraints. PostgreSQL reflection behavior is covered by PostgreSQL-shaped
-  tests, using `pg_catalog` (`indcollation`) collation data, and live
-  PostgreSQL 16 migration tests pass in the dedicated CI job (11 tests, zero
-  skips). Still open: adoption and stamping of any real existing database,
-  legacy schema repair migrations, and startup/deploy schema enforcement.
+  constraints or migration operations that cannot be replayed. The Docker
+  Compose `migrate` service keeps `upgrade head` as the default; existing
+  unversioned volumes require explicit adoption after a backup. Still open:
+  legacy schema repair migrations for drifted pre-`803e2e8` databases,
+  production pipeline schema gating, and F-7 Stage 2B (`client_sessions`).
+  No real existing database was inspected or changed in Stage 2A.
 - **Production Celery remains disabled.** Do not enable it until F-2 is
   resolved, the F-3 ownership work has passed review, and production use is
   approved.

@@ -26,7 +26,7 @@ from alembic.runtime.migration import MigrationContext
 from psycopg2 import sql
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app import migrate
 from app.database import create_all, make_engine, reset_engine
@@ -112,11 +112,11 @@ def _tables(engine) -> set[str]:
     return set(inspect(engine).get_table_names())
 
 
-def _counts(engine) -> dict[str, int]:
+def _counts(engine, tables=EXPECTED_TABLES) -> dict[str, int]:
     with engine.connect() as connection:
         return {
             table: connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
-            for table in sorted(EXPECTED_TABLES)
+            for table in sorted(tables)
         }
 
 
@@ -185,6 +185,34 @@ def _write_script_config(tmp_path, extra_modules: dict[str, str]) -> Path:
     with config_path.open("w") as handle:
         parser.write(handle)
     return config_path
+
+
+ADD_COLUMN_0002 = (
+    "revision = '0002_add_column'\n"
+    "down_revision = '0001_baseline'\n"
+    "branch_labels = None\n"
+    "depends_on = None\n"
+    "from alembic import op\n"
+    "import sqlalchemy as sa\n"
+    "def upgrade():\n"
+    "    op.add_column('users', "
+    "sa.Column('nickname', sa.String(length=50), nullable=True))\n"
+    "def downgrade():\n"
+    "    pass\n"
+)
+
+
+UNSUPPORTED_0002 = (
+    "revision = '0002_execute'\n"
+    "down_revision = '0001_baseline'\n"
+    "branch_labels = None\n"
+    "depends_on = None\n"
+    "from alembic import op\n"
+    "def upgrade():\n"
+    "    op.execute('UPDATE users SET is_active = true')\n"
+    "def downgrade():\n"
+    "    pass\n"
+)
 
 
 FAIL_DDL_0002 = (
@@ -532,6 +560,188 @@ def test_postgresql_verified_stamp_accepts_matching_schema_and_preserves_data(
     assert migrate.main(["check"]) == 0
 
 
+def test_postgresql_explicit_adoption_preserves_rows_and_is_repeatable(
+    postgres_url, monkeypatch, capsys
+):
+    monkeypatch.delenv(migrate.ADOPT_REVISION_ENV, raising=False)
+    create_all(postgres_url)
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["adopt", "0001_baseline"]) == 0
+    output = capsys.readouterr().out
+    assert "Verified existing schema" in output
+    assert "0001_baseline" in output
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+            assert (
+                connection.execute(
+                    text("SELECT email FROM users WHERE id = 'u1'")
+                ).scalar_one()
+                == "user@example.com"
+            )
+    finally:
+        engine.dispose()
+    assert migrate.main(["check"]) == 0
+    capsys.readouterr()
+
+    assert migrate.main(["adopt", "0001_baseline"]) == 1
+    assert "Refusing to adopt" in capsys.readouterr().err
+    assert migrate.main(["upgrade", "head"]) == 0
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_existing_unversioned_requires_explicit_adoption(
+    postgres_url, monkeypatch, capsys
+):
+    monkeypatch.delenv(migrate.ADOPT_REVISION_ENV, raising=False)
+    create_all(postgres_url)
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["upgrade", "head"]) == 1
+    error = capsys.readouterr().err
+    assert "Refusing to upgrade an existing database" in error
+    assert migrate.ADOPT_REVISION_ENV in error
+    engine = make_engine(postgres_url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine) == before
+    finally:
+        engine.dispose()
+
+    monkeypatch.setenv(migrate.ADOPT_REVISION_ENV, "0001_baseline")
+    assert migrate.main(["upgrade", "head"]) == 0
+    captured = capsys.readouterr()
+    assert "Verified existing schema" in captured.out
+    assert "Database upgraded to 0001_baseline." in captured.err
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+    assert migrate.main(["upgrade", "head"]) == 0
+
+
+@pytest.mark.parametrize("legacy", ["691d48f", "79ecdf3"])
+def test_postgresql_legacy_schema_is_refused_and_preserves_data(
+    postgres_url, monkeypatch, capsys, legacy
+):
+    monkeypatch.delenv(migrate.ADOPT_REVISION_ENV, raising=False)
+    create_all(postgres_url)
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE secret_values")
+            if legacy == "79ecdf3":
+                connection.exec_driver_sql("DROP INDEX ix_share_links_creator_key_hash")
+                connection.exec_driver_sql("DROP INDEX ix_share_links_expires_at")
+                connection.exec_driver_sql(
+                    "ALTER TABLE share_links DROP COLUMN creator_key_hash"
+                )
+                connection.exec_driver_sql(
+                    "ALTER TABLE share_links DROP COLUMN size_bytes"
+                )
+        before = _counts(engine, EXPECTED_TABLES - {"secret_values"})
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["adopt", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "Refusing to adopt" in error
+    assert "missing table: secret_values" in error
+    if legacy == "79ecdf3":
+        assert "share_links: missing column creator_key_hash" in error
+        assert "share_links: missing column size_bytes" in error
+        assert "missing index ix_share_links_expires_at" in error
+        assert "missing index ix_share_links_creator_key_hash" in error
+        assert "users: missing column is_active" not in error
+
+    engine = make_engine(postgres_url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine, EXPECTED_TABLES - {"secret_values"}) == before
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_adoption_at_named_baseline_with_later_revision(
+    postgres_url, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.delenv(migrate.ADOPT_REVISION_ENV, raising=False)
+    create_all(postgres_url)
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    config_path = _write_script_config(
+        tmp_path, {"0002_add_column.py": ADD_COLUMN_0002}
+    )
+    monkeypatch.setattr(
+        migrate, "_alembic_config", lambda: Config(str(config_path))
+    )
+
+    assert migrate.main(["adopt", "head"]) == 1
+    error = capsys.readouterr().err
+    assert "Refusing to adopt" in error
+    assert "users: missing column nickname" in error
+    engine = make_engine(postgres_url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["adopt", "0001_baseline"]) == 0
+    capsys.readouterr()
+    assert migrate.main(["upgrade", "head"]) == 0
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        columns = {column["name"] for column in inspect(engine).get_columns("users")}
+        assert "nickname" in columns
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0002_add_column"
+            )
+    finally:
+        engine.dispose()
+
+
 def test_postgresql_stamp_refuses_drifted_schema_and_preserves_data(
     postgres_url, capsys
 ):
@@ -621,6 +831,8 @@ def test_postgresql_password_redaction(postgres_url):
         (["upgrade", "head"], "Migration failed:"),
         (["current"], "Could not read current revision:"),
         (["check"], "Check failed:"),
+        (["verify", "head"], "Verification failed:"),
+        (["adopt", "head"], "Adoption failed:"),
         (["stamp", "head"], "Stamp failed:"),
     ]
     for kind, url in urls.items():
@@ -644,6 +856,385 @@ def test_postgresql_password_redaction(postgres_url):
             )
             assert expected_prefix in combined, (kind, args, combined)
             assert "Database:" in combined, (kind, args, combined)
+
+
+def test_postgresql_verify_matches_baseline_without_changing_data_or_revision(
+    postgres_url, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    captured = capsys.readouterr()
+    password = make_url(postgres_url).password
+    assert password and password not in captured.out + captured.err
+    assert "Schema matches revision 0001_baseline." in captured.out
+    assert "Database:" in captured.err
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+            assert (
+                connection.execute(
+                    text("SELECT email FROM users WHERE id = 'u1'")
+                ).scalar_one()
+                == "user@example.com"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_matches_unversioned_database_without_stamping(
+    postgres_url, capsys
+):
+    create_all(postgres_url)
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    assert "Schema matches revision 0001_baseline." in capsys.readouterr().out
+
+    engine = make_engine(postgres_url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine) == before
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_detects_index_direction_collation_and_predicate_drift(
+    postgres_url, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP INDEX ix_share_links_expires_at")
+            connection.exec_driver_sql(
+                "CREATE INDEX ix_share_links_expires_at "
+                "ON share_links (expires_at DESC)"
+            )
+            connection.exec_driver_sql("DROP INDEX ix_users_email")
+            connection.exec_driver_sql(
+                'CREATE UNIQUE INDEX ix_users_email ON users '
+                '(email COLLATE "C") WHERE id IS NOT NULL'
+            )
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0001_baseline:" in error
+    assert "share_links: missing index ix_share_links_expires_at" in error
+    assert "share_links: unexpected index ix_share_links_expires_at" in error
+    assert "desc nulls_first" in error
+    assert "users: missing index ix_users_email" in error
+    assert "users: unexpected index ix_users_email" in error
+    assert "collate c" in error
+    assert "postgresql_where" in error
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_detects_foreign_key_and_check_constraint_drift(
+    postgres_url, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+        with engine.begin() as connection:
+            fk_name = connection.execute(
+                text(
+                    "SELECT conname FROM pg_constraint "
+                    "WHERE conrelid = 'datasets'::regclass AND contype = 'f'"
+                )
+            ).scalar_one()
+            quoted = fk_name.replace('"', '""')
+            connection.exec_driver_sql(
+                f'ALTER TABLE datasets DROP CONSTRAINT "{quoted}"'
+            )
+            connection.exec_driver_sql(
+                "ALTER TABLE users ADD CONSTRAINT ck_users_active "
+                "CHECK (is_active IN (true, false))"
+            )
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0001_baseline:" in error
+    assert (
+        "datasets: missing foreign key ['owner_id'] -> users['id'] "
+        "(ondelete=cascade)" in error
+    )
+    assert "users: unexpected check constraint ck_users_active" in error
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_rejects_missing_and_unexpected_objects_and_preserves_data(
+    postgres_url, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE stray (id INTEGER PRIMARY KEY)")
+            connection.exec_driver_sql("ALTER TABLE users ADD COLUMN extra TEXT")
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "unexpected table: stray" in error
+    assert "users: unexpected column extra" in error
+
+    engine = make_engine(postgres_url)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE stray")
+            connection.exec_driver_sql("ALTER TABLE users DROP COLUMN extra")
+            connection.exec_driver_sql("DROP TABLE secret_values")
+        before = _counts(engine, EXPECTED_TABLES - {"secret_values"})
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "missing table: secret_values" in error
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine, EXPECTED_TABLES - {"secret_values"}) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_rejects_invalid_and_unreplayable_revisions(
+    postgres_url, tmp_path, monkeypatch, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "does_not_exist"]) == 1
+    assert (
+        "Verification failed: unknown revision 'does_not_exist'."
+        in capsys.readouterr().err
+    )
+
+    config_path = _write_script_config(
+        tmp_path, {"0002_execute.py": UNSUPPORTED_0002}
+    )
+    monkeypatch.setattr(
+        migrate, "_alembic_config", lambda: Config(str(config_path))
+    )
+    assert migrate.main(["verify", "head"]) == 1
+    error = capsys.readouterr().err
+    assert "Verification failed:" in error
+    assert "cannot be replayed" in error
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_compares_named_revision_not_head(
+    postgres_url, tmp_path, monkeypatch, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    config_path = _write_script_config(
+        tmp_path, {"0002_add_column.py": ADD_COLUMN_0002}
+    )
+    monkeypatch.setattr(
+        migrate, "_alembic_config", lambda: Config(str(config_path))
+    )
+
+    assert migrate.main(["verify", "head"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0002_add_column:" in error
+    assert "users: missing column nickname" in error
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    assert "Schema matches revision 0001_baseline." in capsys.readouterr().out
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_read_only_engine_rejects_writes(postgres_url):
+    assert migrate.main(["upgrade", "head"]) == 0
+
+    engine = make_engine(postgres_url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    read_only_engine = migrate._make_read_only_engine(postgres_url)
+    try:
+        with read_only_engine.connect() as connection:
+            assert connection.exec_driver_sql("SHOW transaction_read_only").scalar() == "on"
+            assert (
+                connection.exec_driver_sql("SHOW default_transaction_read_only").scalar()
+                == "on"
+            )
+        for statement in [
+            "INSERT INTO secret_values (name, ciphertext) VALUES ('ro-probe', 'x')",
+            "UPDATE users SET is_active = false",
+            "CREATE TABLE ro_probe (id INTEGER PRIMARY KEY)",
+        ]:
+            with read_only_engine.connect() as connection:
+                with pytest.raises(SQLAlchemyError) as exc:
+                    connection.exec_driver_sql(statement)
+                assert "read-only transaction" in str(exc.value).lower()
+    finally:
+        read_only_engine.dispose()
+
+    engine = make_engine(postgres_url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_verify_fails_closed_when_read_only_is_not_confirmed(
+    postgres_url, monkeypatch, capsys
+):
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(postgres_url)
+    try:
+        with engine.connect() as connection:
+            assert (
+                str(
+                    connection.exec_driver_sql("SHOW transaction_read_only").scalar()
+                ).lower()
+                == "off"
+            )
+            with pytest.raises(
+                RuntimeError,
+                match="read-only PostgreSQL transaction could not be confirmed",
+            ):
+                migrate._assert_read_only_connection(connection)
+    finally:
+        engine.dispose()
+
+    def _reject_read_only(connection):
+        raise RuntimeError(
+            "read-only PostgreSQL transaction could not be confirmed"
+        )
+
+    monkeypatch.setattr(migrate, "_assert_read_only_connection", _reject_read_only)
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    assert (
+        "Verification failed: read-only PostgreSQL transaction could not be confirmed"
+        in capsys.readouterr().err
+    )
 
 
 def test_postgresql_downgrade_drops_all_model_tables(postgres_url):

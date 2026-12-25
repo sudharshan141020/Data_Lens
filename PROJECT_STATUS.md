@@ -329,3 +329,77 @@ existing warnings (excludes PostgreSQL-only module); Frontend, E2E and Docker
 checks passed. F-7 stays open for existing-database adoption/stamping, legacy
 repair migrations and startup/deploy schema enforcement. No Stage 2 work or
 `client_sessions` change was started.
+
+## F-7 Stage 2A — existing-database adoption and Compose startup (2026-12-21)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR pending review;
+Stage 2B not started):
+
+- `python -m app.migrate adopt <revision>` explicitly verifies an existing
+  unversioned database against the named revision and stamps it only on an
+  exact match. `stamp` remains a compatibility alias.
+- The expected schema for a named revision is replayed from the migration
+  chain up to that revision, so `0001_baseline` stays verifiable when later
+  revisions exist. Unsupported replay operations fail closed. Verification
+  still checks every table, column, type, default, constraint, index and
+  foreign key, including PostgreSQL collation and index semantics.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting (empty by default) lets the
+  Compose `migrate` service verify and adopt before `upgrade head`. It never
+  skips verification and does nothing to fresh or already-versioned databases.
+- Docker Compose keeps `upgrade head` as the `migrate` command. Fresh empty
+  volumes create the schema. Existing volumes need explicit adoption after a
+  backup; no volume is ever dropped, reset or overwritten automatically.
+- Historical schema inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`; `691d48f`
+  still lacked `secret_values`; schemas from `803e2e8` onward match the
+  baseline when verification finds no differences. Incompatible schemas are
+  refused and need a separate reviewed repair plan.
+- `docs/DB_ADOPTION_AND_DEPLOY.md` documents inventory, backup and restore
+  checks, fresh versus existing identification, verified adoption, drifted
+  legacy handling, migration execution, pre-deployment checks, version
+  compatibility and rollback/recovery.
+- No new schema revision, `client_sessions` work, repair migration, production
+  database change, Render change or Celery enablement.
+
+## F-7 Stage 2A — read-only schema verify command (2026-12-25)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR #14, not merged; Stage 2B
+not started):
+
+- `python -m app.migrate verify <revision>` compares the live schema with the
+  schema replayed for the named revision using the existing strict
+  comparison. It exits 0 only on an exact match and returns non-zero for
+  drift, invalid or unreplayable revisions and inspection errors, with
+  database passwords redacted.
+- Strict read-only connection path: SQLite URI `mode=ro` plus
+  `PRAGMA query_only=ON`; PostgreSQL `default_transaction_read_only=on`.
+  Verify confirms read-only state or fails closed. It never writes
+  `alembic_version`, never stamps, upgrades, downgrades or repairs, and never
+  changes schema objects or application data. It works on fresh, existing,
+  versioned and unversioned databases.
+- `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+  PostgreSQL 16 CI job (run `51746195473`): 25 passed, JUnit `tests=25
+  verify_tests=9 failures=0 errors=0 skipped=0`. Backend CI job: 789 passed,
+  29 warnings. Frontend, E2E and Docker CI checks passed.
+- Updated `README.md`, `docs/DB_ADOPTION_AND_DEPLOY.md`,
+  `docs/LEGACY_DB_REPAIR_PLANS.md`, `DECISIONS.md` (ADR-005),
+  `KNOWN_ISSUES.md`, `HANDOFF.md` and `CHANGELOG.md` with command distinction
+  and fresh/existing examples. No repair migration or SQL execution, no
+  adoption safety or Compose default change, no production database
+  connection, no Stage 2B, no `client_sessions`, no retention change, no
+  production Celery enablement and no Render change.
+
+## F-7 Stage 2A — legacy database read-only verification checklist (2026-12-25)
+
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md` with the operator-run
+  procedure for `python -m app.migrate verify 0001_baseline`: target check
+  without credentials, verified backup, engine/version record, read-only run,
+  exact output and exit-code capture, result classification, evidence for a
+  separate repair review and confirmation that no stamp or change happened.
+- Includes SQLite and PostgreSQL examples and an explicit ban on `adopt`,
+  `stamp`, `upgrade`, repair SQL and destructive commands in the checklist.
+  Documentation only; no database was connected to or modified, no repair SQL
+  or migration was created, and PR #14 stays open and unmerged.
+- CI run `51746971881` on documentation commit `a7650a7`: all 5 jobs passed.
