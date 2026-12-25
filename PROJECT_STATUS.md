@@ -1,6 +1,6 @@
 # DataLens — Project Status
 
-Last reviewed: 2026-11-27
+Last reviewed: 2026-12-15
 
 ## 1. Project overview
 
@@ -20,6 +20,9 @@ statistical relationships and narrative explanations.
 - Findings, weak-point detection and story generation.
 - Data quality and correlation analysis.
 - Existing share-link, rate-limit and request-body protection modules.
+- Anonymous per-session ownership for queued datasets and jobs
+  (`app/client_session.py`), with owner checks in the dataset and job
+  endpoints and server-side session expiration.
 
 ### Frontend
 - React application.
@@ -77,12 +80,14 @@ The existing handoff documents the following capabilities:
 - Correlation significance and multicollinearity analysis.
 - Share links with expiry, revocation and rate limits.
 - Request-body limits and upload protections.
+- Anonymous session ownership for queued datasets and jobs, with fail-closed
+  access for legacy shared-owner rows (F-3).
 - Global dashboard search and export features.
 
-These are documented existing capabilities. Their complete current
-test status has not yet been revalidated in this audit.
+These are documented existing capabilities. Their verified test
+counts are recorded in section 10.
 
-## 6. Historical test baseline — requires revalidation
+## 6. Historical test baseline
 
 HANDOFF.md records the following results as of 2026-11-06:
 
@@ -91,8 +96,8 @@ HANDOFF.md records the following results as of 2026-11-06:
 - End-to-end: 13 Playwright tests.
 - Additional opt-in tests.
 
-Do not treat these as current test counts until the suites are run
-again on the current main branch.
+Do not treat these as current test counts; the counts verified on
+`develop` on 2026-11-28 are in section 10.
 
 ## 7. Scalability direction
 
@@ -156,19 +161,20 @@ validated through repeatable load, memory and correctness tests.
 - Record confirmed unresolved issues in KNOWN_ISSUES.md.
 - Never claim tests or benchmarks passed without running them.
 
-## 10. Phase work — 2026-11-27
+## 10. Phase work — 2026-11-28
 
-### Completed: Phase 1 test cleanup (merged)
+### Completed: Phase 1 test cleanup (merged as PR #1)
 
-`develop` is at `575ec68a`, the merge commit for PR #1 from `freebuff/phase1`. Phase 1 removed two obsolete
+`develop` reached `575ec68a` with the merge commit for PR #1 from `freebuff/phase1`. Phase 1 removed two obsolete
 tests (the "four uploads run four analyses at once" concurrency test and the "body is parsed and validated
 before the budget is spent" test), kept the rest of the rate-limit suite, added a share-cache regression
 test, and ignored the test runner's `.logs/` directory. No application code changed.
 
-### In review: Phase 2 share-create rate limiting
+### Merged: Phase 2 share-create rate limiting (PR #2)
 
-Branch `phase/2-rate-limit`, based on `develop`'s `575ec68a`. Implementation commit `67c87ed`
-("Spend the share-create budget before FastAPI reads the body"), plus a documentation commit.
+Merge commit `651a0630` on `develop`, from branch `phase/2-rate-limit` (based on `575ec68a`).
+Implementation commit `67c87ed` ("Spend the share-create budget before FastAPI reads the body"),
+plus a documentation commit.
 
 - New `ShareCreateRateLimitMiddleware` (`app/rate_limit.py`), pure ASGI and registered after
   `BodySizeLimitMiddleware`, so it is the outermost of the two: an over-budget `POST /api/share` is answered
@@ -177,19 +183,223 @@ Branch `phase/2-rate-limit`, based on `develop`'s `575ec68a`. Implementation com
 - `create_share_link` no longer calls the limiter; `GET /api/share/{token}` keeps its handler-level limiter.
 - The 429 body, `Retry-After` and the client key are unchanged.
 
-**Verification (2026-11-27).** Focused rate-limit, body-limit and share-cache tests: 46 passed. Full backend
-suite: 489 passed, 11 pre-existing pandas/`dateutil` warnings, no failures. Real uvicorn 0.54.0 over TCP
+**Verification at the time (2026-11-27).** Focused rate-limit, body-limit and share-cache tests: 46 passed. Full
+backend suite: 489 passed, 11 pre-existing pandas/`dateutil` warnings, no failures. That 489 is a historical count:
+PR #3 later added nine trailing-slash tests, so the current count is higher (see "Latest verified tests" below).
+Real uvicorn 0.54.0 over TCP
 (httpx2, `curl`, raw socket; budget 3 per 5 s, 1 MB body cap) returned 200 and 413 under budget and
 `429` with `retry-after: 5` over budget for normal, malformed, oversized, 6 MB `Content-Length` and 6 MB
 chunked posts. No connection reset, EPIPE or hang, including a client that kept uploading 8 MB after the
 429; the window refilled to 200, the read endpoint stayed unaffected, and 10 simultaneous posts gave
 exactly 3 × 200 and 7 × 429.
 
-**Status:** pull request into `develop` from `phase/2-rate-limit`; not merged, nothing deployed.
+**Status:** merged as PR #2; nothing was deployed as part of the merge.
+
+### Merged: Phase 2B.1 trailing-slash charging (PR #3)
+
+Merge commit `171c4986` on `develop`, from branch `phase/2b-trailing-slash`; implementation commit
+`5927d08` ("Charge trailing-slash share requests to the create budget"). Starlette answers
+`POST /api/share/` with 405 rather than redirecting to the canonical URL, so the slashed spelling was
+refused without spending the create budget. The middleware now folds exactly one trailing slash, and
+nothing else, into the create path, so both spellings are charged to the same budget; the slashed
+request still answers 405.
+
+### Current share-create rate-limit behavior
+
+Checked against `develop` at `171c4986` (`app/rate_limit.py`, `app/main.py`, `tests/test_rate_limit.py`).
+
+- `POST /api/share` and `POST /api/share/` are charged to the same per-client create budget.
+- Exactly one trailing slash is folded into the create path. `/api/share//` is not normalized and is not
+  charged, and no other path or method is rewritten.
+- Under budget, the trailing-slash request is still passed to the application and returns HTTP 405. The
+  middleware neither redirects it nor turns it into a successful share creation.
+- Once the shared budget is exhausted, either spelling receives HTTP 429 with the existing `Retry-After`
+  header and `{"detail": "Too many requests. Try again in ..."}` body.
+- The limiter is in memory, per process. It is **not** distributed: with multiple workers each worker
+  would keep its own counter, so the effective budget would be multiplied by the worker count. Sharing
+  the budget across instances would need a shared store such as Redis.
+
+Middleware ordering (429 before 422 and 413, body unread) and the separate
+`GET /api/share/{token}` read limiter are unchanged from Phase 2 above.
+
+### Latest verified tests (2026-11-28, `develop` `171c4986`)
+
+- Backend: 498 passed, 11 pre-existing pandas/`dateutil` warnings; run locally on this commit. (489 was
+  the count before PR #3's nine trailing-slash tests.)
+- Frontend: 449 passed (Vitest, 29 files); run locally on this commit.
+- End-to-end: the Playwright job passed in CI for PR #3's head `5927d08`. It was not run in the local
+  Linux sandbox, which lacks the browser system libraries, so its pass is a CI result, not a local one.
 
 ### Remaining tasks
 
-- Review and merge (or return) the Phase 2 pull request.
-- Decide whether the budget should be shared across workers; it is currently per process, in memory.
+- Decide whether the create budget should be shared across workers.
 - Keep the create-side budget and the read-side limiter in step if either limit is tuned.
 - Add a CORS or auth middleware only with the knowledge that it would sit outside the limiter.
+
+## 11. F-3 ownership isolation — 2026-12-15
+
+Implemented and committed on the PR #7 branch
+(`freebuff/fa7e4c05bc3af02e76b2284c`), pushed for review, not deployed and not
+claimed production-ready.
+
+### Current behavior
+- Each browser that performs a queued write gets an anonymous session cookie
+  named `datalens_client` (`HttpOnly`, `SameSite=Lax`, host-only, `Secure` on
+  HTTPS). The token is never stored; the database stores a SHA-256-derived
+  owner id and an anonymous `User` row with an `@anonymous.invalid` address and
+  a non-verifiable password hash.
+- `GET /api/datasets`, `GET /api/datasets/{dataset_id}`, `GET /api/jobs/{job_id}`,
+  `GET /api/jobs/{job_id}/download`, `POST /api/jobs/{job_id}/cancel` and
+  `POST /api/jobs/{job_id}/retry` are scoped to the session owner and fail
+  closed with `404` for missing, foreign, malformed or expired sessions.
+- Expiration is enforced on the server from `User.created_at` using
+  `DATALENS_CLIENT_SESSION_HOURS` (default 24). `DATALENS_COOKIE_SECURE`
+  (`auto` default, `always`, `never`) and `DATALENS_TRUSTED_PROXIES` control
+  the `Secure` cookie attribute.
+- `ensure_owner()` reuses an existing row only when its email matches the
+  exact anonymous session address for that owner id and its password hash is
+  the non-verifiable session marker; any other row fails closed.
+- Legacy rows under `anonymous@datalens.local` are not reachable from any
+  session and are not deleted.
+- Inline mode remains stateless: no cookie, no owner row, no dataset or job
+  row.
+
+### Retention limits (unchanged defaults)
+- Session lifetime: 24 hours.
+- Published queued-job window: 72 hours (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`).
+- Finished-job object retention: 24 hours after completion
+  (`DATALENS_RETENTION_HOURS`).
+
+### Verified tests (2026-12-15, this workspace)
+- Focused ownership suite: **82 passed**, 4 warnings.
+- Full backend suite: **723 passed**, 29 existing pandas/`dateutil` warnings.
+- Baseline before this review's five added ownership tests: 718 passed.
+
+### Remaining limits and gates
+- No server-side session/token revocation.
+- Anonymous `User` rows are not pruned; dataset and job rows are still never
+  deleted (Stage 4 cleanup is not implemented).
+- CSRF protection relies on `SameSite=Lax`; no `Origin`/`Sec-Fetch-Site` check
+  is implemented.
+- An orphan anonymous `User` row can remain if a queued publish fails after
+  the owner row is written.
+- F-2 (no cap on outstanding jobs), F-4 (object written before row commit) and
+  F-7 (versioned migrations) remain open. Production Celery stays disabled.
+
+## F-7 Stage 1 — Alembic foundation (2026-12-19)
+
+Implemented on branch `f7-stage1-alembic-foundation` (PR open, not merged):
+
+- Root `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako` and
+  `migrations/versions/0001_baseline.py`; the old `app/alembic.ini` stub is
+  removed. The URL is read through `app.database.db_url()`, never stored in
+  `alembic.ini`, and logs/errors show only the redacted URL.
+- `0001_baseline` creates `users`, `datasets`, `analysis_jobs`, `share_links`
+  and `secret_values` with the current model foreign keys, indexes, uniqueness,
+  nullability, defaults and JSON/JSONB variant. It does not add
+  `client_sessions` and does not repair legacy schemas.
+- `python -m app.migrate` provides `upgrade [revision]`, `current`, `history`,
+  `check` and `stamp <revision>`. `upgrade` refuses an existing database with
+  no `alembic_version` table; `stamp` compares the live schema with
+  `Base.metadata` and refuses drift before writing anything. Drift checks
+  cover CHECK constraints, index semantics (uniqueness, order, direction,
+  NULL ordering, collation, predicates, dialect options), unique-constraint
+  dialect options and foreign keys (constrained columns, referenced
+  schema/table/columns, delete/update actions, match, deferrability and
+  initial ordering), and fail closed for expression or uninspectable
+  indexes/constraints. On PostgreSQL, index-column collation is read from
+  `pg_catalog` (`indcollation`) and compared with the column's declared/default
+  collation. Malformed URLs and engine failures return controlled redacted
+  errors without tracebacks.
+- `.github/workflows/ci.yml` has a separate `migrations-postgres` job with a
+  PostgreSQL 16 service. It requires `DATALENS_TEST_POSTGRES_REQUIRED=1`,
+  fails when configuration is missing, checks JUnit output for zero
+  skips/failures/errors, and runs each test in a disposable database. The
+  backend job excludes only `tests/test_migrations_postgres.py` and still runs
+  the SQLite tests.
+- `Dockerfile` copies `migrations/` and `alembic.ini`; Compose `migrate` runs
+  `upgrade head`. `create_all()` remains for existing test fixtures. No API,
+  worker or Celery startup runs migrations automatically.
+
+Verified tests (2026-12-21, this workspace and GitHub Actions): live
+PostgreSQL 16.16 `tests/test_migrations_postgres.py` **11 passed**, JUnit
+`tests=11 failures=0 errors=0 skipped=0`; `tests/test_migrations.py`
+**39 passed**, 0 warnings locally; full backend CI job **762 passed**, 29
+existing warnings (excludes PostgreSQL-only module); Frontend, E2E and Docker
+checks passed. F-7 stays open for existing-database adoption/stamping, legacy
+repair migrations and startup/deploy schema enforcement. No Stage 2 work or
+`client_sessions` change was started.
+
+## F-7 Stage 2A — existing-database adoption and Compose startup (2026-12-21)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR pending review;
+Stage 2B not started):
+
+- `python -m app.migrate adopt <revision>` explicitly verifies an existing
+  unversioned database against the named revision and stamps it only on an
+  exact match. `stamp` remains a compatibility alias.
+- The expected schema for a named revision is replayed from the migration
+  chain up to that revision, so `0001_baseline` stays verifiable when later
+  revisions exist. Unsupported replay operations fail closed. Verification
+  still checks every table, column, type, default, constraint, index and
+  foreign key, including PostgreSQL collation and index semantics.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting (empty by default) lets the
+  Compose `migrate` service verify and adopt before `upgrade head`. It never
+  skips verification and does nothing to fresh or already-versioned databases.
+- Docker Compose keeps `upgrade head` as the `migrate` command. Fresh empty
+  volumes create the schema. Existing volumes need explicit adoption after a
+  backup; no volume is ever dropped, reset or overwritten automatically.
+- Historical schema inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`; `691d48f`
+  still lacked `secret_values`; schemas from `803e2e8` onward match the
+  baseline when verification finds no differences. Incompatible schemas are
+  refused and need a separate reviewed repair plan.
+- `docs/DB_ADOPTION_AND_DEPLOY.md` documents inventory, backup and restore
+  checks, fresh versus existing identification, verified adoption, drifted
+  legacy handling, migration execution, pre-deployment checks, version
+  compatibility and rollback/recovery.
+- No new schema revision, `client_sessions` work, repair migration, production
+  database change, Render change or Celery enablement.
+
+## F-7 Stage 2A — read-only schema verify command (2026-12-25)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR #14, not merged; Stage 2B
+not started):
+
+- `python -m app.migrate verify <revision>` compares the live schema with the
+  schema replayed for the named revision using the existing strict
+  comparison. It exits 0 only on an exact match and returns non-zero for
+  drift, invalid or unreplayable revisions and inspection errors, with
+  database passwords redacted.
+- Strict read-only connection path: SQLite URI `mode=ro` plus
+  `PRAGMA query_only=ON`; PostgreSQL `default_transaction_read_only=on`.
+  Verify confirms read-only state or fails closed. It never writes
+  `alembic_version`, never stamps, upgrades, downgrades or repairs, and never
+  changes schema objects or application data. It works on fresh, existing,
+  versioned and unversioned databases.
+- `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+  PostgreSQL 16 CI job (run `51746195473`): 25 passed, JUnit `tests=25
+  verify_tests=9 failures=0 errors=0 skipped=0`. Backend CI job: 789 passed,
+  29 warnings. Frontend, E2E and Docker CI checks passed.
+- Updated `README.md`, `docs/DB_ADOPTION_AND_DEPLOY.md`,
+  `docs/LEGACY_DB_REPAIR_PLANS.md`, `DECISIONS.md` (ADR-005),
+  `KNOWN_ISSUES.md`, `HANDOFF.md` and `CHANGELOG.md` with command distinction
+  and fresh/existing examples. No repair migration or SQL execution, no
+  adoption safety or Compose default change, no production database
+  connection, no Stage 2B, no `client_sessions`, no retention change, no
+  production Celery enablement and no Render change.
+
+## F-7 Stage 2A — legacy database read-only verification checklist (2026-12-25)
+
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md` with the operator-run
+  procedure for `python -m app.migrate verify 0001_baseline`: target check
+  without credentials, verified backup, engine/version record, read-only run,
+  exact output and exit-code capture, result classification, evidence for a
+  separate repair review and confirmation that no stamp or change happened.
+- Includes SQLite and PostgreSQL examples and an explicit ban on `adopt`,
+  `stamp`, `upgrade`, repair SQL and destructive commands in the checklist.
+  Documentation only; no database was connected to or modified, no repair SQL
+  or migration was created, and PR #14 stays open and unmerged.
+- CI run `51746971881` on documentation commit `a7650a7`: all 5 jobs passed.

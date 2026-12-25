@@ -19,7 +19,7 @@ marketing, education, HR, traffic, or finance data.
 
 - **What it is:** drop in a CSV or Excel file and get a report that adapts to the kind of data it sees, with a plain-English story, statistically-checked findings, and concrete next steps.
 - **No AI service behind it.** It is rule-based end to end, so there are no API keys and no per-use cost, and every number traces back to a rule or a standard statistical test.
-- **Built to be checked, not just trusted.** The newest features answer follow-up questions (*where did this change come from? is B really different from A? does this hold without the outliers?*), and are verified by tests that run the real thing: 372 backend, 443 frontend and 13 real-browser tests, all in CI. See [`docs/CASE_STUDY.md`](docs/CASE_STUDY.md) for what that testing caught.
+- **Built to be checked, not just trusted.** The newest features answer follow-up questions (*where did this change come from? is B really different from A? does this hold without the outliers?*), and are verified by tests that run the real thing: 723 backend tests, plus frontend and real-browser tests, all in CI. See [`docs/CASE_STUDY.md`](docs/CASE_STUDY.md) for what that testing caught.
 - **Run it:** on Windows, double-click `start.bat`. Anywhere else: `pip install -r requirements.txt`, then `python run.py`, and open <http://127.0.0.1:8000>.
 
 ---
@@ -193,6 +193,93 @@ pip install -r requirements.txt
 python run.py
 ```
 
+## Database migrations
+
+Schema changes use Alembic. `alembic.ini` and `migrations/` live at the repo
+root; the database URL comes from `DATALENS_DB_URL` (or `DATALENS_DB_*`), never
+from `alembic.ini`. If `DATALENS_DB_URL` is unset, the CLI targets the default
+local PostgreSQL URL, so set it explicitly for a local file or server.
+
+```bash
+python -m app.migrate upgrade head          # fresh empty database, or apply new revisions
+python -m app.migrate current               # current revision
+python -m app.migrate history               # list revisions
+python -m app.migrate check                 # at head and schema matches the models
+python -m app.migrate verify 0001_baseline  # read-only schema comparison with a revision
+python -m app.migrate adopt 0001_baseline   # existing unversioned schema, verified first
+python -m app.migrate stamp 0001_baseline   # compatibility alias for adopt
+```
+
+The commands have different jobs:
+
+- `verify <revision>` is read-only. It compares the live schema with the
+  schema replayed for that revision and exits 0 only on an exact match. It
+  uses a read-only database connection (SQLite `mode=ro` plus
+  `PRAGMA query_only`; PostgreSQL read-only transaction), fails closed when
+  read-only state or schema inspection cannot be confirmed, and never writes
+  `alembic_version`, schema objects or application data. It works on fresh,
+  existing, versioned and unversioned databases.
+- `adopt <revision>` runs the same strict comparison and, only on an exact
+  match, explicitly stamps the database. `stamp` is its compatibility alias.
+- `upgrade [revision]` applies pending migrations to a fresh or already
+  versioned database. It refuses an existing unversioned database by default.
+
+Examples:
+
+```bash
+# Fresh database: apply migrations, then verify the resulting schema
+python -m app.migrate upgrade head
+python -m app.migrate verify 0001_baseline
+
+# Existing unversioned database: inspect read-only first, adopt only on a match
+python -m app.migrate verify 0001_baseline
+python -m app.migrate adopt 0001_baseline
+
+# SQLite file
+DATALENS_DB_URL=sqlite:///./local.db python -m app.migrate verify 0001_baseline
+```
+
+An existing database with no `alembic_version` table is never upgraded or
+stamped automatically. `verify`, `adopt` and `stamp` replay the migration
+scripts up to the named revision, compare the complete live schema with that
+expected revision, and refuse any drift: missing or extra tables, columns,
+CHECK constraints, indexes, unique rules or foreign keys. A named revision can
+be verified or adopted even when later revisions exist. Index checks compare
+uniqueness, column order, sort direction, NULL ordering, collation,
+partial-index predicates and dialect options; on PostgreSQL the index-column
+collation is read from `pg_catalog` (`indcollation`) and compared with the
+column's declared/default collation. Foreign-key checks compare constrained
+columns, referenced schema/table/columns, delete/update actions, match,
+deferrability and initial ordering. Unique constraints include their dialect
+options. Expression indexes or other indexes and constraints that cannot be
+inspected reliably are refused, and a revision whose migration operations
+cannot be replayed fails closed. `verify` never writes anything; `adopt`
+preserves every row and object and writes only `alembic_version`. Malformed
+or unreachable database URLs return a controlled non-zero error with the
+password redacted. The baseline downgrade drops all five tables and is for
+disposable development and test databases only.
+
+Docker Compose runs `upgrade head` in the one-shot `migrate` service. A fresh
+empty volume creates the schema. An existing unversioned volume is refused by
+`upgrade head` until it is adopted explicitly with
+`docker compose run --rm migrate python -m app.migrate adopt 0001_baseline`, or
+for one start with the opt-in `DATALENS_MIGRATE_ADOPT_REVISION=0001_baseline`
+setting (empty and disabled by default). That setting still runs full schema
+verification and refuses drift. See
+[`docs/DB_ADOPTION_AND_DEPLOY.md`](docs/DB_ADOPTION_AND_DEPLOY.md) for the
+adoption and deployment runbook, and
+[`docs/LEGACY_DB_REPAIR_PLANS.md`](docs/LEGACY_DB_REPAIR_PLANS.md) for the
+separate planning-only legacy repair and adoption plans, and
+[`docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`](docs/LEGACY_DB_READ_ONLY_VERIFICATION.md)
+for the operator-run read-only verification checklist. No repair migration
+or repair SQL is implemented or executed. API and worker startup still do not
+run migrations.
+
+A dedicated `migrations-postgres` CI job runs live PostgreSQL 16 migration
+tests against a disposable database per test, with zero skips required. The
+backend CI job continues to run the SQLite tests and excludes the
+PostgreSQL-only module.
+
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,
 category, region, customer, etc.) are auto-detected from the header names or
@@ -225,6 +312,8 @@ Data_Lens/
                                 alongside the domain-aware one (legacy fields in the API response)
     static/                   — the BUILT frontend (do not hand-edit — see below)
   frontend/                   — frontend SOURCE CODE (edit here, then rebuild)
+  alembic.ini                 — Alembic config (database URL comes from the environment)
+  migrations/                 — Alembic environment and versioned migrations (0001_baseline)
   requirements.txt
   run.py                      — launches the server + opens your browser
   start.bat                   — Windows one-click launcher
@@ -280,15 +369,40 @@ so measure your own.
 **What to expect on the free plan.**
 - An idle service is spun down (after about 15 minutes) and the next visit waits roughly a minute for it to start.
 - Share links are held in the server's memory for 24 hours, so a spin-down, restart or redeploy ends them.
-  This is by design (no database; see `app/share_cache.py`), and worth knowing before sending a link to someone.
+  This is by design for the default in-memory share store (see `app/share_cache.py`), and worth knowing before sending a link to someone.
   The creator can revoke one early: creating a link also returns a `revoke_token`, which the
   Export menu keeps in that tab so its "Revoke share link" item can delete the link
   (`DELETE /api/share/{token}` with that value in `X-Share-Revoke`).
 - There is no login: anyone with the address can upload and analyse. The analysis endpoints are not
   rate-limited; the two share endpoints are (30 creates and 120 reads a minute per address, see
   `app/rate_limit.py`), request bodies are refused over 25MB before they are parsed (`DATALENS_MAX_BODY_MB`;
-  uploads keep their own cap), and each address may hold 15MB / 20 share links out of the cache's 64MB. Nothing is stored beyond share
-  links, but the server does the work for every request.
+  uploads keep their own cap), and each address may hold 15MB / 20 share links out of the cache's 64MB. In the default inline
+  mode nothing is stored beyond share links, but the server does the work for every request.
+
+**Anonymous sessions in queued mode (F-3).** The Render deployment does not set `DATALENS_ANALYZE_MODE`, so it stays
+inline and stateless: no cookie, no database row. When queued mode (`DATALENS_ANALYZE_MODE=celery`) is used, each browser
+gets an anonymous session cookie named `datalens_client` on its first queued write. The cookie is `HttpOnly`,
+`SameSite=Lax`, host-only and `Secure` on HTTPS; it carries a random token and the database stores only a one-way
+derived owner id. The owner is a `User` row with an `@anonymous.invalid` address and a password hash no password can
+match; it is not an account.
+
+- **Protected endpoints:** `GET /api/datasets`, `GET /api/datasets/{dataset_id}`, `GET /api/jobs/{job_id}`,
+  `GET /api/jobs/{job_id}/download`, `POST /api/jobs/{job_id}/cancel` and `POST /api/jobs/{job_id}/retry` return `404`
+  for a missing, foreign, malformed or expired session. The queued creation endpoints (`/api/analyze`, `/api/compare`,
+  `/api/analyze-combined`, `/api/analyze-joined`, `/api/export/*`) set the cookie when they store a job.
+- **Expiration is server-side:** expiry uses the owner row's `User.created_at` and `DATALENS_CLIENT_SESSION_HOURS`
+  (default 24). Replaying an expired token does not restore access; a new queued write mints a new session.
+- **Configuration:** `DATALENS_CLIENT_SESSION_HOURS` (default 24), `DATALENS_COOKIE_SECURE` (`auto` default, or
+  `always`/`never`) and `DATALENS_TRUSTED_PROXIES` (0 by default; Render sets 1) control the session. In `auto` mode,
+  `X-Forwarded-Proto` is trusted only when the declared proxy count is met; see `.env.example`.
+- **Legacy rows fail closed:** rows under the old shared `anonymous@datalens.local` owner are not reachable from any
+  session. They are not deleted.
+- **Retention mismatch:** the session lives 24 hours, a published queued job may wait up to 72 hours
+  (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`), and a finished job's objects are kept for 24 hours
+  (`DATALENS_RETENTION_HOURS`). Do not change these defaults without a separate retention decision.
+- **Known limits:** no server-side token revocation, anonymous `User` rows are not pruned (Stage 4), CSRF protection
+  relies on `SameSite=Lax`, and production Celery remains disabled pending approval; F-2, F-4 and F-7 remain open
+  gates. This is not a claim of production readiness.
 
 **Before you deploy, refresh the frontend.** `npm run build:static` in `frontend/` builds the SPA and
 copies it into `app/static`, which is what the server serves. `npm run build` alone only writes
@@ -309,9 +423,11 @@ stale), that the upload cap is set to a safe value, and that the main features w
 including that the share API refuses personal data.
 
 ## Notes
-- Nothing is persisted or sent anywhere beyond your own machine — each
+- In the default inline mode nothing is persisted or sent anywhere beyond your own machine — each
   upload is processed in memory and discarded after the response is sent
   (the one exception is a share link, which a deployed server keeps in memory for 24 hours).
+  Queued mode (`DATALENS_ANALYZE_MODE=celery`) stores temporary dataset and job rows under an anonymous session
+  owner, as described above.
 - If you ever move or rename this folder, delete `venv` and let `start.bat`
   recreate it — virtual environments hard-code absolute paths and break if
   the folder moves.
@@ -334,7 +450,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 372 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 723 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 

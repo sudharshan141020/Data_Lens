@@ -21,7 +21,105 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest tests/ -q
+      - run: python -m pytest tests/ -q --ignore=tests/test_migrations_postgres.py
+
+  migrations-postgres:
+    name: PostgreSQL 16 migration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: datalens_ci
+          POSTGRES_PASSWORD: datalens_ci_pw
+          POSTGRES_DB: datalens_ci_admin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U datalens_ci -d datalens_ci_admin"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATALENS_TEST_POSTGRES_URL: postgresql+psycopg2://datalens_ci:datalens_ci_pw@localhost:5432/datalens_ci_admin
+      DATALENS_TEST_POSTGRES_REQUIRED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Wait for PostgreSQL 16 health
+        run: |
+          python - <<'PY'
+          import os
+          import time
+
+          import psycopg2
+          from sqlalchemy.engine import make_url
+
+          parsed = make_url(os.environ["DATALENS_TEST_POSTGRES_URL"])
+          last_error = None
+          for attempt in range(30):
+              try:
+                  connection = psycopg2.connect(
+                      host=parsed.host,
+                      port=parsed.port or 5432,
+                      user=parsed.username,
+                      password=parsed.password,
+                      dbname=parsed.database,
+                      connect_timeout=2,
+                  )
+                  with connection.cursor() as cursor:
+                      cursor.execute("SHOW server_version")
+                      print(f"PostgreSQL ready: {cursor.fetchone()[0]}")
+                  connection.close()
+                  break
+              except Exception as exc:
+                  last_error = exc
+                  time.sleep(2)
+          else:
+              raise SystemExit(f"PostgreSQL did not become ready: {last_error}")
+          PY
+      - name: Run PostgreSQL 16 migration tests
+        run: |
+          python -m pytest tests/test_migrations_postgres.py -q \
+            --junitxml=postgres-junit.xml
+      - name: Verify PostgreSQL test inventory from JUnit
+        if: always()
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("postgres-junit.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          tests = sum(int(suite.attrib.get("tests", 0)) for suite in suites)
+          failures = sum(int(suite.attrib.get("failures", 0)) for suite in suites)
+          errors = sum(int(suite.attrib.get("errors", 0)) for suite in suites)
+          skipped = sum(int(suite.attrib.get("skipped", 0)) for suite in suites)
+          verify_tests = sum(
+              1
+              for suite in suites
+              for case in suite.iter("testcase")
+              if "_verify_" in case.attrib.get("name", "")
+          )
+          print(
+              "PostgreSQL JUnit results: "
+              f"tests={tests} verify_tests={verify_tests} "
+              f"failures={failures} errors={errors} skipped={skipped}"
+          )
+          if tests < 25 or verify_tests < 9 or failures or errors or skipped:
+              raise SystemExit("PostgreSQL migration test inventory check failed")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-migration-junit
+          path: postgres-junit.xml
+          retention-days: 7
+          if-no-files-found: error
 
   frontend:
     name: Frontend tests (Vitest) + build
@@ -83,3 +181,29 @@ jobs:
             frontend/playwright-report/
             frontend/test-results/
           retention-days: 7
+
+  docker:
+    name: Container image builds and runs (Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Compose requires DATALENS_SECRET_KEY with ${VAR:?} interpolation guard.
+      # Supply a fresh CI-only test key for every run; never a production secret.
+      - name: Generate a CI-only test secret for Docker Compose
+        run: |
+          key="$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+          echo "DATALENS_SECRET_KEY=$key" >> "$GITHUB_ENV"
+      # Structure only: `config` needs no daemon, and it catches an
+      # interpolation or dependency-condition error before anyone runs `up`.
+      - name: Validate the Compose file
+        run: docker compose config -q
+      - name: Build the API/worker image
+        run: docker build -t datalens-ci .
+      # Nothing below this point was ever checked. The image was not built in CI,
+      # so a dependency missing from requirements.txt (the redis client the
+      # broker transport imports) or a data directory the runtime user cannot
+      # write only surfaced when someone tried to use the stack by hand.
+      - name: App, worker and broker client import inside the image
+        run: docker run --rm datalens-ci python -c "import app.main, app.worker, app.migrate, redis; print('imports ok')"
+      - name: Image serves the committed UI, can write data, and is not root
+        run: docker run --rm datalens-ci python -c "import os, pathlib; assert pathlib.Path('/app/app/static/index.html').is_file(), 'no UI in the image'; data = pathlib.Path('/app/data'); assert data.is_dir() and os.access(data, os.W_OK), data; assert os.getuid() != 0, 'container runs as root'; print('image ok')"

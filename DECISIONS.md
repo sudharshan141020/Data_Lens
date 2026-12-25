@@ -80,3 +80,192 @@ or results merely because the infrastructure supports persistence.
 - Rewriting the existing analysis engine.
 - Running unlimited concurrent analysis jobs.
 - Introducing Kubernetes in the initial implementation.
+
+## ADR-002: Anonymous per-session ownership for temporary queued data
+
+- **Status:** Accepted
+- **Date:** 2026-12-15
+
+### Context
+
+Queued mode stores `Dataset` and `AnalysisJob` rows, and both require an owner.
+Before F-3 every queued row belonged to one shared `anonymous@datalens.local`
+owner, so any caller could list every dataset and read, cancel, retry or
+download another caller's job. Inline mode remains stateless and needs no
+owner.
+
+### Decision
+
+1. Each browser gets an anonymous session cookie named `datalens_client`, set
+   only on a queued write, never on a read and never in inline mode.
+2. The cookie carries a random 256-bit token. The owner id is derived with
+   SHA-256 from a fixed prefix and the token; the token itself is never stored
+   in the database, logs or responses.
+3. The owner is an internal `User` row with an
+exact `anon-<owner_id>@anonymous.invalid` address and a password hash no
+password can match. It is not an account. An existing row that does not meet
+both requirements is never reused; `ensure_owner()` fails closed.
+4. The cookie is `HttpOnly`, `SameSite=Lax`, host-only, and `Secure` on HTTPS.
+   `DATALENS_COOKIE_SECURE` can force `always` or `never`; `auto` trusts
+   `X-Forwarded-Proto` only through the declared `DATALENS_TRUSTED_PROXIES`
+   count.
+5. Session lifetime is `DATALENS_CLIENT_SESSION_HOURS` (default 24 hours),
+   enforced on the server from `User.created_at`. Replaying an expired token
+   does not restore access; a new queued write mints a new session.
+6. `GET /api/datasets`, `GET /api/datasets/{dataset_id}`,
+   `GET /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/download`,
+   `POST /api/jobs/{job_id}/cancel` and `POST /api/jobs/{job_id}/retry` are
+   scoped to the session owner. Foreign or missing sessions get the same `404`
+   as a real miss. Cancel and retry include the owner in the write predicate.
+7. Rows under the legacy shared `anonymous@datalens.local` owner fail closed:
+   they are not derivable from any token and stay inaccessible. They are not
+   deleted.
+8. The cookie is a pseudonymous session key. No IP address, user agent,
+   fingerprint, referrer or analytics identifier is stored.
+
+### Consequences and limits
+
+- Clients that use queued mode must keep a cookie jar; a client that drops the
+  cookie cannot poll the job it created. Retention still removes the objects.
+- The session lifetime (24 hours), published queued-job window (72 hours) and
+  finished-job retention (24 hours after completion) are different windows and
+  were not changed by this decision.
+- There is no server-side token revocation, no anonymous-owner cleanup yet
+  (Stage 4), and CSRF protection relies on `SameSite=Lax`. Anonymous `User`
+  rows can remain if a queued publish fails after the owner row is written.
+- This decision does not make production Celery ready; F-2, F-4 and F-7 stay
+  open and production Celery stays disabled.
+
+## ADR-003: Alembic baseline with verified stamping for existing databases
+
+### Context
+
+The schema was created by `create_all`, which cannot alter an existing table.
+The models already drifted once (`users.is_active`, `share_links` columns and
+index, `secret_values`), so an existing database cannot be assumed to match the
+current models.
+
+### Decision
+
+- Use a conventional root `alembic.ini` and `migrations/` layout. `env.py`
+  reads the URL through `app.database.db_url()`; no credential lives in config
+  or logs.
+- `0001_baseline` explicitly creates the five current model tables and is the
+  only revision. It contains no legacy repair and no deferred table.
+- `python -m app.migrate` keeps one CLI: `upgrade`, `current`, `history`,
+  `check`, `stamp`. A fresh empty database may `upgrade head`. An existing
+  database with no `alembic_version` table is refused by `upgrade`.
+- `stamp` compares the live schema (tables, columns, types, nullability,
+  defaults, primary keys, CHECK constraints, index semantics including
+  uniqueness, order, direction, NULL ordering, collation, predicates and
+  dialect options, unique rules with dialect options, and foreign keys with
+  constrained columns, referenced schema/table/columns, delete/update actions,
+  match, deferrability and initial ordering) with `Base.metadata` and refuses
+  any difference before writing the version row. PostgreSQL index-column
+  collation is read from `pg_catalog` (`indcollation`) and compared with the
+  column's declared/default collation. Uninspectable indexes or constraints
+  fail closed. It must be run explicitly after review; it is never automatic.
+- CLI configuration and engine creation run inside controlled error handling:
+  malformed or unreachable URLs return a non-zero exit code with a redacted
+  message and no traceback, and any created engine is disposed.
+- Baseline downgrade exists for disposable development/test databases only
+  and destroys all five tables.
+- `create_all()` stays temporarily for existing test fixtures; API and worker
+  startup do not run migrations.
+
+### Consequences
+
+- Drifted pre-`691d48f` or pre-`803e2e8` databases are refused rather than
+  silently upgraded; repairing them needs a separate reviewed migration.
+- PostgreSQL and SQLite use the same JSON/JSONB variant. PostgreSQL-shaped
+  tests cover the reflection helpers, and live PostgreSQL 16 migration tests
+  pass in the dedicated CI job.
+- Existing-database adoption and legacy repair stay open F-7 work.
+
+## ADR-004: Verified adoption of pre-Alembic databases
+
+- **Status:** Accepted
+- **Date:** 2026-12-21
+
+### Context
+
+Databases created before Alembic have application tables but no
+`alembic_version` table. Running `upgrade head` on them refuses, which stops
+the Docker Compose `api` and `worker` services because they wait for the
+`migrate` service. Automatically stamping those databases would hide schema
+drift. Adding a second revision while `stamp` only accepts head would also
+make later adoption harder: an old database could no longer be stamped at
+`0001_baseline`.
+
+### Decision
+
+1. Add `python -m app.migrate adopt <revision>` as the explicit adoption
+   command. `stamp <revision>` remains a compatibility alias.
+2. Resolve the expected schema for the named revision by replaying the
+   migration scripts from base through that revision into metadata. This keeps
+   `0001_baseline` verifiable after later revisions exist. A migration
+   operation that cannot be replayed fails closed; verification is never
+   weakened.
+3. Compare the complete live schema against the expected revision metadata
+   using the existing strict checks. Stamp only on an exact match. Adoption
+   writes only `alembic_version`; it never creates, drops, changes or repairs
+   application tables.
+4. Keep `upgrade head` fail-closed for existing unversioned databases by
+   default. The opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting allows a
+   Compose start to run the same verified adoption before `upgrade head`. It
+   is empty/disabled by default and cannot skip verification.
+5. Drifted legacy schemas are refused with exact differences. Legacy repair
+   is a separate reviewed plan with backup and restore checks; Stage 2A does
+   not create a repair migration or execute destructive repair.
+6. API and worker startup do not run migrations. Production Celery stays
+   disabled.
+
+### Consequences
+
+- Docker Compose fresh databases still run `upgrade head`. Existing matching
+  volumes can use explicit adoption, or the opt-in one-start setting after a
+  backup.
+- Historical `79ecdf3` and `691d48f` schemas are not compatible with the
+  baseline and are refused. Schemas created from `803e2e8` onward match the
+  baseline only if live verification finds no differences.
+- Future revisions must keep migration operations replayable for adoption
+  targets, or adoption of that revision fails closed until replay support is
+  added.
+- Production pipeline schema gating and Stage 2B remain separate work.
+
+## ADR-005: Read-only schema verification for named revisions
+
+- **Status:** Accepted
+- **Date:** 2026-12-25
+
+### Context
+
+`adopt` verifies a schema and stamps it on an exact match. Operators also need
+to inspect any database, including live production databases, without writing
+`alembic_version` or changing schema or data. Inspection must use the same
+strict comparison and the same named-revision replay as adoption so the two
+commands cannot disagree.
+
+### Decision
+
+1. Add `python -m app.migrate verify <revision>` with the same revision replay
+   and strict `schema_differences` comparison used by adoption and `check`.
+2. Use a read-only database connection: SQLite URI `mode=ro` plus `PRAGMA
+   query_only` on every connection; PostgreSQL connections with
+   `default_transaction_read_only=on`. Fail closed if read-only state cannot be
+   confirmed or the dialect is unsupported.
+3. Never call Alembic write commands, never write `alembic_version`, never
+   create, drop or alter schema objects, and never modify application data.
+   Migration replay builds metadata only and fails closed on unsupported
+   operations.
+4. Return 0 only for an exact match; return non-zero for drift, invalid
+   revisions, replay limitations or inspection errors. Redact database
+   passwords from all output.
+5. Keep `adopt` and `upgrade` safety rules and Compose defaults unchanged.
+
+### Consequences
+
+- Operators can capture exact drift differences on live databases read-only.
+- SQLite in-memory databases and other dialects are refused by `verify`
+  instead of using a writable connection.
+- Legacy repair remains a separate reviewed plan; `verify` does not repair.
