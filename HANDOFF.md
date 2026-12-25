@@ -1586,3 +1586,25 @@ PostgreSQL-only module). Frontend, E2E and Docker CI checks passed.
 `docs/DB_ADOPTION_AND_DEPLOY.md`, `docs/LEGACY_DB_REPAIR_PLANS.md`,
 `DECISIONS.md`, `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
 `CHANGELOG.md`.
+
+## F-7 Stage 2A — legacy database read-only verification checklist (2026-12-25)
+
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, an operator-run checklist
+  for `python -m app.migrate verify 0001_baseline`. It covers target
+  confirmation without credentials, verified backup, engine/version record,
+  read-only verify run, exact output and exit-code capture, classification
+  (matching, known legacy drift, unexpected drift), evidence for a separate
+  repair review and confirmation that nothing was stamped or changed.
+- Includes SQLite and PostgreSQL examples, safe SQLite file identification and
+  checks, and PostgreSQL password handling without shell history or log
+  exposure. It explicitly forbids `adopt`, `stamp`, `upgrade`, repair SQL and
+  destructive commands inside the checklist.
+- Linked from `README.md` and `docs/DB_ADOPTION_AND_DEPLOY.md`. Documentation
+  only: no application, migration, test, Compose or CI change, no database
+  connection or change, no repair SQL or migration, no Stage 2B and no PR #14
+  merge.
+- Documentation commit `a7650a7` CI run `51746971881` passed all 5 jobs.
+
+**Files:** `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.

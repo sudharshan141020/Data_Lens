@@ -390,3 +390,16 @@ not started):
   adoption safety or Compose default change, no production database
   connection, no Stage 2B, no `client_sessions`, no retention change, no
   production Celery enablement and no Render change.
+
+## F-7 Stage 2A — legacy database read-only verification checklist (2026-12-25)
+
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md` with the operator-run
+  procedure for `python -m app.migrate verify 0001_baseline`: target check
+  without credentials, verified backup, engine/version record, read-only run,
+  exact output and exit-code capture, result classification, evidence for a
+  separate repair review and confirmation that no stamp or change happened.
+- Includes SQLite and PostgreSQL examples and an explicit ban on `adopt`,
+  `stamp`, `upgrade`, repair SQL and destructive commands in the checklist.
+  Documentation only; no database was connected to or modified, no repair SQL
+  or migration was created, and PR #14 stays open and unmerged.
+- CI run `51746971881` on documentation commit `a7650a7`: all 5 jobs passed.

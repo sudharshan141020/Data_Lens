@@ -269,7 +269,9 @@ verification and refuses drift. See
 [`docs/DB_ADOPTION_AND_DEPLOY.md`](docs/DB_ADOPTION_AND_DEPLOY.md) for the
 adoption and deployment runbook, and
 [`docs/LEGACY_DB_REPAIR_PLANS.md`](docs/LEGACY_DB_REPAIR_PLANS.md) for the
-separate planning-only legacy repair and adoption plans. No repair migration
+separate planning-only legacy repair and adoption plans, and
+[`docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`](docs/LEGACY_DB_READ_ONLY_VERIFICATION.md)
+for the operator-run read-only verification checklist. No repair migration
 or repair SQL is implemented or executed. API and worker startup still do not
 run migrations.
 

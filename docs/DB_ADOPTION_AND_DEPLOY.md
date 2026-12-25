@@ -213,8 +213,11 @@ For an incompatible schema:
 3. Capture the exact difference list safely on live with the read-only command:
    `python -m app.migrate verify 0001_baseline`. It never stamps or changes the
    database, so it is safe to run on live. It prints every missing or
-   unexpected object and returns non-zero. You can also restore the verified
-   backup to a separate disposable database and run `verify` or `adopt` there.
+   unexpected object and returns non-zero. Use
+   [`LEGACY_DB_READ_ONLY_VERIFICATION.md`](LEGACY_DB_READ_ONLY_VERIFICATION.md)
+   for the operator-run checklist that captures output, exit code and backup
+   evidence. You can also restore the verified backup to a separate disposable
+   database and run `verify` or `adopt` there.
 4. Use the separate reviewed plans in
    [`LEGACY_DB_REPAIR_PLANS.md`](LEGACY_DB_REPAIR_PLANS.md) for the known
    legacy shapes. Those plans are documentation and planning only; no repair
