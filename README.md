@@ -356,3 +356,29 @@ After an intentional change to the API response shape, refresh the captured fixt
 To regenerate the screenshots in this README from the running app:
 `cd frontend && DATALENS_SCREENSHOTS=1 npx playwright test e2e/screenshots.spec.js`
 (skipped otherwise, so CI never runs it).
+## Data Security and Privacy
+
+DataLens follows a privacy-first approach to dataset analysis.
+
+- **Temporary analysis:** Users can analyse datasets without creating an account.
+- **Session isolation:** Anonymous queued jobs and datasets are associated with individual browser sessions.
+- **Protected access:** Dataset and job access is restricted to the owning session.
+- **Secure database migrations:** Alembic manages schema changes with explicit verification for existing databases.
+- **Input validation:** Uploaded datasets and API requests are subject to server-side validation.
+- **Controlled persistence:** Persistent workspaces are intended to remain opt-in rather than mandatory.
+
+### Database Migration Verification
+
+Before applying database migrations, check the current schema:
+
+```bash
+python -m app.migrate check
+```
+
+For an existing unversioned database, verify compatibility before adoption:
+
+```bash
+python -m app.migrate verify 0001_baseline
+```
+
+Existing databases must not be automatically stamped or upgraded without successful schema verification.
