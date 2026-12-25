@@ -35,7 +35,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql.base import PGDialect
-from sqlalchemy.exc import IntegrityError, SAWarning
+from sqlalchemy.exc import IntegrityError, OperationalError, SAWarning
 
 from app import migrate
 from app.database import Base, create_all, make_engine, reset_engine
@@ -1180,6 +1180,7 @@ def test_cli_subprocess_failures_with_password_urls_are_redacted():
         (["upgrade", "head"], "Migration failed:"),
         (["current"], "Could not read current revision:"),
         (["check"], "Check failed:"),
+        (["verify", "head"], "Verification failed:"),
         (["adopt", "head"], "Adoption failed:"),
         (["stamp", "head"], "Stamp failed:"),
     ]
@@ -2305,3 +2306,399 @@ def test_postgresql_changed_foreign_key_and_reflection_warning_are_rejected(
         in difference
         for difference in differences
     )
+
+
+# ---------------------------------------------------------------------------
+# F-7 Stage 2A: read-only verify command
+# ---------------------------------------------------------------------------
+
+
+def test_verify_matches_versioned_baseline_without_changing_data_or_revision(
+    sqlite_url, capsys
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    captured = capsys.readouterr()
+    assert "Schema matches revision 0001_baseline." in captured.out
+    assert "sqlite:///" in captured.err
+
+    engine = make_engine(url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0001_baseline"
+            )
+            assert (
+                connection.execute(
+                    text("SELECT email FROM users WHERE id = 'u1'")
+                ).scalar_one()
+                == "user@example.com"
+            )
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "head"]) == 0
+    captured = capsys.readouterr()
+    assert "Schema matches revision 0001_baseline." in captured.out
+
+
+def test_verify_matches_unversioned_database_without_stamping_or_creating_version(
+    sqlite_url, capsys
+):
+    url, _path = sqlite_url
+    create_all(url)
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    assert "Schema matches revision 0001_baseline." in capsys.readouterr().out
+
+    engine = make_engine(url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine) == before
+    finally:
+        engine.dispose()
+
+
+def test_verify_reports_missing_table_and_column_without_changes(sqlite_url, capsys):
+    url, _path = sqlite_url
+    create_all(url)
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE secret_values"))
+            connection.execute(text("ALTER TABLE users DROP COLUMN is_active"))
+        before = _counts(engine, EXPECTED_TABLES - {"secret_values"})
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0001_baseline:" in error
+    assert "missing table: secret_values" in error
+    assert "users: missing column is_active" in error
+
+    engine = make_engine(url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine, EXPECTED_TABLES - {"secret_values"}) == before
+    finally:
+        engine.dispose()
+
+
+def test_verify_reports_unexpected_table_and_column_and_keeps_revision_row(
+    sqlite_url, capsys
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE stray (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("ALTER TABLE users ADD COLUMN extra TEXT"))
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0001_baseline:" in error
+    assert "unexpected table: stray" in error
+    assert "users: unexpected column extra" in error
+
+    engine = make_engine(url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_verify_reports_index_and_constraint_drift_without_changes(sqlite_url, capsys):
+    url, _path = sqlite_url
+    create_all(url)
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP INDEX ix_share_links_expires_at")
+            connection.exec_driver_sql(
+                "CREATE INDEX ix_share_links_expires_at "
+                "ON share_links (expires_at DESC)"
+            )
+        _rebuild_sqlite_table(
+            engine,
+            "users",
+            lambda sql: _append_table_constraint(
+                _append_table_constraint(
+                    sql, "CONSTRAINT ck_users_active CHECK (is_active IN (0, 1))"
+                ),
+                "CONSTRAINT uq_users_password_hash UNIQUE (password_hash)",
+            ),
+        )
+        _rebuild_sqlite_table(
+            engine,
+            "datasets",
+            lambda sql: sql.replace("ON DELETE cascade", "ON DELETE restrict"),
+        )
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0001_baseline:" in error
+    assert "users: unexpected check constraint ck_users_active" in error
+    assert "users: unexpected unique constraint on ['password_hash']" in error
+    assert "share_links: missing index ix_share_links_expires_at" in error
+    assert "share_links: unexpected index ix_share_links_expires_at" in error
+    assert "desc" in error
+    assert (
+        "datasets: missing foreign key ['owner_id'] -> users['id'] (ondelete=cascade)"
+        in error
+    )
+    assert (
+        "datasets: unexpected foreign key ['owner_id'] -> users['id'] "
+        "(ondelete=restrict)" in error
+    )
+
+    engine = make_engine(url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine) == before
+    finally:
+        engine.dispose()
+
+
+def test_verify_rejects_invalid_revision_without_changes(sqlite_url, capsys):
+    url, _path = sqlite_url
+    create_all(url)
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    assert migrate.main(["verify", "does_not_exist"]) == 1
+    error = capsys.readouterr().err
+    assert "Verification failed: unknown revision 'does_not_exist'." in error
+
+    engine = make_engine(url)
+    try:
+        assert "alembic_version" not in _tables(engine)
+        assert _counts(engine) == before
+    finally:
+        engine.dispose()
+
+
+def test_verify_redacts_password_and_never_prints_traceback(monkeypatch, capsys):
+    secret = "verify-super-secret-password"
+    secret_url = f"postgresql+psycopg2://datalens:{secret}@db.example:notaport/datalens"
+    monkeypatch.setenv("DATALENS_DB_URL", secret_url)
+
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert secret not in combined
+    assert "Traceback (most recent call last)" not in combined
+    assert "Verification failed:" in captured.err
+    assert "Database:" in captured.err
+
+
+def test_verify_read_only_connection_rejects_writes_and_uses_no_writable_path(
+    sqlite_url, monkeypatch
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    read_only_engine = migrate._make_read_only_engine(url)
+    try:
+        with read_only_engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA query_only").scalar() == 1
+            with pytest.raises(OperationalError):
+                connection.exec_driver_sql(
+                    "INSERT INTO secret_values (name, ciphertext) "
+                    "VALUES ('ro-probe', 'sealed')"
+                )
+        with pytest.raises(OperationalError):
+            with read_only_engine.begin() as connection:
+                connection.exec_driver_sql("CREATE TABLE ro_probe (id INTEGER)")
+    finally:
+        read_only_engine.dispose()
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("verify used a writable path")
+
+    original_make_engine = migrate.make_engine
+    monkeypatch.setattr(migrate, "make_engine", _forbid)
+    monkeypatch.setattr(migrate.alembic_command, "stamp", _forbid)
+    monkeypatch.setattr(migrate.alembic_command, "upgrade", _forbid)
+    monkeypatch.setattr(migrate.alembic_command, "downgrade", _forbid)
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    monkeypatch.setattr(migrate, "make_engine", original_make_engine)
+
+    engine = make_engine(url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_verify_fails_closed_when_read_only_cannot_be_confirmed(
+    sqlite_url, monkeypatch, capsys
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(url)
+    try:
+        with engine.connect() as connection:
+            with pytest.raises(
+                RuntimeError,
+                match="read-only SQLite connection could not be confirmed",
+            ):
+                migrate._assert_read_only_connection(connection)
+    finally:
+        engine.dispose()
+
+    def _reject_read_only(connection):
+        raise RuntimeError("read-only SQLite connection could not be confirmed")
+
+    monkeypatch.setattr(migrate, "_assert_read_only_connection", _reject_read_only)
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    assert (
+        "Verification failed: read-only SQLite connection could not be confirmed"
+        in capsys.readouterr().err
+    )
+
+
+def test_verify_fails_closed_when_schema_inspection_raises(
+    sqlite_url, monkeypatch, capsys
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    def _fail_inspection(*args, **kwargs):
+        raise RuntimeError("schema inspection failed")
+
+    monkeypatch.setattr(migrate, "schema_differences", _fail_inspection)
+    assert migrate.main(["verify", "0001_baseline"]) == 1
+    assert "Verification failed: schema inspection failed" in capsys.readouterr().err
+
+
+def test_verify_compares_named_revision_not_head_and_keeps_revision_row(
+    sqlite_url, tmp_path, monkeypatch, capsys
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    config_path = _write_script_config(
+        tmp_path, {"0002_add_column.py": ADD_COLUMN_0002}
+    )
+    monkeypatch.setattr(migrate, "_alembic_config", lambda: Config(str(config_path)))
+
+    assert migrate.main(["verify", "head"]) == 1
+    error = capsys.readouterr().err
+    assert "Schema does not match revision 0002_add_column:" in error
+    assert "users: missing column nickname" in error
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    assert "Schema matches revision 0001_baseline." in capsys.readouterr().out
+
+    engine = make_engine(url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()
+
+
+def test_verify_fails_closed_when_named_revision_cannot_be_replayed(
+    sqlite_url, tmp_path, monkeypatch, capsys
+):
+    url, _path = sqlite_url
+    assert migrate.main(["upgrade", "head"]) == 0
+    capsys.readouterr()
+
+    engine = make_engine(url)
+    try:
+        _seed(engine)
+        before = _counts(engine)
+    finally:
+        engine.dispose()
+
+    config_path = _write_script_config(
+        tmp_path, {"0002_execute.py": UNSUPPORTED_0002}
+    )
+    monkeypatch.setattr(migrate, "_alembic_config", lambda: Config(str(config_path)))
+
+    assert migrate.main(["verify", "head"]) == 1
+    error = capsys.readouterr().err
+    assert "Verification failed:" in error
+    assert "cannot be replayed" in error
+
+    assert migrate.main(["verify", "0001_baseline"]) == 0
+    assert "Schema matches revision 0001_baseline." in capsys.readouterr().out
+
+    engine = make_engine(url)
+    try:
+        assert _counts(engine) == before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0001_baseline"
+            )
+    finally:
+        engine.dispose()

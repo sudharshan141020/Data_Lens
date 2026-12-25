@@ -11,6 +11,7 @@ Commands::
     python -m app.migrate current              show the current revision
     python -m app.migrate history              list revisions
     python -m app.migrate check                verify revision and schema at head
+    python -m app.migrate verify <revision>    read-only schema comparison with a revision
     python -m app.migrate adopt <revision>     verify and stamp an existing schema
     python -m app.migrate stamp <revision>     alias for adopt (kept for compatibility)
 
@@ -21,6 +22,10 @@ Safety rules:
   stamped automatically. ``upgrade`` refuses it unless the explicit
   ``DATALENS_MIGRATE_ADOPT_REVISION`` setting names a revision; that setting
   still runs the same complete verification before stamping.
+- ``verify`` runs the same complete schema comparison against the named
+  revision through a read-only connection: SQLite read-only mode, PostgreSQL
+  read-only transactions. It never writes ``alembic_version``, never stamps,
+  upgrades, downgrades or repairs, and never changes the schema or data.
 - ``adopt`` and ``stamp`` compare the live schema with the expected schema for
   the named revision and refuse any mismatch: missing or extra tables, columns,
   type, nullability, default, primary key, index (columns, order, direction,
@@ -28,10 +33,11 @@ Safety rules:
   rule (including dialect options) or foreign key (columns, referenced schema,
   table and columns, delete/update actions, match, deferrability and initial
   ordering). Nothing is created, dropped or rewritten by adoption.
-- A named revision can be adopted even when later revisions exist. The expected
-  schema is replayed from the migration scripts up to that revision, so adding
-  a later revision does not silently change the verification target. A
-  migration operation that cannot be replayed fails closed.
+- A named revision can be verified or adopted even when later revisions exist.
+  The expected schema is replayed from the migration scripts up to that
+  revision, so adding a later revision does not silently change the
+  verification target. A migration operation that cannot be replayed fails
+  closed.
 - Migrations are never run automatically from API or Celery startup.
 - ``create_all`` in ``app.database`` is kept for existing test fixtures.
 """
@@ -46,6 +52,7 @@ import sys
 import uuid
 import warnings
 from pathlib import Path
+from urllib.parse import quote
 
 from alembic import command as alembic_command
 from alembic.config import Config
@@ -58,10 +65,12 @@ from sqlalchemy import (
     MetaData,
     Table,
     UniqueConstraint,
+    create_engine,
+    event,
     inspect,
     text,
 )
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.exc import SAWarning
 from sqlalchemy.schema import DefaultClause
 from sqlalchemy.sql import operators
@@ -117,11 +126,11 @@ class _SchemaReplayError(ValueError):
 class _SchemaRecorder:
     """Record migration operations into an expected SQLAlchemy MetaData.
 
-    Adoption verifies an existing database against the named revision, not
-    against whatever models exist later. Replaying the revision chain gives
-    that expected schema without a second hand-written copy. Unknown or
-    destructive operations fail closed: adoption refuses instead of accepting
-    a schema it cannot verify.
+    Verification and adoption check an existing database against the named
+    revision, not against whatever models exist later. Replaying the revision
+    chain gives that expected schema without a second hand-written copy.
+    Unknown or destructive operations fail closed: the command refuses instead
+    of accepting a schema it cannot verify.
     """
 
     def __init__(self) -> None:
@@ -184,7 +193,7 @@ class _SchemaRecorder:
 
     def __getattr__(self, name: str):
         raise _SchemaReplayError(
-            f"operation op.{name}() cannot be replayed for adoption verification"
+            f"operation op.{name}() cannot be replayed for schema verification"
         )
 
 
@@ -1120,6 +1129,78 @@ def schema_differences(engine: Engine, metadata: MetaData | None = None) -> list
     return sorted(differences)
 
 
+def _sqlite_read_only_url(parsed: URL) -> URL:
+    """Turn a SQLite file URL into a read-only URI filename URL."""
+    database = parsed.database
+    if not database or database == ":memory:":
+        raise ValueError(
+            "verify does not support in-memory SQLite databases; use a file"
+        )
+    path = quote(Path(database).as_posix(), safe="/:")
+    return parsed.set(database=f"file:{path}?mode=ro", query={"uri": "true"})
+
+
+def _make_read_only_engine(url: str) -> Engine:
+    """Create an engine that cannot write to the database.
+
+    SQLite is opened with URI mode=ro plus PRAGMA query_only on every
+    connection. PostgreSQL connections set default_transaction_read_only=on,
+    so every transaction the engine starts is read-only at the server.
+    Other dialects fail closed instead of using a writable connection.
+    """
+    parsed = make_url(url)
+    backend = parsed.get_backend_name()
+    if backend == "sqlite":
+        engine = create_engine(
+            _sqlite_read_only_url(parsed),
+            connect_args={"check_same_thread": False},
+            pool_pre_ping=True,
+            echo=False,
+        )
+
+        @event.listens_for(engine, "connect")
+        def _enforce_query_only(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA query_only=ON")
+            finally:
+                cursor.close()
+
+        return engine
+    if backend == "postgresql":
+        return create_engine(
+            parsed,
+            connect_args={"options": "-c default_transaction_read_only=on"},
+            pool_pre_ping=True,
+            echo=False,
+        )
+    raise ValueError(
+        f"verify does not support read-only connections for dialect {backend!r}"
+    )
+
+
+def _assert_read_only_connection(connection) -> None:
+    """Fail closed unless the connection is provably read-only."""
+    dialect_name = connection.dialect.name
+    if dialect_name == "sqlite":
+        value = connection.exec_driver_sql("PRAGMA query_only").scalar()
+        if int(value or 0) != 1:
+            raise RuntimeError(
+                "read-only SQLite connection could not be confirmed"
+            )
+        return
+    if dialect_name == "postgresql":
+        value = connection.exec_driver_sql("SHOW transaction_read_only").scalar()
+        if str(value).strip().lower() != "on":
+            raise RuntimeError(
+                "read-only PostgreSQL transaction could not be confirmed"
+            )
+        return
+    raise RuntimeError(
+        f"read-only verification is not supported for dialect {dialect_name!r}"
+    )
+
+
 def _verified_adopt(config: Config, revision: str, action: str, engine: Engine) -> int:
     """Verify an existing unversioned schema against ``revision``, then stamp."""
     script = ScriptDirectory.from_config(config)
@@ -1308,6 +1389,54 @@ def check() -> int:
             engine.dispose()
 
 
+def _verify_database(config: Config, revision: str, engine: Engine) -> int:
+    """Compare the live schema with ``revision`` on a read-only engine."""
+    script = ScriptDirectory.from_config(config)
+    resolved = _resolve_revision(script, revision)
+    if resolved is None:
+        print(
+            f"Verification failed: unknown revision {revision!r}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    expected_metadata = _expected_metadata_for_revision(config, resolved)
+    with engine.connect() as connection:
+        _assert_read_only_connection(connection)
+    differences = schema_differences(engine, expected_metadata)
+    if differences:
+        print(
+            f"Schema does not match revision {resolved}:",
+            file=sys.stderr,
+        )
+        for difference in differences:
+            print(f"  - {difference}", file=sys.stderr)
+        return 1
+    print(f"Schema matches revision {resolved}.")
+    return 0
+
+
+def verify(revision: str) -> int:
+    """Compare the live schema with ``revision`` without changing anything.
+
+    Uses a read-only database connection and the same strict comparison as
+    adoption. It never stamps, upgrades, downgrades, repairs or writes data,
+    and it leaves ``alembic_version`` unchanged (or absent).
+    """
+    engine: Engine | None = None
+    try:
+        print(f"Database: {redacted_db_url()}", file=sys.stderr)
+        config = _alembic_config()
+        engine = _make_read_only_engine(db_url())
+        return _verify_database(config, revision, engine)
+    except Exception as exc:  # noqa: BLE001 - CLI must print and return non-zero
+        print(f"Verification failed: {_redact_message(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
 def adopt(revision: str) -> int:
     """Verify an existing unversioned schema against ``revision`` and stamp it.
 
@@ -1334,6 +1463,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("history", help="List migration revisions.")
     sub.add_parser("check", help="Verify the database is at head and matches the models.")
 
+    p_verify = sub.add_parser(
+        "verify",
+        help="Read-only comparison of the live schema with a named revision.",
+    )
+    p_verify.add_argument("revision")
+
     p_adopt = sub.add_parser(
         "adopt",
         help="Verify an existing unversioned schema against a named revision, then stamp it.",
@@ -1354,6 +1489,8 @@ def main(argv: list[str] | None = None) -> int:
         return history()
     if args.command == "check":
         return check()
+    if args.command == "verify":
+        return verify(args.revision)
     if args.command == "adopt":
         return adopt(args.revision)
     if args.command == "stamp":
