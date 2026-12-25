@@ -124,6 +124,7 @@ def _reset_rate_limits():
 
     main_module._SHARE_CREATE_LIMITER.reset()
     main_module._SHARE_READ_LIMITER.reset()
+    main_module._COMPUTE_LIMITER.reset()
     yield
 
 

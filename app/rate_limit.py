@@ -1,5 +1,5 @@
 """
-In-process rate limiting for the share endpoints.
+In-process rate limiting for the share and compute endpoints.
 
 Sharing is the one feature here that does real work on a caller-supplied
 payload without an account: POST /api/share serialises the whole result,
@@ -8,11 +8,18 @@ GET /api/share/{token} is a public lookup anyone can call. Neither had a
 limit, so one client could keep a worker busy by posting the same large
 payload in a loop, and probing tokens was free.
 
+The analysis, comparison, join, export, filtered-report and hypothesis
+endpoints do the expensive dataframe work this service exists for. They have
+a per-client budget and a global budget, both spent in middleware before a
+request body is read. The global budget stops a crowd of clients (or one
+client rotating addresses) from exhausting the worker.
+
 In-memory and per process for the same reason share_cache.py is: this app
 deploys as a single process, and a dict of deques behind a lock is the
 simplest thing that is actually correct there. A multi-instance deployment
-would need a shared store (Redis) with these same three entry points; the
+would need a shared store (Redis) with these same entry points; the
 counters would otherwise be per worker, i.e. N times the intended budget.
+This is NOT a distributed limiter across instances.
 
 The window is sliding, not a fixed bucket: a fixed window lets a caller spend
 the whole budget at the end of one window and again at the start of the next,
@@ -58,6 +65,11 @@ SHARE_READ_LIMIT = _env_int("DATALENS_SHARE_READ_LIMIT", 120)
 # How many proxies in front append to X-Forwarded-For. 0 = no proxy trusted.
 TRUSTED_PROXIES = _env_int("DATALENS_TRUSTED_PROXIES", 0)
 MAX_TRACKED_CLIENTS = 10_000   # the counter table needs a bound of its own
+
+# Expensive compute endpoints: one per-client and one global budget per window.
+COMPUTE_WINDOW_SECONDS = _env_int("DATALENS_COMPUTE_RATE_WINDOW_SECONDS", 60)
+COMPUTE_CLIENT_LIMIT = _env_int("DATALENS_COMPUTE_CLIENT_LIMIT", 30)
+COMPUTE_GLOBAL_LIMIT = _env_int("DATALENS_COMPUTE_GLOBAL_LIMIT", 120)
 
 
 class SlidingWindowLimiter:
@@ -111,6 +123,74 @@ class SlidingWindowLimiter:
             self._hits.clear()
 
 
+class TieredSlidingWindowLimiter:
+    """One per-client budget and one global budget, checked atomically.
+
+    Both counters share one lock, so a request either spends one slot in each
+    or spends neither. That keeps the global budget exact under concurrent
+    requests and means a refused request does not extend either wait. The
+    client table is bounded by ``max_keys`` the same way the share limiter is.
+    """
+
+    def __init__(
+        self,
+        client_limit: int,
+        global_limit: int,
+        window_seconds: float,
+        max_keys: int = MAX_TRACKED_CLIENTS,
+        clock=time.monotonic,
+    ):
+        self.client_limit = max(1, int(client_limit))
+        self.global_limit = max(1, int(global_limit))
+        self.window = max(1.0, float(window_seconds))
+        self.max_keys = max(1, int(max_keys))
+        self._clock = clock
+        self._clients: dict[str, deque] = {}
+        self._global: deque = deque()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _prune(hits: deque, stale_before: float) -> None:
+        while hits and hits[0] <= stale_before:
+            hits.popleft()
+
+    def _make_room(self, now: float) -> None:
+        if len(self._clients) < self.max_keys:
+            return
+        stale_before = now - self.window
+        for key in [k for k, hits in self._clients.items() if not hits or hits[-1] <= stale_before]:
+            del self._clients[key]
+        while len(self._clients) >= self.max_keys:
+            oldest = min(self._clients, key=lambda k: self._clients[k][-1])
+            del self._clients[oldest]
+
+    def check(self, key: str) -> float:
+        now = self._clock()
+        with self._lock:
+            stale_before = now - self.window
+            self._prune(self._global, stale_before)
+            if len(self._global) >= self.global_limit:
+                return max(0.0, self.window - (now - self._global[0]))
+
+            hits = self._clients.get(key)
+            if hits is not None:
+                self._prune(hits, stale_before)
+                if len(hits) >= self.client_limit:
+                    return max(0.0, self.window - (now - hits[0]))
+
+            if hits is None:
+                self._make_room(now)
+                hits = self._clients[key] = deque()
+            hits.append(now)
+            self._global.append(now)
+            return 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._clients.clear()
+            self._global.clear()
+
+
 def client_key(request) -> str:
     """Who the budget is counted against.
 
@@ -156,8 +236,41 @@ def rejection_detail(seconds: int) -> str:
     return f"Too many requests. Try again in {seconds} second{'s' if seconds != 1 else ''}."
 
 
+async def send_rate_limit_response(send, wait: float) -> None:
+    """Write the one 429 response shape every limiter uses."""
+    seconds = retry_after_header(wait)
+    body = json.dumps({"detail": rejection_detail(seconds)}).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": 429,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            (b"retry-after", str(seconds).encode()),
+            (b"cache-control", b"no-store"),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
 # The one route whose body is expensive enough to limit before it is read.
 SHARE_CREATE_PATH = "/api/share"
+
+# Expensive compute routes: analysis, comparison, join, exports and the two
+# report/hypothesis endpoints. All are POST and all read a body inside FastAPI,
+# so the middleware refuses an over-budget caller before that parse happens.
+COMPUTE_PATHS = frozenset({
+    "/api/analyze",
+    "/api/compare",
+    "/api/analyze-combined",
+    "/api/analyze-joined",
+    "/api/export/cleaned-csv",
+    "/api/export/pdf",
+    "/api/export/html",
+    "/api/export/code",
+    "/api/filtered-reports",
+    "/api/hypothesis-test",
+})
 
 
 def _route_path(scope) -> str:
@@ -232,20 +345,48 @@ class ShareCreateRateLimitMiddleware:
 
         wait = self._limiter_provider().check(client_key_from_scope(scope))
         if wait:
-            seconds = retry_after_header(wait)
-            body = json.dumps({"detail": rejection_detail(seconds)}).encode("utf-8")
             # Deliberately no receive(): the body is not read, not drained and
             # not validated for a request that is already refused.
-            await send({
-                "type": "http.response.start",
-                "status": 429,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode()),
-                    (b"retry-after", str(seconds).encode()),
-                ],
-            })
-            await send({"type": "http.response.body", "body": body})
+            await send_rate_limit_response(send, wait)
+            return
+
+        await self.app(scope, receive, send)
+
+
+class ComputeRateLimitMiddleware:
+    """Spend a compute endpoint's budget before FastAPI reads the request body.
+
+    One per-client and one global sliding window cover every route in
+    COMPUTE_PATHS. A single trailing slash is folded into the same path, as the
+    share middleware does, because Starlette answers that spelling with a 405
+    rather than redirecting; charging only the canonical spelling would leave a
+    free URL for the same work.
+
+    Refusal writes the 429 itself and never calls the wrapped app, so nothing
+    downstream -- not the router, not BodySizeLimitMiddleware -- reads the body.
+    """
+
+    def __init__(self, app, limiter_provider, paths=COMPUTE_PATHS):
+        self.app = app
+        self._limiter_provider = limiter_provider
+        self._paths = frozenset(paths)
+
+    def _applies(self, scope) -> bool:
+        if scope.get("type") != "http" or (scope.get("method") or "").upper() != "POST":
+            return False
+        path = _route_path(scope)
+        if path.endswith("/") and path != "/":
+            path = path[:-1]
+        return path in self._paths
+
+    async def __call__(self, scope, receive, send):
+        if not self._applies(scope):
+            await self.app(scope, receive, send)
+            return
+
+        wait = self._limiter_provider().check(client_key_from_scope(scope))
+        if wait:
+            await send_rate_limit_response(send, wait)
             return
 
         await self.app(scope, receive, send)

@@ -140,6 +140,12 @@ app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(rate_limit.ShareCreateRateLimitMiddleware,
                    limiter_provider=lambda: _SHARE_CREATE_LIMITER)
 
+# The expensive compute endpoints get a per-client and a global budget here, for
+# the same reason: a refused request must not be parsed before it is refused.
+# Registered last, so it is the outermost middleware. In memory per process.
+app.add_middleware(rate_limit.ComputeRateLimitMiddleware,
+                   limiter_provider=lambda: _COMPUTE_LIMITER)
+
 # Where the built frontend is served from. Defaults to app/static (what the
 # deploy steps copy frontend/dist into). DATALENS_STATIC_DIR lets the end-to-end
 # tests serve a fresh frontend/dist directly, without overwriting app/static.
@@ -1509,6 +1515,14 @@ class ShareCreateResponse(BaseModel):
 # without an account (app/rate_limit.py explains the budgets and the key).
 _SHARE_CREATE_LIMITER = rate_limit.SlidingWindowLimiter(rate_limit.SHARE_CREATE_LIMIT, rate_limit.WINDOW_SECONDS)
 _SHARE_READ_LIMITER = rate_limit.SlidingWindowLimiter(rate_limit.SHARE_READ_LIMIT, rate_limit.WINDOW_SECONDS)
+
+# One client budget and one global budget for the expensive compute routes.
+# In-memory per process (app/rate_limit.py explains the deployment limit).
+_COMPUTE_LIMITER = rate_limit.TieredSlidingWindowLimiter(
+    rate_limit.COMPUTE_CLIENT_LIMIT,
+    rate_limit.COMPUTE_GLOBAL_LIMIT,
+    rate_limit.COMPUTE_WINDOW_SECONDS,
+)
 
 # A share response carries the shared result itself (or the column names a refusal
 # is about): neither belongs in a browser or proxy cache, where it would outlive the
