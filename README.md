@@ -223,11 +223,12 @@ inspected reliably are refused. Malformed or unreachable database URLs return
 a controlled non-zero error with the password redacted. The baseline
 downgrade drops all five tables and is for disposable development and test
 databases only. Docker Compose runs `upgrade head` in the one-shot `migrate`
-service. A dedicated `migrations-postgres` CI job runs live PostgreSQL 16
-migration tests against a disposable database per test, with zero skips
-required. The backend CI job continues to run the SQLite tests and excludes
-the PostgreSQL-only module. The live PostgreSQL 16 baseline, drift, stamping,
-JSONB, rollback and redaction tests pass in CI.
+service. A dedicated `migrations-postgres` CI job runs live PostgreSQL 16 tests
+(`tests/test_migrations_postgres.py` and `tests/test_jobs_postgres.py`) against
+a disposable database per test, with zero skips required. The backend CI job
+continues to run the SQLite tests and excludes both PostgreSQL-only modules.
+The live PostgreSQL 16 baseline, drift, stamping, JSONB, rollback, redaction
+and job-admission concurrency tests pass in CI.
 
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,
@@ -322,11 +323,29 @@ so measure your own.
   The creator can revoke one early: creating a link also returns a `revoke_token`, which the
   Export menu keeps in that tab so its "Revoke share link" item can delete the link
   (`DELETE /api/share/{token}` with that value in `X-Share-Revoke`).
-- There is no login: anyone with the address can upload and analyse. The analysis endpoints are not
-  rate-limited; the two share endpoints are (30 creates and 120 reads a minute per address, see
-  `app/rate_limit.py`), request bodies are refused over 25MB before they are parsed (`DATALENS_MAX_BODY_MB`;
-  uploads keep their own cap), and each address may hold 15MB / 20 share links out of the cache's 64MB. In the default inline
-  mode nothing is stored beyond share links, but the server does the work for every request.
+- There is no login: anyone with the address can upload and analyse. The two share endpoints are
+  limited (30 creates and 120 reads a minute per address, see `app/rate_limit.py`). The expensive
+  compute endpoints (`/api/analyze`, `/api/compare`, `/api/analyze-combined`, `/api/analyze-joined`,
+  `/api/export/*`, `/api/filtered-reports` and `/api/hypothesis-test`) have a per-client budget
+  (30 requests) and a global budget (120 requests) per 60-second window, configurable with
+  `DATALENS_COMPUTE_CLIENT_LIMIT`, `DATALENS_COMPUTE_GLOBAL_LIMIT` and
+  `DATALENS_COMPUTE_RATE_WINDOW_SECONDS`. Limits are checked before the request body is read and
+  answer `429` with `Retry-After`; configure `DATALENS_TRUSTED_PROXIES` so `X-Forwarded-For` is not
+  caller-controlled. These counters are in memory per process: multiple workers or instances each
+  get their own budget, so this is not distributed protection. Request bodies are refused over
+  25MB before they are parsed (`DATALENS_MAX_BODY_MB`; uploads keep their own cap). A combined
+  upload checks the file count (at most 10) before reading and enforces the per-file cap and the
+  cumulative cap (2 x `DATALENS_MAX_FILE_MB`) while streaming, so an oversized request stops
+  part-way. Each address may hold 15MB / 20 share links out of the cache's 64MB. In the default
+  inline mode nothing is stored beyond share links, but the server does the work for every request.
+- **Queued-mode job caps (F-2) and ordering (F-4).** When queued mode is used, a new upload or a
+  retry is refused with `429` when queued plus processing jobs reach
+  `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` (default 100) or
+  `DATALENS_MAX_OUTSTANDING_JOBS_PER_OWNER` (default 10). The admission check and row insert share
+  one locked transaction (PostgreSQL advisory lock; SQLite uses a process lock and `BEGIN
+  IMMEDIATE`). Rows commit first, objects are written second, and tasks are published last; a
+  refused request leaves no job row, dataset row, object, cookie or new owner row behind.
+  Production Celery remains disabled; do not change deployment settings or the queue for this.
 
 **Anonymous sessions in queued mode (F-3).** The Render deployment does not set `DATALENS_ANALYZE_MODE`, so it stays
 inline and stateless: no cookie, no database row. When queued mode (`DATALENS_ANALYZE_MODE=celery`) is used, each browser

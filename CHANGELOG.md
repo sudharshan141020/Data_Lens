@@ -2168,3 +2168,49 @@ errors=0 skipped=0`. Backend CI job: 762 passed, 29 existing warnings
 **Files:** `.github/workflows/ci.yml`, `tests/test_migrations_postgres.py`
 (new), `README.md`, `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`,
 `KNOWN_ISSUES.md`, `CHANGELOG.md`.
+
+## 2026-12-25 — Audit priority fixes: compute limits, job caps and combined upload streaming
+
+**Why.** The security and availability audit found unbounded expensive compute
+endpoints, no F-2 outstanding-job cap, object-before-row writes (F-4), and a
+combined upload that read every file before checking the total byte cap.
+
+**What changed.**
+- `app/rate_limit.py`, `app/main.py`: added `TieredSlidingWindowLimiter` and
+  `ComputeRateLimitMiddleware` with a per-client and a global budget for all
+  expensive compute endpoints, spent before FastAPI reads the body. Refusals
+  are consistent `429` responses with `Retry-After` and `Cache-Control:
+  no-store`. The existing trusted-proxy-aware client key and bounded client
+  table are reused. Counters are documented as in memory per process.
+- `app/jobs.py`, `app/storage.py`, `app/client_session.py`: implemented F-4
+  rows-before-object-before-publish ordering for every queued job type, and
+  F-2 admission caps for queued plus processing jobs, globally and per owner,
+  including retries. Admission and insert/reset share one transaction guarded by
+  a PostgreSQL advisory lock (SQLite: process lock and `BEGIN IMMEDIATE`).
+  Refused writes leave no rows, objects, cookies or newly created owner rows.
+- `app/main.py`: `/api/analyze-combined` checks file count before reading and
+  enforces the per-file and cumulative limits chunk by chunk, stopping the read
+  as soon as a limit is crossed.
+- `.env.example`, `.github/workflows/ci.yml`: documented new configuration and
+  added PostgreSQL job-admission tests to the PostgreSQL 16 CI job; the SQLite
+  backend job ignores both PostgreSQL-only modules.
+- Tests: added `tests/test_compute_rate_limit.py`,
+  `tests/test_job_admission.py`, `tests/test_jobs_postgres.py` and
+  `tests/test_combined_upload_limit.py`; `tests/conftest.py` resets compute
+  counters between tests.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES and HANDOFF with configuration,
+  transaction design, limitations and test evidence.
+
+**Tests.** Full backend suite: **815 passed**, 29 existing warnings (excludes
+PostgreSQL-only modules). Local PostgreSQL 16.2: **15 passed**
+(`tests/test_migrations_postgres.py` 11, `tests/test_jobs_postgres.py` 4),
+including concurrent admission and retry races. Focused compute rate-limit,
+job-admission and combined-upload suites passed. Frontend, E2E and Docker were
+not run because those areas were not changed.
+
+**Files:** `app/rate_limit.py`, `app/main.py`, `app/jobs.py`, `app/storage.py`,
+`app/client_session.py`, `.env.example`, `.github/workflows/ci.yml`,
+`tests/conftest.py`, `tests/test_compute_rate_limit.py` (new),
+`tests/test_job_admission.py` (new), `tests/test_jobs_postgres.py` (new),
+`tests/test_combined_upload_limit.py` (new), `README.md`,
+`PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `HANDOFF.md`, `CHANGELOG.md`.

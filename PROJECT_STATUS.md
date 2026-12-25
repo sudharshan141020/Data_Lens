@@ -1,6 +1,6 @@
 # DataLens — Project Status
 
-Last reviewed: 2026-12-15
+Last reviewed: 2026-12-25
 
 ## 1. Project overview
 
@@ -329,3 +329,50 @@ existing warnings (excludes PostgreSQL-only module); Frontend, E2E and Docker
 checks passed. F-7 stays open for existing-database adoption/stamping, legacy
 repair migrations and startup/deploy schema enforcement. No Stage 2 work or
 `client_sessions` change was started.
+
+## Security and availability audit priorities (2026-12-25)
+
+Implemented on branch `fix/audit-priority-security` from `develop`
+`a2b774fe347aeea63e1bce2eeffd6bc02e54fa6c` (PR #14 was still open, not merged):
+
+- **Compute rate limits.** `POST /api/analyze`, `/api/compare`,
+  `/api/analyze-combined`, `/api/analyze-joined`, `/api/export/cleaned-csv`,
+  `/api/export/pdf`, `/api/export/html`, `/api/export/code`,
+  `/api/filtered-reports` and `/api/hypothesis-test` share a per-client budget
+  (default 30) and a global budget (default 120) per 60-second window. The
+  limiter runs in outermost ASGI middleware before the body is parsed, returns
+  a consistent `429` JSON body with `Retry-After` and `Cache-Control: no-store`,
+  ignores caller-supplied `X-Forwarded-For` unless `DATALENS_TRUSTED_PROXIES`
+  declares how many proxies append it, and bounds its client table. Counters are
+  in memory per process, so multiple workers each keep their own budgets; this
+  is not distributed rate limiting. Configuration: `DATALENS_COMPUTE_CLIENT_LIMIT`,
+  `DATALENS_COMPUTE_GLOBAL_LIMIT`, `DATALENS_COMPUTE_RATE_WINDOW_SECONDS`.
+- **F-4 ordering.** `app/jobs.py` now creates job and dataset rows in one
+  admitted transaction, writes objects next, and publishes the Celery task last
+  for single, multi-input, cleaned-CSV and report export jobs. A storage or
+  publish failure removes rows, written objects and a newly created owner row.
+- **F-2 admission cap.** Queued plus processing jobs are capped globally
+  (default 100) and per owner (default 10); retries count too. The count,
+  decision and insert/reset happen in one transaction guarded by a PostgreSQL
+  transaction-scoped advisory lock (SQLite uses a process lock and
+  `BEGIN IMMEDIATE`). Over-cap requests answer `429` with `Retry-After` and leave
+  no job, dataset, object, cookie or new owner row. Configuration:
+  `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` and
+  `DATALENS_MAX_OUTSTANDING_JOBS_PER_OWNER`.
+- **Combined upload memory protection.** `/api/analyze-combined` checks the file
+  count before reading and enforces the per-file and cumulative caps chunk by
+  chunk, stopping immediately when either is crossed. Existing single-file
+  capture and response messages are preserved.
+- **Tests.** New `tests/test_compute_rate_limit.py`,
+  `tests/test_job_admission.py`, `tests/test_jobs_postgres.py` and
+  `tests/test_combined_upload_limit.py`; `tests/conftest.py` resets compute
+  counters between tests. Focused tests passed, and `tests/test_jobs_postgres.py`
+  plus `tests/test_migrations_postgres.py` passed against local PostgreSQL 16.2
+  (15 passed total). Full backend suite: **815 passed**, 29 existing warnings
+  (excluding the two PostgreSQL-only modules). Frontend/E2E/Docker were not
+  re-run because no frontend, deploy or container files changed except the CI
+  workflow.
+- **Remaining limits.** Rate limits and global compute budgets are per process
+  and reset on restart. The admission cap is a queue protection, not a
+  completion-time SLA. Production Celery remains disabled, and Render,
+  production infrastructure, secrets and deployment settings were not changed.
