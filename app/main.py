@@ -1098,8 +1098,10 @@ def _writer_session(request: Request) -> tuple[str, str, int]:
         return owner_id, token, remaining
     token = client_session.new_token()
     owner_id = client_session.owner_id_for_token(token)
-    expires_at = client_session.ensure_owner(owner_id)
-    return owner_id, token, client_session.remaining_seconds_until(expires_at)
+    # The owner row is created inside the job admission transaction, not here,
+    # so a refused request (cap, storage or publish failure) leaves no orphan
+    # owner row behind. The cookie lifetime matches the configured session.
+    return owner_id, token, client_session.new_session_max_age_seconds()
 
 
 def _queued_response(
@@ -1128,10 +1130,16 @@ def _queue_unavailable(exc: jobs.QueueUnavailable) -> HTTPException:
     return HTTPException(503, str(exc), headers={"Retry-After": "5"})
 
 
+def _job_limit_exceeded(exc: jobs.JobLimitExceeded) -> HTTPException:
+    return HTTPException(429, str(exc), headers={"Retry-After": "5"})
+
+
 async def _enqueue_in_thread(func, *args):
     """Run a job-creating function off the event loop, translating a refusal."""
     try:
         return await run_in_threadpool(func, *args)
+    except jobs.JobLimitExceeded as exc:
+        raise _job_limit_exceeded(exc) from exc
     except jobs.QueueUnavailable as exc:
         raise _queue_unavailable(exc) from exc
 
@@ -1140,6 +1148,8 @@ def _enqueue_here(func, *args):
     """The sync-handler counterpart of ``_enqueue_in_thread``."""
     try:
         return func(*args)
+    except jobs.JobLimitExceeded as exc:
+        raise _job_limit_exceeded(exc) from exc
     except jobs.QueueUnavailable as exc:
         raise _queue_unavailable(exc) from exc
 
@@ -1423,6 +1433,8 @@ def retry_analysis_job(job_id: str, request: Request):
         raise HTTPException(404, "No such analysis job.") from exc
     except jobs.JobConflict as exc:
         raise HTTPException(409, str(exc)) from exc
+    except jobs.JobLimitExceeded as exc:
+        raise _job_limit_exceeded(exc) from exc
     except jobs.QueueUnavailable as exc:
         raise _queue_unavailable(exc) from exc
     return _queued_response(job)
