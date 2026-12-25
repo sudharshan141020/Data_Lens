@@ -24,15 +24,21 @@ These commands exist in `app/migrate.py`:
 python -m app.migrate history
 python -m app.migrate current
 python -m app.migrate check
+python -m app.migrate verify 0001_baseline    # read-only comparison; never stamps
 python -m app.migrate upgrade head
 python -m app.migrate adopt 0001_baseline
 python -m app.migrate stamp 0001_baseline     # alias for adopt
 ```
 
-`adopt` and `stamp` verify and stamp only on an exact schema match. They do not
-repair anything. `upgrade head` refuses an unversioned database. `check` works
-only on a versioned database and requires the head revision plus a matching
-schema. API, worker and beat never run migrations.
+`verify` is a read-only comparison against the named revision. It uses a
+read-only connection (SQLite `mode=ro`; PostgreSQL read-only transaction),
+never writes `alembic_version`, schema objects or data, and returns 0 only on
+an exact match. `adopt` and `stamp` run the same comparison and stamp only on
+an exact schema match; they do not repair anything. `upgrade head` applies
+pending migrations to a fresh or already versioned database and refuses an
+unversioned database. `check` works only on a versioned database and requires
+the head revision plus a matching schema. API, worker and beat never run
+migrations.
 
 ### Proposed, not implemented and not executed
 
@@ -126,21 +132,21 @@ this document is different, stop. That is not one of these exact cases.
 
 ### 3.2 Safe way to get the exact difference list
 
-`adopt 0001_baseline` writes `alembic_version` when a schema matches. Do not
-use it on the live database just to inspect a schema unless you are ready to
-stamp it if it matches.
-
-Instead, restore the verified backup to a separate disposable database
-(section 4) and run adoption there:
+Use `verify 0001_baseline` on the live database. It is read-only, never stamps,
+and never changes `alembic_version`, schema objects or data:
 
 ```bash
-# Point DATALENS_DB_URL at the disposable restored copy, never at live.
-python -m app.migrate adopt 0001_baseline
+python -m app.migrate verify 0001_baseline
 ```
 
-On a matching copy it stamps only the disposable database. On drift it refuses
-and prints the exact missing or unexpected objects. Keep that output with the
-repair record. Never copy an `alembic_version` row from a test copy to live.
+On a match it exits 0 and reports `Schema matches revision 0001_baseline.`
+without stamping. On drift it exits non-zero and prints the exact missing and
+unexpected objects. Keep that output with the repair record.
+
+`adopt 0001_baseline` writes `alembic_version` when a schema matches, so do not
+use it on live just to inspect a schema unless you are ready to stamp it if it
+matches. On a disposable restored copy (section 4), `adopt` is a safe post-
+repair test because it stamps only the disposable copy:
 
 ## 4. Backup, integrity check and restore test
 
@@ -587,16 +593,19 @@ Confirm:
 
 ### 10.2 Exact adoption check on a disposable copy
 
-After applying the proposed repair to the restored disposable copy, run:
+After applying the proposed repair to the restored disposable copy, run the
+read-only comparison first and then the disposable adoption check:
 
 ```bash
 # DATALENS_DB_URL must point at the disposable copy.
+python -m app.migrate verify 0001_baseline
 python -m app.migrate adopt 0001_baseline
 ```
 
-It must verify and stamp the copy without any difference. If it refuses, read
-the exact difference list and do not apply the repair to live. Remember that
-`adopt` stamps on a match, so never point this test at live merely to inspect.
+Both must report an exact match with no differences; `adopt` then stamps the
+copy. If either refuses, read the exact difference list and do not apply the
+repair to live. Remember that `adopt` stamps on a match, so never point this
+test at live merely to inspect; use `verify` for read-only live inspection.
 
 ## 11. When verified stamping is permitted
 
@@ -615,10 +624,12 @@ Stamp the live database only after all of these are true:
    the pre-repair snapshot. New-column checks pass.
 7. Catalog checks in section 10 pass: columns, indexes, constraints, foreign
    keys, nullability and defaults all match the baseline.
-8. `python -m app.migrate adopt 0001_baseline` is run on live only now. On an
-   exact match it verifies and stamps `alembic_version`; on any difference it
-   refuses and leaves the schema unversioned. Never insert or edit
-   `alembic_version` by hand.
+8. Run `python -m app.migrate verify 0001_baseline` on live and confirm an
+   exact match. Then run `python -m app.migrate adopt 0001_baseline` only now.
+   On an exact match it verifies and stamps `alembic_version`; on any
+   difference it refuses and leaves the schema unversioned. Never insert or
+   edit `alembic_version` by hand. Use `verify`, not `adopt`, whenever you only
+   want to inspect a schema.
 9. Confirm `python -m app.migrate current` reports `0001_baseline`. If later
    revisions exist in the deployed code, run `python -m app.migrate upgrade head`
    and then `python -m app.migrate check`. At the current code head,
@@ -684,5 +695,6 @@ and is for disposable development and test databases only.
 | Missing `users.is_active` | `users.is_active` | Add one column, then approved account-state policy and set default/`NOT NULL` | Existing rows get `is_active` only through an approved policy |
 
 All three plans are proposals. No repair migration exists. No repair SQL has
-been run. The only current adoption path remains the unchanged verified
-`python -m app.migrate adopt 0001_baseline`.
+been run. The read-only `python -m app.migrate verify 0001_baseline` command
+can inspect any schema without changing it. The only current adoption path
+remains the unchanged verified `python -m app.migrate adopt 0001_baseline`.

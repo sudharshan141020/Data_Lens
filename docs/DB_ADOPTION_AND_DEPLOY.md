@@ -15,23 +15,60 @@ python -m app.migrate history                 # list revisions
 python -m app.migrate current                 # show the database revision
 python -m app.migrate upgrade head            # fresh database, or apply new revisions
 python -m app.migrate check                   # at head and schema matches the models
+python -m app.migrate verify 0001_baseline    # read-only comparison with a named revision
 python -m app.migrate adopt 0001_baseline     # verify an existing unversioned schema, then stamp it
 python -m app.migrate stamp 0001_baseline     # compatibility alias for adopt
 ```
 
-`adopt` (and `stamp`) replays the migration scripts up to the named revision
-into an expected schema. It compares the complete live schema with that
+The three schema commands have distinct jobs:
+
+- `verify <revision>` is a read-only comparison. It uses the same complete
+  comparison as adoption, exits 0 only for an exact match, and returns
+  non-zero for drift, an invalid revision, an unreplayable revision or an
+  inspection error. It never writes `alembic_version`, never stamps, upgrades,
+  downgrades or repairs, and never creates, drops or changes schema objects or
+  application data. It works on fresh, existing, versioned and unversioned
+  databases. SQLite uses read-only URI mode (`mode=ro`) plus `PRAGMA
+  query_only`; PostgreSQL uses a read-only transaction
+  (`default_transaction_read_only=on`). The command fails closed if the
+  read-only state cannot be confirmed.
+- `adopt <revision>` (and its `stamp` alias) runs the same comparison and, only
+  on an exact match, explicitly writes the `alembic_version` row. It never
+  creates, drops or changes application tables or rows.
+- `upgrade [revision]` applies pending migrations to a fresh or already
+  versioned database. It refuses an existing unversioned database by default.
+
+`verify` and `adopt` replay the migration scripts up to the named revision
+into an expected schema. They compare the complete live schema with that
 expected schema: tables, columns, types, nullability, defaults, primary keys,
 indexes (direction, NULL ordering, collation, uniqueness, predicates and
 dialect options), unique constraints, CHECK constraints and foreign keys. Any
-difference refuses the adoption and prints the exact differences. The command
-writes only `alembic_version`; it never creates, drops or changes application
-tables or rows.
+difference prints the exact differences.
 
 A named revision stays verifiable when later revisions exist. For example,
-once a `0002` revision exists, `adopt 0001_baseline` still compares against the
-`0001_baseline` schema, not against the newer models. If a migration contains
-an operation that cannot be replayed for verification, adoption fails closed.
+once a `0002` revision exists, `verify 0001_baseline` and `adopt 0001_baseline`
+still compare against the `0001_baseline` schema, not against the newer models.
+If a migration contains an operation that cannot be replayed for verification,
+the command fails closed.
+
+Examples:
+
+```bash
+# Fresh database after deployment
+python -m app.migrate upgrade head
+python -m app.migrate verify 0001_baseline
+
+# Existing unversioned database: inspect safely before deciding to adopt
+python -m app.migrate verify 0001_baseline     # read-only; never stamps
+python -m app.migrate adopt 0001_baseline      # only after an exact match
+
+# Versioned database at the deployed revision
+python -m app.migrate current
+python -m app.migrate verify 0001_baseline
+
+# SQLite file
+DATALENS_DB_URL=sqlite:///./local.db python -m app.migrate verify 0001_baseline
+```
 
 Environment variables:
 
@@ -93,6 +130,9 @@ Inspect the database without changing it:
 - `python -m app.migrate current` prints `No revision (database is not versioned).`
   when there is no `alembic_version` table.
 - `python -m app.migrate history` lists the migrations available in this code.
+- `python -m app.migrate verify 0001_baseline` is read-only and safe on every
+  state. A fresh empty database reports missing tables. A matching database
+  reports `Schema matches revision 0001_baseline.` and changes nothing.
 - A fresh database has no application tables and no `alembic_version` table.
 - A versioned database has `alembic_version` and a revision reported by
   `current`.
@@ -121,7 +161,15 @@ later), the expected target is `0001_baseline`.
 
 1. Take and verify a backup (section 3).
 2. Confirm the database is unversioned with application tables.
-3. Run the explicit adoption command against the database, either on the host
+3. Run the read-only comparison first and confirm an exact match:
+
+   ```bash
+   python -m app.migrate verify 0001_baseline
+   ```
+
+   `verify` never stamps or changes anything, even on a match. If it reports
+   any difference, stop and use section 7; do not adopt.
+4. Run the explicit adoption command against the database, either on the host
    with the same environment variables or through Compose:
 
    ```bash
@@ -136,10 +184,10 @@ later), the expected target is `0001_baseline`.
    in `.env` and start the stack. The `migrate` service verifies and stamps,
    then runs `upgrade head`. Remove the setting after success.
 
-4. Confirm `python -m app.migrate current` reports `0001_baseline` and
+5. Confirm `python -m app.migrate current` reports `0001_baseline` and
    `python -m app.migrate check` passes.
-5. Confirm row counts match the backup/live counts taken before adoption.
-6. If a later revision exists, run `python -m app.migrate upgrade head`, then
+6. Confirm row counts match the backup/live counts taken before adoption.
+7. If a later revision exists, run `python -m app.migrate upgrade head`, then
    `check` again.
 
 Adoption does not change application rows or stored objects. A repeated
@@ -162,10 +210,11 @@ For an incompatible schema:
 
 1. Keep the backup and preserve every row and object.
 2. Do not use `stamp`, do not reset the volume, and do not run a downgrade.
-3. Capture the exact difference list safely: restore the verified backup to a
-   separate disposable database and run `python -m app.migrate adopt 0001_baseline`
-   there. On drift it refuses and prints the exact differences without
-   changing the live database. Do not run adoption on live just to inspect it.
+3. Capture the exact difference list safely on live with the read-only command:
+   `python -m app.migrate verify 0001_baseline`. It never stamps or changes the
+   database, so it is safe to run on live. It prints every missing or
+   unexpected object and returns non-zero. You can also restore the verified
+   backup to a separate disposable database and run `verify` or `adopt` there.
 4. Use the separate reviewed plans in
    [`LEGACY_DB_REPAIR_PLANS.md`](LEGACY_DB_REPAIR_PLANS.md) for the known
    legacy shapes. Those plans are documentation and planning only; no repair
@@ -237,6 +286,7 @@ changes are not part of Stage 2A and need separate approval.
 - [ ] Database inventory completed.
 - [ ] Backup created and restore-tested.
 - [ ] Fresh or existing database identified with `current`.
+- [ ] Schema compared read-only with `verify <revision>`.
 - [ ] Existing matching database adopted with `adopt` only after verification.
 - [ ] Drifted database refused and handled by a separate reviewed plan.
 - [ ] `upgrade head` completed (if a later revision exists).

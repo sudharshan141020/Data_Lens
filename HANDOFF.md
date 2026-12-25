@@ -1543,3 +1543,46 @@ started):
   on SQLite and PostgreSQL 16. No new schema revision, `client_sessions`,
   repair migration, production database change, Render change or Celery
   enablement.
+
+## F-7 Stage 2A — read-only schema verify command (2026-12-25)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR #14, not merged; Stage 2B
+not started):
+
+- `app/migrate.py`: added `verify <revision>`. It reuses the existing
+  named-revision replay and strict `schema_differences` comparison from
+  adoption, so it compares against the requested revision's schema rather
+  than always the latest models. Invalid or unreplayable revisions and
+  inspection errors fail closed with non-zero exit codes and redacted
+  passwords.
+- Strict read-only path: SQLite uses URI `mode=ro` plus `PRAGMA query_only=ON`
+  on every connection; PostgreSQL uses `default_transaction_read_only=on`.
+  Verify confirms read-only state before comparing and fails closed if it
+  cannot. It never calls `stamp`, `upgrade`, `downgrade` or repair, never
+  writes `alembic_version`, and never creates, drops or changes schema
+  objects or application data.
+- Tests cover SQLite and live PostgreSQL 16: exact baseline match, missing and
+  unexpected tables/columns, index direction/collation/predicate drift,
+  CHECK/unique/foreign-key constraint drift, invalid and unreplayable
+  revisions, password redaction, read-only enforcement and fail-closed
+  checks, existing data and `alembic_version` preservation, and named-revision
+  comparison when later revisions exist.
+- `.github/workflows/ci.yml`: PostgreSQL 16 job inventory now requires 25
+  tests and at least 9 verify tests, with zero skips/failures/errors.
+- Updated CLI documentation and examples in `README.md`,
+  `docs/DB_ADOPTION_AND_DEPLOY.md` and `docs/LEGACY_DB_REPAIR_PLANS.md`, plus
+  `DECISIONS.md` (ADR-005) and `KNOWN_ISSUES.md`. No repair migration or SQL
+  execution, no adoption safety or Compose default change, no production
+  database connection, no Stage 2B, no `client_sessions`, no retention
+  change, no production Celery enablement and no Render change.
+
+**Tests.** `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+PostgreSQL 16 CI job: 25 passed; JUnit `tests=25 verify_tests=9 failures=0
+errors=0 skipped=0`. Backend CI job: 789 passed, 29 warnings (excludes
+PostgreSQL-only module). Frontend, E2E and Docker CI checks passed.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `docs/LEGACY_DB_REPAIR_PLANS.md`,
+`DECISIONS.md`, `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.

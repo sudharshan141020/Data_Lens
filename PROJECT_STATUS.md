@@ -362,3 +362,31 @@ Stage 2B not started):
   compatibility and rollback/recovery.
 - No new schema revision, `client_sessions` work, repair migration, production
   database change, Render change or Celery enablement.
+
+## F-7 Stage 2A — read-only schema verify command (2026-12-25)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR #14, not merged; Stage 2B
+not started):
+
+- `python -m app.migrate verify <revision>` compares the live schema with the
+  schema replayed for the named revision using the existing strict
+  comparison. It exits 0 only on an exact match and returns non-zero for
+  drift, invalid or unreplayable revisions and inspection errors, with
+  database passwords redacted.
+- Strict read-only connection path: SQLite URI `mode=ro` plus
+  `PRAGMA query_only=ON`; PostgreSQL `default_transaction_read_only=on`.
+  Verify confirms read-only state or fails closed. It never writes
+  `alembic_version`, never stamps, upgrades, downgrades or repairs, and never
+  changes schema objects or application data. It works on fresh, existing,
+  versioned and unversioned databases.
+- `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+  PostgreSQL 16 CI job (run `51746195473`): 25 passed, JUnit `tests=25
+  verify_tests=9 failures=0 errors=0 skipped=0`. Backend CI job: 789 passed,
+  29 warnings. Frontend, E2E and Docker CI checks passed.
+- Updated `README.md`, `docs/DB_ADOPTION_AND_DEPLOY.md`,
+  `docs/LEGACY_DB_REPAIR_PLANS.md`, `DECISIONS.md` (ADR-005),
+  `KNOWN_ISSUES.md`, `HANDOFF.md` and `CHANGELOG.md` with command distinction
+  and fresh/existing examples. No repair migration or SQL execution, no
+  adoption safety or Compose default change, no production database
+  connection, no Stage 2B, no `client_sessions`, no retention change, no
+  production Celery enablement and no Render change.

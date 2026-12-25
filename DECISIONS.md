@@ -232,3 +232,40 @@ make later adoption harder: an old database could no longer be stamped at
   targets, or adoption of that revision fails closed until replay support is
   added.
 - Production pipeline schema gating and Stage 2B remain separate work.
+
+## ADR-005: Read-only schema verification for named revisions
+
+- **Status:** Accepted
+- **Date:** 2026-12-25
+
+### Context
+
+`adopt` verifies a schema and stamps it on an exact match. Operators also need
+to inspect any database, including live production databases, without writing
+`alembic_version` or changing schema or data. Inspection must use the same
+strict comparison and the same named-revision replay as adoption so the two
+commands cannot disagree.
+
+### Decision
+
+1. Add `python -m app.migrate verify <revision>` with the same revision replay
+   and strict `schema_differences` comparison used by adoption and `check`.
+2. Use a read-only database connection: SQLite URI `mode=ro` plus `PRAGMA
+   query_only` on every connection; PostgreSQL connections with
+   `default_transaction_read_only=on`. Fail closed if read-only state cannot be
+   confirmed or the dialect is unsupported.
+3. Never call Alembic write commands, never write `alembic_version`, never
+   create, drop or alter schema objects, and never modify application data.
+   Migration replay builds metadata only and fails closed on unsupported
+   operations.
+4. Return 0 only for an exact match; return non-zero for drift, invalid
+   revisions, replay limitations or inspection errors. Redact database
+   passwords from all output.
+5. Keep `adopt` and `upgrade` safety rules and Compose defaults unchanged.
+
+### Consequences
+
+- Operators can capture exact drift differences on live databases read-only.
+- SQLite in-memory databases and other dialects are refused by `verify`
+  instead of using a writable connection.
+- Legacy repair remains a separate reviewed plan; `verify` does not repair.

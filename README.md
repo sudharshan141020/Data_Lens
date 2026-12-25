@@ -205,27 +205,59 @@ python -m app.migrate upgrade head          # fresh empty database, or apply new
 python -m app.migrate current               # current revision
 python -m app.migrate history               # list revisions
 python -m app.migrate check                 # at head and schema matches the models
+python -m app.migrate verify 0001_baseline  # read-only schema comparison with a revision
 python -m app.migrate adopt 0001_baseline   # existing unversioned schema, verified first
 python -m app.migrate stamp 0001_baseline   # compatibility alias for adopt
 ```
 
+The commands have different jobs:
+
+- `verify <revision>` is read-only. It compares the live schema with the
+  schema replayed for that revision and exits 0 only on an exact match. It
+  uses a read-only database connection (SQLite `mode=ro` plus
+  `PRAGMA query_only`; PostgreSQL read-only transaction), fails closed when
+  read-only state or schema inspection cannot be confirmed, and never writes
+  `alembic_version`, schema objects or application data. It works on fresh,
+  existing, versioned and unversioned databases.
+- `adopt <revision>` runs the same strict comparison and, only on an exact
+  match, explicitly stamps the database. `stamp` is its compatibility alias.
+- `upgrade [revision]` applies pending migrations to a fresh or already
+  versioned database. It refuses an existing unversioned database by default.
+
+Examples:
+
+```bash
+# Fresh database: apply migrations, then verify the resulting schema
+python -m app.migrate upgrade head
+python -m app.migrate verify 0001_baseline
+
+# Existing unversioned database: inspect read-only first, adopt only on a match
+python -m app.migrate verify 0001_baseline
+python -m app.migrate adopt 0001_baseline
+
+# SQLite file
+DATALENS_DB_URL=sqlite:///./local.db python -m app.migrate verify 0001_baseline
+```
+
 An existing database with no `alembic_version` table is never upgraded or
-stamped automatically. `adopt` (and its `stamp` alias) replays the migration
-scripts up to the named revision, compares the complete live schema with that
-expected revision, and refuses any drift: missing or extra tables, columns,
+stamped automatically. `verify`, `adopt` and `stamp` replay the migration
+scripts up to the named revision, compare the complete live schema with that
+expected revision, and refuse any drift: missing or extra tables, columns,
 CHECK constraints, indexes, unique rules or foreign keys. A named revision can
-be adopted even when later revisions exist. Index checks compare uniqueness,
-column order, sort direction, NULL ordering, collation, partial-index
-predicates and dialect options; on PostgreSQL the index-column collation is
-read from `pg_catalog` (`indcollation`) and compared with the column's
-declared/default collation. Foreign-key checks compare constrained columns,
-referenced schema/table/columns, delete/update actions, match, deferrability
-and initial ordering. Unique constraints include their dialect options.
-Expression indexes or other indexes and constraints that cannot be inspected
-reliably are refused. Adoption preserves every row and object and writes only
-`alembic_version`. Malformed or unreachable database URLs return a controlled
-non-zero error with the password redacted. The baseline downgrade drops all
-five tables and is for disposable development and test databases only.
+be verified or adopted even when later revisions exist. Index checks compare
+uniqueness, column order, sort direction, NULL ordering, collation,
+partial-index predicates and dialect options; on PostgreSQL the index-column
+collation is read from `pg_catalog` (`indcollation`) and compared with the
+column's declared/default collation. Foreign-key checks compare constrained
+columns, referenced schema/table/columns, delete/update actions, match,
+deferrability and initial ordering. Unique constraints include their dialect
+options. Expression indexes or other indexes and constraints that cannot be
+inspected reliably are refused, and a revision whose migration operations
+cannot be replayed fails closed. `verify` never writes anything; `adopt`
+preserves every row and object and writes only `alembic_version`. Malformed
+or unreachable database URLs return a controlled non-zero error with the
+password redacted. The baseline downgrade drops all five tables and is for
+disposable development and test databases only.
 
 Docker Compose runs `upgrade head` in the one-shot `migrate` service. A fresh
 empty volume creates the schema. An existing unversioned volume is refused by
