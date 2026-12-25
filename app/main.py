@@ -756,6 +756,11 @@ def _too_big_message(size_mb: float) -> str:
             f"Try trimming it down or splitting it into smaller files.")
 
 
+def _combined_too_big_message(limit_bytes: int) -> str:
+    return (f"These files add up to more than the {limit_bytes / (1024 * 1024):.0f} MB "
+            "limit for a combined analysis. Try combining fewer or smaller files.")
+
+
 async def _read_upload(upload) -> bytes:
     """Read an upload in chunks and STOP once it passes the size cap. `await upload.read()`
     pulls the whole file into memory first and checks afterwards, so on a small hosted
@@ -773,6 +778,44 @@ async def _read_upload(upload) -> bytes:
                                      f"Try trimming it down or splitting it into smaller files.")
         parts.append(chunk)
     return b"".join(parts)
+
+
+async def _read_combined_uploads(files) -> list[tuple[str, bytes]]:
+    """Read combined-analysis uploads while enforcing both limits as bytes arrive.
+
+    The per-file cap is checked first, then the cumulative cap. Each read asks
+    for at most the bytes left before a cap (plus one to detect an overflow), so
+    an oversized file is abandoned part-way and never read to the end. The file
+    count is checked before any upload is read.
+    """
+    if len(files) > MAX_COMBINED_FILES:
+        raise HTTPException(400, f"Combine at most {MAX_COMBINED_FILES} files at once.")
+    file_limit = int(MAX_FILE_SIZE_MB * 1024 * 1024)
+    total_limit = int(MAX_COMBINED_UPLOAD_BYTES)
+    uploads: list[tuple[str, bytes]] = []
+    total = 0
+    for upload in files:
+        parts: list[bytes] = []
+        file_total = 0
+        while True:
+            read_size = min(
+                UPLOAD_READ_CHUNK,
+                file_limit - file_total + 1,
+                total_limit - total + 1,
+            )
+            chunk = await upload.read(max(1, read_size))
+            if not chunk:
+                break
+            file_total += len(chunk)
+            total += len(chunk)
+            if file_total > file_limit:
+                raise HTTPException(400, f"This file is over the {MAX_FILE_SIZE_MB:g} MB limit. "
+                                         f"Try trimming it down or splitting it into smaller files.")
+            if total > total_limit:
+                raise HTTPException(400, _combined_too_big_message(total_limit))
+            parts.append(chunk)
+        uploads.append((upload.filename or "upload.csv", b"".join(parts)))
+    return uploads
 
 
 def _load_dataframe(filename: str, raw: bytes) -> pd.DataFrame:
@@ -1270,16 +1313,10 @@ async def analyze_combined(request: Request, files: list[UploadFile] = File(...)
         raise HTTPException(400, f"Combine at most {MAX_COMBINED_FILES} files at once.")
 
     # The fallback matches /api/analyze: a file with no filename is loaded as a
-    # plain CSV rather than reaching Path(None) in the analysis.
-    uploads = [(f.filename or "upload.csv", await _read_upload(f)) for f in files]
-    total_bytes = sum(len(raw) for _name, raw in uploads)
-    if total_bytes > MAX_COMBINED_UPLOAD_BYTES:
-        raise HTTPException(
-            400,
-            f"These files add up to {total_bytes / (1024 * 1024):.0f} MB, which is over the "
-            f"{MAX_COMBINED_UPLOAD_BYTES / (1024 * 1024):.0f} MB limit for a combined analysis. "
-            "Try combining fewer or smaller files.",
-        )
+    # plain CSV rather than reaching Path(None) in the analysis. Both limits are
+    # enforced while streaming, so the files are never all read into memory
+    # before the cumulative cap is checked.
+    uploads = await _read_combined_uploads(files)
     if jobs.analyze_mode() == jobs.CELERY:
         owner_id, token, max_age = await run_in_threadpool(_writer_session, request)
         job = await _enqueue_in_thread(jobs.enqueue_combined, uploads, owner_id)
