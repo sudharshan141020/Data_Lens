@@ -14,12 +14,22 @@ a per-client budget and a global budget, both spent in middleware before a
 request body is read. The global budget stops a crowd of clients (or one
 client rotating addresses) from exhausting the worker.
 
-In-memory and per process for the same reason share_cache.py is: this app
-deploys as a single process, and a dict of deques behind a lock is the
-simplest thing that is actually correct there. A multi-instance deployment
-would need a shared store (Redis) with these same entry points; the
-counters would otherwise be per worker, i.e. N times the intended budget.
-This is NOT a distributed limiter across instances.
+The default backend is in-memory per process for the same reason
+share_cache.py is: an app that deploys as a single process needs no extra
+service, and a dict of deques behind a lock is the simplest thing that is
+actually correct there. In-memory counters are per worker, i.e. N times the
+intended budget across N API processes or instances. This is NOT a
+distributed limiter.
+
+Set DATALENS_RATE_LIMIT_BACKEND=redis to use the shared backend. Redis then
+holds one sliding-window sorted set per client and, for compute endpoints, one
+global sorted set; a Lua script checks both budgets and records the request
+atomically. The script uses Redis TIME so all API processes share one clock,
+and every key has a TTL so old windows expire. A per-namespace index caps the
+number of tracked clients. When Redis is unreachable, times out or returns an
+error, protected requests fail closed with 503 and Retry-After; they are never
+silently allowed and there is no fallback to per-process memory counters. See
+DATALENS_RATE_LIMIT_* in .env.example and README for configuration.
 
 The window is sliding, not a fixed bucket: a fixed window lets a caller spend
 the whole budget at the end of one window and again at the start of the next,
@@ -38,12 +48,17 @@ handler is paid for with the parse it is supposed to prevent.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
+import uuid
 from collections import deque
+from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 def _env_int(name: str, default: int) -> int:
@@ -70,6 +85,162 @@ MAX_TRACKED_CLIENTS = 10_000   # the counter table needs a bound of its own
 COMPUTE_WINDOW_SECONDS = _env_int("DATALENS_COMPUTE_RATE_WINDOW_SECONDS", 60)
 COMPUTE_CLIENT_LIMIT = _env_int("DATALENS_COMPUTE_CLIENT_LIMIT", 30)
 COMPUTE_GLOBAL_LIMIT = _env_int("DATALENS_COMPUTE_GLOBAL_LIMIT", 120)
+
+# Shared backend configuration. "memory" is the default so an app without
+# Redis (including the Render deployment) keeps its existing behaviour. Redis
+# is used only when explicitly selected and configured.
+RATE_LIMIT_BACKEND_MEMORY = "memory"
+RATE_LIMIT_BACKEND_REDIS = "redis"
+DEFAULT_REDIS_TIMEOUT_SECONDS = 0.5
+DEFAULT_REDIS_RETRY_SECONDS = 1.0
+DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS = 5
+DEFAULT_KEY_PREFIX = "datalens:ratelimit"
+UNAVAILABLE_DETAIL = "Rate limiting is temporarily unavailable. Try again shortly."
+_KEY_NAMESPACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+class RateLimitConfigurationError(ValueError):
+    """Invalid rate-limit configuration. Messages name the setting, never its value."""
+
+
+class RateLimitUnavailable(RuntimeError):
+    """The shared limiter could not decide, so the caller must be refused.
+
+    The message is deliberately generic: no host, port, URL, credential or
+    backend exception text is included in the response.
+    """
+
+    def __init__(self, retry_after: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS):
+        self.retry_after = max(1, int(retry_after))
+        super().__init__(UNAVAILABLE_DETAIL)
+
+
+@dataclass(frozen=True)
+class RateLimitConfig:
+    backend: str
+    share_create_limit: int
+    share_read_limit: int
+    share_window_seconds: float
+    compute_client_limit: int
+    compute_global_limit: int
+    compute_window_seconds: float
+    max_clients: int
+    redis_url: str | None = None
+    redis_timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS
+    redis_retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS
+    unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS
+    key_prefix: str = DEFAULT_KEY_PREFIX
+
+
+def _env_positive_int_strict(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RateLimitConfigurationError(f"{name} must be a positive integer") from None
+    if value <= 0:
+        raise RateLimitConfigurationError(f"{name} must be a positive integer")
+    return value
+
+
+def _env_positive_float_strict(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RateLimitConfigurationError(f"{name} must be a positive number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise RateLimitConfigurationError(f"{name} must be a positive number")
+    return value
+
+
+def _validate_redis_url(url: str) -> None:
+    """Check the shape of the URL without ever putting the URL in an error."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("redis", "rediss", "unix"):
+            raise RateLimitConfigurationError(
+                "DATALENS_RATE_LIMIT_REDIS_URL must use redis://, rediss:// or unix://"
+            )
+        if parts.scheme == "unix":
+            if not parts.path:
+                raise RateLimitConfigurationError("DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL")
+        else:
+            if not parts.hostname:
+                raise RateLimitConfigurationError("DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL")
+            parts.port  # raises ValueError for a malformed port
+    except RateLimitConfigurationError:
+        raise
+    except ValueError:
+        raise RateLimitConfigurationError("DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL") from None
+
+
+def load_rate_limit_config() -> RateLimitConfig:
+    """Read and validate rate-limit configuration from the environment.
+
+    Existing share/compute limit variables keep their forgiving fallback
+    behaviour. Selecting Redis is strict: an unknown backend, a missing or
+    malformed URL, an invalid key prefix or a bad Redis timing value raises
+    RateLimitConfigurationError, so the app does not start with a limiter that
+    would silently allow unlimited requests.
+    """
+    raw_backend = os.environ.get("DATALENS_RATE_LIMIT_BACKEND", "").strip().lower()
+    backend = raw_backend or RATE_LIMIT_BACKEND_MEMORY
+    if backend not in (RATE_LIMIT_BACKEND_MEMORY, RATE_LIMIT_BACKEND_REDIS):
+        raise RateLimitConfigurationError(
+            "DATALENS_RATE_LIMIT_BACKEND must be 'memory' or 'redis'"
+        )
+
+    redis_url = None
+    timeout = DEFAULT_REDIS_TIMEOUT_SECONDS
+    retry_after_failure = DEFAULT_REDIS_RETRY_SECONDS
+    unavailable_retry_after = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS
+    key_prefix = DEFAULT_KEY_PREFIX
+    max_clients = _env_positive_int_strict("DATALENS_RATE_LIMIT_MAX_CLIENTS", MAX_TRACKED_CLIENTS)
+
+    if backend == RATE_LIMIT_BACKEND_REDIS:
+        redis_url = os.environ.get("DATALENS_RATE_LIMIT_REDIS_URL", "").strip()
+        if not redis_url:
+            raise RateLimitConfigurationError(
+                "DATALENS_RATE_LIMIT_REDIS_URL is required when "
+                "DATALENS_RATE_LIMIT_BACKEND=redis"
+            )
+        _validate_redis_url(redis_url)
+        key_prefix = os.environ.get("DATALENS_RATE_LIMIT_KEY_PREFIX", "").strip() or DEFAULT_KEY_PREFIX
+        if not _KEY_NAMESPACE_RE.fullmatch(key_prefix):
+            raise RateLimitConfigurationError(
+                "DATALENS_RATE_LIMIT_KEY_PREFIX may contain only letters, digits, '_', '.', ':' and '-'"
+            )
+        timeout = _env_positive_float_strict(
+            "DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS", DEFAULT_REDIS_TIMEOUT_SECONDS
+        )
+        retry_after_failure = _env_positive_float_strict(
+            "DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS", DEFAULT_REDIS_RETRY_SECONDS
+        )
+        unavailable_retry_after = _env_positive_int_strict(
+            "DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS",
+            DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+        )
+
+    return RateLimitConfig(
+        backend=backend,
+        share_create_limit=SHARE_CREATE_LIMIT,
+        share_read_limit=SHARE_READ_LIMIT,
+        share_window_seconds=WINDOW_SECONDS,
+        compute_client_limit=COMPUTE_CLIENT_LIMIT,
+        compute_global_limit=COMPUTE_GLOBAL_LIMIT,
+        compute_window_seconds=COMPUTE_WINDOW_SECONDS,
+        max_clients=max_clients,
+        redis_url=redis_url,
+        redis_timeout_seconds=timeout,
+        redis_retry_seconds=retry_after_failure,
+        unavailable_retry_after_seconds=unavailable_retry_after,
+        key_prefix=key_prefix,
+    )
 
 
 class SlidingWindowLimiter:
@@ -191,6 +362,447 @@ class TieredSlidingWindowLimiter:
             self._global.clear()
 
 
+# Atomic sliding-window scripts for the shared Redis backend. Every key for a
+# limiter shares a hash tag ({namespace}) so a future cluster client could run
+# the script in one slot. The script uses Redis TIME, not a process clock, so
+# API processes with skewed clocks still agree on the window and Retry-After.
+_REDIS_SIMPLE_SCRIPT = """
+local now_parts = redis.call('TIME')
+local now_ms = tonumber(now_parts[1]) * 1000 + math.floor(tonumber(now_parts[2]) / 1000)
+local window_ms = tonumber(ARGV[4])
+local cutoff = now_ms - window_ms
+local limit = tonumber(ARGV[3])
+local max_keys = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
+local count = redis.call('ZCARD', KEYS[1])
+if count >= limit then
+  local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
+  if wait_ms < 1 then wait_ms = 1 end
+  return {0, wait_ms}
+end
+
+if count == 0 then
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff)
+  if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then
+    if redis.call('ZCARD', KEYS[2]) >= max_keys then
+      local oldest = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+      local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
+      if wait_ms < 1 then wait_ms = 1 end
+      return {0, wait_ms}
+    end
+  end
+end
+
+redis.call('ZADD', KEYS[1], now_ms, ARGV[2])
+redis.call('ZADD', KEYS[2], now_ms, ARGV[1])
+local ttl_ms = window_ms + 1000
+redis.call('PEXPIRE', KEYS[1], ttl_ms)
+redis.call('PEXPIRE', KEYS[2], ttl_ms)
+return {1, 0}
+"""
+
+_REDIS_TIERED_SCRIPT = """
+local now_parts = redis.call('TIME')
+local now_ms = tonumber(now_parts[1]) * 1000 + math.floor(tonumber(now_parts[2]) / 1000)
+local client_limit = tonumber(ARGV[4])
+local global_limit = tonumber(ARGV[5])
+local window_ms = tonumber(ARGV[6])
+local max_keys = tonumber(ARGV[7])
+local cutoff = now_ms - window_ms
+
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
+if redis.call('ZCARD', KEYS[1]) >= global_limit then
+  local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
+  if wait_ms < 1 then wait_ms = 1 end
+  return {0, wait_ms}
+end
+
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff)
+local client_count = redis.call('ZCARD', KEYS[2])
+if client_count > 0 then
+  if client_count >= client_limit then
+    local oldest = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+    local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
+    if wait_ms < 1 then wait_ms = 1 end
+    return {0, wait_ms}
+  end
+else
+  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cutoff)
+  if not redis.call('ZSCORE', KEYS[3], ARGV[1]) then
+    if redis.call('ZCARD', KEYS[3]) >= max_keys then
+      local oldest = redis.call('ZRANGE', KEYS[3], 0, 0, 'WITHSCORES')
+      local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
+      if wait_ms < 1 then wait_ms = 1 end
+      return {0, wait_ms}
+    end
+  end
+end
+
+redis.call('ZADD', KEYS[1], now_ms, ARGV[3])
+redis.call('ZADD', KEYS[2], now_ms, ARGV[2])
+redis.call('ZADD', KEYS[3], now_ms, ARGV[1])
+local ttl_ms = window_ms + 1000
+redis.call('PEXPIRE', KEYS[1], ttl_ms)
+redis.call('PEXPIRE', KEYS[2], ttl_ms)
+redis.call('PEXPIRE', KEYS[3], ttl_ms)
+return {1, 0}
+"""
+
+
+class _RedisLimiterBase:
+    """Shared Redis storage and fail-closed behaviour for both limiters.
+
+    A request is allowed only when the Lua script returns success. Any Redis
+    error, timeout, malformed reply or connection failure raises
+    RateLimitUnavailable; the limiters never fall back to local memory and
+    never allow an undecided request. A short per-process circuit breaker
+    avoids paying the timeout on every request while Redis is down, then
+    retries after a cooldown so recovery is automatic.
+    """
+
+    _script = ""
+
+    def __init__(
+        self,
+        redis_url: str,
+        namespace: str,
+        max_keys: int,
+        timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
+        retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS,
+        unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+    ):
+        _validate_redis_url(redis_url)
+        if not _KEY_NAMESPACE_RE.fullmatch(namespace):
+            raise RateLimitConfigurationError(
+                "Rate-limit key namespace may contain only letters, digits, '_', '.', ':' and '-'"
+            )
+        self._redis_url = redis_url
+        self._namespace = namespace
+        self.max_keys = max(1, int(max_keys))
+        self._timeout = max(0.01, float(timeout_seconds))
+        self._retry_seconds = max(0.01, float(retry_seconds))
+        self._unavailable_retry_after = max(1, int(unavailable_retry_after_seconds))
+        self._open_until = 0.0
+        self._state_lock = threading.Lock()
+        self._sync_client = None
+        self._async_client = None
+        self._sync_script = None
+        self._async_script = None
+        self._redis_error_types = ()
+
+    def _ensure_clients(self):
+        if self._sync_client is not None:
+            return self._sync_client, self._async_client, self._sync_script, self._async_script
+        with self._state_lock:
+            if self._sync_client is None:
+                try:
+                    import redis as redis_lib
+                    import redis.asyncio as redis_async
+                except ImportError:
+                    raise RateLimitConfigurationError(
+                        "The redis package is required when DATALENS_RATE_LIMIT_BACKEND=redis"
+                    ) from None
+                try:
+                    sync_client = redis_lib.Redis.from_url(
+                        self._redis_url,
+                        socket_connect_timeout=self._timeout,
+                        socket_timeout=self._timeout,
+                        retry_on_timeout=False,
+                    )
+                    async_client = redis_async.Redis.from_url(
+                        self._redis_url,
+                        socket_connect_timeout=self._timeout,
+                        socket_timeout=self._timeout,
+                        retry_on_timeout=False,
+                    )
+                except ValueError:
+                    raise RateLimitConfigurationError(
+                        "DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL"
+                    ) from None
+                self._sync_client = sync_client
+                self._async_client = async_client
+                self._sync_script = sync_client.register_script(self._script)
+                self._async_script = async_client.register_script(self._script)
+                self._redis_error_types = (
+                    redis_lib.exceptions.RedisError,
+                    OSError,
+                    ValueError,
+                    TypeError,
+                )
+        return self._sync_client, self._async_client, self._sync_script, self._async_script
+
+    def _check_circuit(self) -> None:
+        with self._state_lock:
+            if time.monotonic() < self._open_until:
+                raise RateLimitUnavailable(self._unavailable_retry_after)
+
+    def _record_failure(self) -> None:
+        with self._state_lock:
+            self._open_until = time.monotonic() + self._retry_seconds
+
+    def _record_success(self) -> None:
+        with self._state_lock:
+            self._open_until = 0.0
+
+    @staticmethod
+    def _decode_result(result) -> float:
+        if not isinstance(result, (list, tuple)) or len(result) != 2:
+            raise ValueError("unexpected limiter result")
+        allowed = int(result[0])
+        wait_ms = int(result[1])
+        if allowed not in (0, 1) or wait_ms < 0:
+            raise ValueError("unexpected limiter result")
+        if allowed:
+            return 0.0
+        return max(1, wait_ms) / 1000.0
+
+    def _execute_sync(self, keys, args) -> float:
+        self._check_circuit()
+        sync_client, _, sync_script, _ = self._ensure_clients()
+        try:
+            raw = sync_script(keys=keys, args=args, client=sync_client)
+            wait = self._decode_result(raw)
+        except self._redis_error_types:
+            self._record_failure()
+            raise RateLimitUnavailable(self._unavailable_retry_after) from None
+        self._record_success()
+        return wait
+
+    async def _execute_async(self, keys, args) -> float:
+        self._check_circuit()
+        _, async_client, _, async_script = self._ensure_clients()
+        try:
+            raw = await async_script(keys=keys, args=args, client=async_client)
+            wait = self._decode_result(raw)
+        except self._redis_error_types:
+            self._record_failure()
+            raise RateLimitUnavailable(self._unavailable_retry_after) from None
+        self._record_success()
+        return wait
+
+    def _key(self, digest: str) -> str:
+        return f"{{{self._namespace}}}:client:{digest}"
+
+    def _index_key(self) -> str:
+        return f"{{{self._namespace}}}:clients"
+
+    def _global_key(self) -> str:
+        return f"{{{self._namespace}}}:global"
+
+    def reset(self) -> None:
+        """Delete only this limiter namespace (never FLUSHDB; Redis may be shared)."""
+        with self._state_lock:
+            self._open_until = 0.0
+        sync_client = self._ensure_clients()[0]
+        pattern = f"{{{self._namespace}:*"
+        batch = []
+        try:
+            for key in sync_client.scan_iter(match=pattern, count=500):
+                batch.append(key)
+                if len(batch) >= 500:
+                    sync_client.delete(*batch)
+                    batch = []
+            if batch:
+                sync_client.delete(*batch)
+        except self._redis_error_types:
+            self._record_failure()
+            raise RateLimitUnavailable(self._unavailable_retry_after) from None
+
+    def close(self) -> None:
+        with self._state_lock:
+            sync_client = self._sync_client
+            self._sync_client = None
+            self._sync_script = None
+        if sync_client is not None:
+            try:
+                sync_client.close()
+            except Exception:
+                pass
+
+    async def aclose(self) -> None:
+        with self._state_lock:
+            sync_client = self._sync_client
+            async_client = self._async_client
+            self._sync_client = None
+            self._async_client = None
+            self._sync_script = None
+            self._async_script = None
+        if async_client is not None:
+            try:
+                await async_client.aclose()
+            except Exception:
+                pass
+        if sync_client is not None:
+            try:
+                sync_client.close()
+            except Exception:
+                pass
+
+
+class RedisSlidingWindowLimiter(_RedisLimiterBase):
+    """Shared per-client sliding window for the two share endpoints."""
+
+    _script = _REDIS_SIMPLE_SCRIPT
+
+    def __init__(
+        self,
+        limit: int,
+        window_seconds: float,
+        redis_url: str,
+        *,
+        namespace: str = DEFAULT_KEY_PREFIX,
+        max_keys: int = MAX_TRACKED_CLIENTS,
+        timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
+        retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS,
+        unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+    ):
+        super().__init__(
+            redis_url,
+            namespace,
+            max_keys,
+            timeout_seconds=timeout_seconds,
+            retry_seconds=retry_seconds,
+            unavailable_retry_after_seconds=unavailable_retry_after_seconds,
+        )
+        self.limit = max(1, int(limit))
+        self.window = max(0.1, float(window_seconds))
+        self._window_ms = max(100, int(round(self.window * 1000)))
+
+    def _args(self, digest: str, member: str):
+        return [digest, member, self.limit, self._window_ms, self.max_keys]
+
+    def check(self, key: str) -> float:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return self._execute_sync(
+            [self._key(digest), self._index_key()],
+            self._args(digest, uuid.uuid4().hex),
+        )
+
+    async def acheck(self, key: str) -> float:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return await self._execute_async(
+            [self._key(digest), self._index_key()],
+            self._args(digest, uuid.uuid4().hex),
+        )
+
+
+class RedisTieredSlidingWindowLimiter(_RedisLimiterBase):
+    """Shared per-client plus global sliding window for compute endpoints."""
+
+    _script = _REDIS_TIERED_SCRIPT
+
+    def __init__(
+        self,
+        client_limit: int,
+        global_limit: int,
+        window_seconds: float,
+        redis_url: str,
+        *,
+        namespace: str = DEFAULT_KEY_PREFIX,
+        max_keys: int = MAX_TRACKED_CLIENTS,
+        timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
+        retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS,
+        unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+    ):
+        super().__init__(
+            redis_url,
+            namespace,
+            max_keys,
+            timeout_seconds=timeout_seconds,
+            retry_seconds=retry_seconds,
+            unavailable_retry_after_seconds=unavailable_retry_after_seconds,
+        )
+        self.client_limit = max(1, int(client_limit))
+        self.global_limit = max(1, int(global_limit))
+        self.window = max(0.1, float(window_seconds))
+        self._window_ms = max(100, int(round(self.window * 1000)))
+
+    def _args(self, digest: str, nonce: str):
+        return [
+            digest,
+            nonce,
+            f"{digest}:{nonce}",
+            self.client_limit,
+            self.global_limit,
+            self._window_ms,
+            self.max_keys,
+        ]
+
+    def check(self, key: str) -> float:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return self._execute_sync(
+            [self._global_key(), self._key(digest), self._index_key()],
+            self._args(digest, uuid.uuid4().hex),
+        )
+
+    async def acheck(self, key: str) -> float:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return await self._execute_async(
+            [self._global_key(), self._key(digest), self._index_key()],
+            self._args(digest, uuid.uuid4().hex),
+        )
+
+
+def build_limiters(config: RateLimitConfig | None = None):
+    """Build the three process-wide limiters from validated configuration.
+
+    Returns (share_create, share_read, compute). In-memory is the default;
+    Redis is selected only by an explicit, validated configuration.
+    """
+    config = config or load_rate_limit_config()
+    if config.backend == RATE_LIMIT_BACKEND_MEMORY:
+        return (
+            SlidingWindowLimiter(
+                config.share_create_limit, config.share_window_seconds, max_keys=config.max_clients
+            ),
+            SlidingWindowLimiter(
+                config.share_read_limit, config.share_window_seconds, max_keys=config.max_clients
+            ),
+            TieredSlidingWindowLimiter(
+                config.compute_client_limit,
+                config.compute_global_limit,
+                config.compute_window_seconds,
+                max_keys=config.max_clients,
+            ),
+        )
+    if config.backend != RATE_LIMIT_BACKEND_REDIS or not config.redis_url:
+        raise RateLimitConfigurationError(
+            "DATALENS_RATE_LIMIT_BACKEND must be 'memory' or 'redis' with a Redis URL"
+        )
+    common = dict(
+        redis_url=config.redis_url,
+        max_keys=config.max_clients,
+        timeout_seconds=config.redis_timeout_seconds,
+        retry_seconds=config.redis_retry_seconds,
+        unavailable_retry_after_seconds=config.unavailable_retry_after_seconds,
+    )
+    prefix = config.key_prefix
+    return (
+        RedisSlidingWindowLimiter(
+            config.share_create_limit,
+            config.share_window_seconds,
+            namespace=f"{prefix}:share-create",
+            **common,
+        ),
+        RedisSlidingWindowLimiter(
+            config.share_read_limit,
+            config.share_window_seconds,
+            namespace=f"{prefix}:share-read",
+            **common,
+        ),
+        RedisTieredSlidingWindowLimiter(
+            config.compute_client_limit,
+            config.compute_global_limit,
+            config.compute_window_seconds,
+            namespace=f"{prefix}:compute",
+            **common,
+        ),
+    )
+
+
 def client_key(request) -> str:
     """Who the budget is counted against.
 
@@ -251,6 +863,31 @@ async def send_rate_limit_response(send, wait: float) -> None:
         ],
     })
     await send({"type": "http.response.body", "body": body})
+
+
+async def send_rate_limit_unavailable_response(send, retry_after: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS) -> None:
+    """Fail closed with a generic 503 when the shared backend cannot decide."""
+    seconds = max(1, int(retry_after))
+    body = json.dumps({"detail": UNAVAILABLE_DETAIL}).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": 503,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            (b"retry-after", str(seconds).encode()),
+            (b"cache-control", b"no-store"),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+async def check_limiter(limiter, key: str) -> float:
+    """Await a backend's async check when it has one, else use the sync check."""
+    acheck = getattr(limiter, "acheck", None)
+    if acheck is not None:
+        return await acheck(key)
+    return limiter.check(key)
 
 
 # The one route whose body is expensive enough to limit before it is read.
@@ -343,7 +980,11 @@ class ShareCreateRateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        wait = self._limiter_provider().check(client_key_from_scope(scope))
+        try:
+            wait = await check_limiter(self._limiter_provider(), client_key_from_scope(scope))
+        except RateLimitUnavailable as exc:
+            await send_rate_limit_unavailable_response(send, exc.retry_after)
+            return
         if wait:
             # Deliberately no receive(): the body is not read, not drained and
             # not validated for a request that is already refused.
@@ -384,7 +1025,11 @@ class ComputeRateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        wait = self._limiter_provider().check(client_key_from_scope(scope))
+        try:
+            wait = await check_limiter(self._limiter_provider(), client_key_from_scope(scope))
+        except RateLimitUnavailable as exc:
+            await send_rate_limit_unavailable_response(send, exc.retry_after)
+            return
         if wait:
             await send_rate_limit_response(send, wait)
             return
