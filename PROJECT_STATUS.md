@@ -518,3 +518,62 @@ deployment settings were not changed.
   Redis endpoint; no Sentinel/cluster or persistence guarantee in this change.
   Redis restart/data loss resets windows. Enabling Redis in production needs an
   approved Redis service and deployment setting change, which was not made.
+
+## Phase 3 — Rate-limit observability and operational monitoring (2026-12-26)
+
+Branch `feat/rate-limit-observability` stacked on `feat/distributed-rate-limiting`
+(head `12f1e84`, which contains the latest `develop` `1df81fa`). The new PR
+targets `develop` and is not merged. No Render configuration, production Redis,
+secrets, databases, Celery, retention policy or rate-limit threshold was changed.
+
+- **Existing observability found.** The project uses standard-library logging
+  (`app.main`, `app.jobs`, `app.tasks`, `app.client_session`) and had no metrics
+  library, metrics endpoint, readiness endpoint or rate-limit operational logs.
+  `GET /api/health` was liveness only and returned `status` and `max_file_mb`.
+  PR #16 had a per-process circuit breaker and fail-closed `503` path but no
+  visibility into transitions, Redis latency, failure categories or client-index
+  exhaustion.
+- **Metrics.** `app/rate_limit.py` adds a thread-safe, in-process
+  `RateLimitMetrics` registry with fixed label vocabularies. Metrics:
+  `rate_limit_requests_total` (`backend`, `limiter`, `outcome`
+  `allowed|rejected_429|rejected_503`), `rate_limit_redis_command_latency_seconds`
+  (`backend`, `limiter`), `rate_limit_redis_failures_total` (`category`,
+  `operation`), `rate_limit_redis_initialization_failures_total` (`category`),
+  `rate_limit_circuit_breaker_transitions_total` (`transition`
+  `open|retry|recovery`) and `rate_limit_client_index_exhausted_total`.
+  Memory and Redis backends share the request counter and are separated by
+  `backend`; Redis-only metrics have no memory series. `GET /api/health/metrics`
+  returns a safe JSON snapshot. No Prometheus client or other monitoring
+  dependency was added.
+- **Logging.** Structured logs use logger `app.rate_limit` and fixed fields:
+  `event`, `backend`, `limiter`, safe `error_category`/`reason`/`operation`/
+  `transition`. Events cover request rejections (`429`), unavailable responses
+  (`503`), Redis failures, initialization failures, client-index exhaustion and
+  circuit transitions. Successful requests are not logged. Exception messages,
+  client keys, IP addresses, headers, paths, Redis URLs and credentials are
+  never logged. Client-facing `429`/`503` responses are unchanged.
+- **Health and readiness.** `GET /api/health` stays a pure liveness check and
+  never touches Redis. `GET /api/health/ready` reports the configured limiter
+  backend, Redis reachability via a read-only `PING`, circuit state, safe error
+  category and whether the limiter is operational; it returns `200` for memory
+  and for healthy Redis, and `503` when Redis is unreachable or the circuit is
+  open. A half-open cooldown that is retry-ready reports operational when the
+  ping succeeds. The probe does not run limiter scripts, consume budgets, create
+  keys or change circuit state. `GET /api/health/metrics` is also read-only and
+  budget-free. None of these health routes expose URLs, hostnames, ports,
+  credentials or detailed exceptions.
+- **Tests.** New `tests/test_rate_limit_observability.py`: 12 tests covering
+  memory and real-Redis metrics for allowed/429/503, Redis latency histogram,
+  connection/timeout/script failure categories, circuit open/retry/recovery
+  transitions, recovery after a real `CLIENT PAUSE` outage, initialization
+  failure with retry, client-index exhaustion, bounded label cardinality with
+  many clients/paths/headers, no sensitive data in logs/metrics/diagnostics, and
+  health/readiness behavior during Redis outages. Local Redis 7.2.5 on loopback.
+  Focused observability plus existing distributed/share/compute rate-limit
+  suites: **97 passed**. Full backend suite with real Redis: **882 passed**,
+  29 existing warnings (PostgreSQL-only modules excluded and not rerun).
+- **Limitations.** Metrics and logs are per API process and reset on restart; no
+  Prometheus scraping or cross-worker aggregation exists. `/api/health/ready`
+  adds a read-only Redis `PING` bounded by the Redis timeout when a Redis backend
+  is configured. Production Render keeps the memory backend because Redis is not
+  approved for production; no production configuration was changed.

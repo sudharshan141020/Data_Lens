@@ -51,6 +51,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -60,6 +61,9 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+
+
+logger = logging.getLogger(__name__)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -99,6 +103,212 @@ DEFAULT_KEY_PREFIX = "datalens:ratelimit"
 UNAVAILABLE_DETAIL = "Rate limiting is temporarily unavailable. Try again shortly."
 _KEY_NAMESPACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
+# Operational metrics are low-cardinality and in-process. Labels only ever use
+# these fixed vocabularies; client keys, paths, exception messages and Redis
+# URLs are never accepted as label values.
+LIMITER_ROLE_SHARE_CREATE = "share_create"
+LIMITER_ROLE_SHARE_READ = "share_read"
+LIMITER_ROLE_COMPUTE = "compute"
+LIMITER_ROLE_OTHER = "other"
+_LIMITER_ROLES = frozenset({
+    LIMITER_ROLE_SHARE_CREATE,
+    LIMITER_ROLE_SHARE_READ,
+    LIMITER_ROLE_COMPUTE,
+    LIMITER_ROLE_OTHER,
+})
+_BACKENDS = frozenset({"memory", "redis", "other"})
+_REDIS_FAILURE_CATEGORIES = frozenset({"connection", "timeout", "script", "protocol", "redis_error"})
+_INIT_FAILURE_CATEGORIES = frozenset({
+    "dependency_missing",
+    "configuration",
+    "client_initialization",
+    "script_registration",
+    "initialization",
+})
+_CIRCUIT_TRANSITIONS = frozenset({"open", "retry", "recovery"})
+_ERROR_CATEGORIES = _REDIS_FAILURE_CATEGORIES | _INIT_FAILURE_CATEGORIES | frozenset({
+    "circuit_open",
+    "circuit_half_open",
+    "unavailable",
+    "other",
+})
+_LATENCY_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+
+
+def _normalize_choice(value, allowed, default: str = "other") -> str:
+    text = str(value).strip().lower() if value is not None else ""
+    return text if text in allowed else default
+
+
+def _safe_token(value) -> str:
+    return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(value))[:64]
+
+
+def _log_event(level: int, event: str, **fields) -> None:
+    """Emit one structured, secret-free operational log line.
+
+    Only fixed-vocabulary fields are passed here. Exception text, client keys,
+    request paths, headers and Redis URLs never reach this helper.
+    """
+    parts = [f"rate_limit event={_safe_token(event)}"]
+    for key in sorted(fields):
+        value = fields[key]
+        if value is None:
+            continue
+        parts.append(f"{_safe_token(key)}={_safe_token(value)}")
+    logger.log(level, " ".join(parts))
+
+
+_METRIC_LABEL_VALUES = {
+    "backend": _BACKENDS,
+    "limiter": _LIMITER_ROLES,
+    "outcome": frozenset({"allowed", "rejected_429", "rejected_503", "other"}),
+    "category": _ERROR_CATEGORIES,
+    "operation": frozenset({"script", "reset", "other"}),
+    "transition": _CIRCUIT_TRANSITIONS | frozenset({"other"}),
+}
+
+
+def _metric_labels(labels: dict) -> tuple:
+    """Normalize every label to a fixed vocabulary; unknown keys are dropped."""
+    normalized = []
+    for key in sorted(labels):
+        allowed = _METRIC_LABEL_VALUES.get(key)
+        if allowed is None:
+            continue
+        normalized.append((key, _normalize_choice(labels[key], allowed, "other")))
+    return tuple(normalized)
+
+
+class RateLimitMetrics:
+    """Thread-safe in-process counters and latency histogram for the limiters."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counters: dict[tuple, int] = {}
+        self._histograms: dict[tuple, dict] = {}
+
+    def inc(self, name: str, **labels) -> None:
+        key = (name, _metric_labels(labels))
+        with self._lock:
+            self._counters[key] = self._counters.get(key, 0) + 1
+
+    def observe(self, name: str, value: float, **labels) -> None:
+        key = (name, _metric_labels(labels))
+        seconds = max(0.0, float(value))
+        with self._lock:
+            record = self._histograms.get(key)
+            if record is None:
+                record = {"buckets": [0] * len(_LATENCY_BUCKETS), "sum": 0.0, "count": 0}
+                self._histograms[key] = record
+            record["sum"] += seconds
+            record["count"] += 1
+            for index, bound in enumerate(_LATENCY_BUCKETS):
+                if seconds <= bound:
+                    record["buckets"][index] += 1
+
+    def reset(self) -> None:
+        with self._lock:
+            self._counters.clear()
+            self._histograms.clear()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            counters = [
+                {"name": name, "labels": dict(labels), "value": value}
+                for (name, labels), value in sorted(self._counters.items())
+            ]
+            histograms = []
+            for (name, labels), record in sorted(self._histograms.items()):
+                histograms.append({
+                    "name": name,
+                    "labels": dict(labels),
+                    "count": record["count"],
+                    "sum": record["sum"],
+                    "buckets": [
+                        {"le": bound, "count": record["buckets"][index]}
+                        for index, bound in enumerate(_LATENCY_BUCKETS)
+                    ],
+                })
+        return {"counters": counters, "histograms": histograms}
+
+
+METRICS = RateLimitMetrics()
+
+
+def reset_metrics() -> None:
+    """Clear in-process rate-limit metrics (tests and operational resets)."""
+    METRICS.reset()
+
+
+def metrics_snapshot() -> dict:
+    return METRICS.snapshot()
+
+
+def limiter_backend(limiter) -> str:
+    return _normalize_choice(getattr(limiter, "backend", "other"), _BACKENDS, "other")
+
+
+def _record_limiter_decision(backend: str, limiter_role: str, allowed: bool, reason: str | None = None) -> None:
+    backend_name = _normalize_choice(backend, _BACKENDS, "other")
+    role = _normalize_choice(limiter_role, _LIMITER_ROLES, LIMITER_ROLE_OTHER)
+    if allowed:
+        METRICS.inc(
+            "rate_limit_requests_total",
+            backend=backend_name,
+            limiter=role,
+            outcome="allowed",
+        )
+        return
+    METRICS.inc(
+        "rate_limit_requests_total",
+        backend=backend_name,
+        limiter=role,
+        outcome="rejected_429",
+    )
+    reason_name = "client_index_exhausted" if reason == "client_index_exhausted" else "budget_exceeded"
+    if reason_name == "client_index_exhausted":
+        METRICS.inc(
+            "rate_limit_client_index_exhausted_total",
+            backend=backend_name,
+            limiter=role,
+        )
+        _log_event(
+            logging.WARNING,
+            "client_index_exhausted",
+            backend=backend_name,
+            limiter=role,
+        )
+    _log_event(
+        logging.WARNING,
+        "request_rejected",
+        backend=backend_name,
+        limiter=role,
+        outcome="rejected_429",
+        reason=reason_name,
+    )
+
+
+def record_http_unavailable(limiter, limiter_role: str, error_category: str) -> None:
+    """Count and log one HTTP 503 caused by the limiter failing closed."""
+    backend_name = limiter_backend(limiter)
+    role = _normalize_choice(limiter_role, _LIMITER_ROLES, LIMITER_ROLE_OTHER)
+    category = _normalize_choice(error_category, _ERROR_CATEGORIES, "other")
+    METRICS.inc(
+        "rate_limit_requests_total",
+        backend=backend_name,
+        limiter=role,
+        outcome="rejected_503",
+    )
+    _log_event(
+        logging.WARNING,
+        "request_unavailable",
+        backend=backend_name,
+        limiter=role,
+        outcome="rejected_503",
+        error_category=category,
+    )
+
 
 class RateLimitConfigurationError(ValueError):
     """Invalid rate-limit configuration. Messages name the setting, never its value."""
@@ -111,8 +321,13 @@ class RateLimitUnavailable(RuntimeError):
     backend exception text is included in the response.
     """
 
-    def __init__(self, retry_after: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS):
+    def __init__(
+        self,
+        retry_after: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+        error_category: str = "unavailable",
+    ):
         self.retry_after = max(1, int(retry_after))
+        self.error_category = _normalize_choice(error_category, _ERROR_CATEGORIES, "other")
         super().__init__(UNAVAILABLE_DETAIL)
 
 
@@ -252,11 +467,22 @@ class SlidingWindowLimiter:
     nothing when it is not (a refused request must not extend the wait).
     """
 
-    def __init__(self, limit: int, window_seconds: float, max_keys: int = MAX_TRACKED_CLIENTS, clock=time.monotonic):
+    backend = "memory"
+
+    def __init__(
+        self,
+        limit: int,
+        window_seconds: float,
+        max_keys: int = MAX_TRACKED_CLIENTS,
+        clock=time.monotonic,
+        *,
+        role: str | None = None,
+    ):
         self.limit = max(1, int(limit))
         self.window = max(1.0, float(window_seconds))
         self.max_keys = max(1, int(max_keys))
         self._clock = clock
+        self.role = _normalize_choice(role, _LIMITER_ROLES, LIMITER_ROLE_OTHER)
         self._hits: dict[str, deque] = {}
         self._lock = threading.Lock()
 
@@ -286,9 +512,14 @@ class SlidingWindowLimiter:
                 hits = self._hits[key] = deque()
             self._prune(hits, now)
             if len(hits) >= self.limit:
-                return max(0.0, self.window - (now - hits[0]))
-            hits.append(now)
-            return 0.0
+                wait = max(0.0, self.window - (now - hits[0]))
+                allowed = False
+            else:
+                hits.append(now)
+                wait = 0.0
+                allowed = True
+        _record_limiter_decision("memory", self.role, allowed, None if allowed else "budget_exceeded")
+        return wait
 
     def reset(self) -> None:
         with self._lock:
@@ -304,6 +535,8 @@ class TieredSlidingWindowLimiter:
     client table is bounded by ``max_keys`` the same way the share limiter is.
     """
 
+    backend = "memory"
+
     def __init__(
         self,
         client_limit: int,
@@ -311,12 +544,15 @@ class TieredSlidingWindowLimiter:
         window_seconds: float,
         max_keys: int = MAX_TRACKED_CLIENTS,
         clock=time.monotonic,
+        *,
+        role: str | None = None,
     ):
         self.client_limit = max(1, int(client_limit))
         self.global_limit = max(1, int(global_limit))
         self.window = max(1.0, float(window_seconds))
         self.max_keys = max(1, int(max_keys))
         self._clock = clock
+        self.role = _normalize_choice(role, _LIMITER_ROLES, LIMITER_ROLE_OTHER)
         self._clients: dict[str, deque] = {}
         self._global: deque = deque()
         self._lock = threading.Lock()
@@ -342,20 +578,29 @@ class TieredSlidingWindowLimiter:
             stale_before = now - self.window
             self._prune(self._global, stale_before)
             if len(self._global) >= self.global_limit:
-                return max(0.0, self.window - (now - self._global[0]))
-
-            hits = self._clients.get(key)
-            if hits is not None:
-                self._prune(hits, stale_before)
-                if len(hits) >= self.client_limit:
-                    return max(0.0, self.window - (now - hits[0]))
-
-            if hits is None:
-                self._make_room(now)
-                hits = self._clients[key] = deque()
-            hits.append(now)
-            self._global.append(now)
-            return 0.0
+                wait = max(0.0, self.window - (now - self._global[0]))
+                allowed = False
+            else:
+                hits = self._clients.get(key)
+                if hits is not None:
+                    self._prune(hits, stale_before)
+                    if len(hits) >= self.client_limit:
+                        wait = max(0.0, self.window - (now - hits[0]))
+                        allowed = False
+                    else:
+                        hits.append(now)
+                        self._global.append(now)
+                        wait = 0.0
+                        allowed = True
+                else:
+                    self._make_room(now)
+                    hits = self._clients[key] = deque()
+                    hits.append(now)
+                    self._global.append(now)
+                    wait = 0.0
+                    allowed = True
+        _record_limiter_decision("memory", self.role, allowed, None if allowed else "budget_exceeded")
+        return wait
 
     def reset(self) -> None:
         with self._lock:
@@ -381,7 +626,7 @@ if count >= limit then
   local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
   local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
   if wait_ms < 1 then wait_ms = 1 end
-  return {0, wait_ms}
+  return {0, wait_ms, 1}
 end
 
 if count == 0 then
@@ -391,7 +636,7 @@ if count == 0 then
       local oldest = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
       local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
       if wait_ms < 1 then wait_ms = 1 end
-      return {0, wait_ms}
+      return {0, wait_ms, 2}
     end
   end
 end
@@ -401,7 +646,7 @@ redis.call('ZADD', KEYS[2], now_ms, ARGV[1])
 local ttl_ms = window_ms + 1000
 redis.call('PEXPIRE', KEYS[1], ttl_ms)
 redis.call('PEXPIRE', KEYS[2], ttl_ms)
-return {1, 0}
+return {1, 0, 0}
 """
 
 _REDIS_TIERED_SCRIPT = """
@@ -418,7 +663,7 @@ if redis.call('ZCARD', KEYS[1]) >= global_limit then
   local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
   local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
   if wait_ms < 1 then wait_ms = 1 end
-  return {0, wait_ms}
+  return {0, wait_ms, 1}
 end
 
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff)
@@ -428,7 +673,7 @@ if client_count > 0 then
     local oldest = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
     local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
     if wait_ms < 1 then wait_ms = 1 end
-    return {0, wait_ms}
+    return {0, wait_ms, 1}
   end
 else
   redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cutoff)
@@ -437,7 +682,7 @@ else
       local oldest = redis.call('ZRANGE', KEYS[3], 0, 0, 'WITHSCORES')
       local wait_ms = tonumber(oldest[2]) + window_ms - now_ms
       if wait_ms < 1 then wait_ms = 1 end
-      return {0, wait_ms}
+      return {0, wait_ms, 2}
     end
   end
 end
@@ -449,7 +694,7 @@ local ttl_ms = window_ms + 1000
 redis.call('PEXPIRE', KEYS[1], ttl_ms)
 redis.call('PEXPIRE', KEYS[2], ttl_ms)
 redis.call('PEXPIRE', KEYS[3], ttl_ms)
-return {1, 0}
+return {1, 0, 0}
 """
 
 
@@ -462,6 +707,34 @@ class _RedisClientState:
     sync_script: object
     async_script: object
     error_types: tuple
+    timeout_types: tuple
+    connection_types: tuple
+    script_types: tuple
+
+
+def _classify_redis_error(exc: BaseException, state: _RedisClientState | None = None) -> str:
+    """Map an exception to a fixed safe category without reading its message."""
+    if state is not None:
+        if state.timeout_types and isinstance(exc, state.timeout_types):
+            return "timeout"
+        if state.connection_types and isinstance(exc, state.connection_types):
+            return "connection"
+        if state.script_types and isinstance(exc, state.script_types):
+            return "script"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, (ConnectionError, OSError)):
+        return "connection"
+    if isinstance(exc, (ValueError, TypeError)):
+        return "protocol"
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return "timeout"
+    if "connection" in name:
+        return "connection"
+    if "script" in name or "response" in name:
+        return "script"
+    return "redis_error"
 
 
 class _RedisLimiterBase:
@@ -476,6 +749,7 @@ class _RedisLimiterBase:
     """
 
     _script = ""
+    backend = "redis"
 
     def __init__(
         self,
@@ -485,6 +759,7 @@ class _RedisLimiterBase:
         timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
         retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS,
         unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+        role: str | None = None,
     ):
         _validate_redis_url(redis_url)
         if not _KEY_NAMESPACE_RE.fullmatch(namespace):
@@ -497,9 +772,28 @@ class _RedisLimiterBase:
         self._timeout = max(0.01, float(timeout_seconds))
         self._retry_seconds = max(0.01, float(retry_seconds))
         self._unavailable_retry_after = max(1, int(unavailable_retry_after_seconds))
+        self._role = _normalize_choice(role, _LIMITER_ROLES, LIMITER_ROLE_OTHER)
         self._open_until = 0.0
+        self._circuit_state = "closed"
         self._state_lock = threading.Lock()
         self._clients_state: _RedisClientState | None = None
+
+    @property
+    def role(self) -> str:
+        return self._role
+
+    @property
+    def circuit_state(self) -> str:
+        """Current circuit state: closed, half_open or open."""
+        with self._state_lock:
+            return self._circuit_state
+
+    def circuit_status(self) -> str:
+        """Circuit state for diagnostics, treating an elapsed cooldown as retry-ready."""
+        with self._state_lock:
+            if self._circuit_state == "open" and time.monotonic() >= self._open_until:
+                return "half_open"
+            return self._circuit_state
 
     @property
     def _sync_client(self):
@@ -558,7 +852,9 @@ class _RedisLimiterBase:
         """Build every Redis object privately. Nothing is published on failure."""
         sync_client = None
         async_client = None
+        failure_category = "initialization"
         try:
+            failure_category = "dependency_missing"
             try:
                 import redis as redis_lib
                 import redis.asyncio as redis_async
@@ -566,6 +862,7 @@ class _RedisLimiterBase:
                 raise RateLimitConfigurationError(
                     "The redis package is required when DATALENS_RATE_LIMIT_BACKEND=redis"
                 ) from None
+            failure_category = "client_initialization"
             try:
                 sync_client = redis_lib.Redis.from_url(
                     self._redis_url,
@@ -580,15 +877,37 @@ class _RedisLimiterBase:
                     retry_on_timeout=False,
                 )
             except ValueError:
+                failure_category = "configuration"
                 raise RateLimitConfigurationError(
                     "DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL"
                 ) from None
             if sync_client is None or async_client is None:
                 raise RateLimitConfigurationError("Redis client initialization failed")
+            failure_category = "script_registration"
             sync_script = sync_client.register_script(self._script)
             async_script = async_client.register_script(self._script)
             if not callable(sync_script) or not callable(async_script):
                 raise RateLimitConfigurationError("Redis Lua script registration failed")
+            exceptions_module = getattr(redis_lib, "exceptions", None)
+            timeout_classes = tuple(
+                cls for cls in (getattr(exceptions_module, "TimeoutError", None), TimeoutError)
+                if isinstance(cls, type)
+            )
+            connection_classes = tuple(
+                cls for cls in (
+                    getattr(exceptions_module, "ConnectionError", None),
+                    ConnectionError,
+                    OSError,
+                )
+                if isinstance(cls, type)
+            )
+            script_classes = tuple(
+                cls for cls in (
+                    getattr(exceptions_module, "NoScriptError", None),
+                    getattr(exceptions_module, "ResponseError", None),
+                )
+                if isinstance(cls, type)
+            )
             return _RedisClientState(
                 sync_client=sync_client,
                 async_client=async_client,
@@ -600,9 +919,27 @@ class _RedisLimiterBase:
                     ValueError,
                     TypeError,
                 ),
+                timeout_types=timeout_classes,
+                connection_types=connection_classes,
+                script_types=script_classes,
             )
-        except BaseException:
+        except BaseException as exc:
             self._discard_clients(sync_client, async_client)
+            if isinstance(exc, Exception):
+                category = _normalize_choice(failure_category, _INIT_FAILURE_CATEGORIES, "initialization")
+                METRICS.inc(
+                    "rate_limit_redis_initialization_failures_total",
+                    backend="redis",
+                    limiter=self._role,
+                    category=category,
+                )
+                _log_event(
+                    logging.ERROR,
+                    "redis_initialization_failed",
+                    backend="redis",
+                    limiter=self._role,
+                    error_category=category,
+                )
             raise
 
     def _ensure_clients(self) -> _RedisClientState:
@@ -618,53 +955,146 @@ class _RedisLimiterBase:
                 self._clients_state = state
             return state
 
+    def _record_circuit_transition(self, transition: str) -> None:
+        name = _normalize_choice(transition, _CIRCUIT_TRANSITIONS, "open")
+        METRICS.inc(
+            "rate_limit_circuit_breaker_transitions_total",
+            backend="redis",
+            limiter=self._role,
+            transition=name,
+        )
+        level = logging.WARNING if name == "open" else logging.INFO
+        _log_event(
+            level,
+            "circuit_breaker_transition",
+            backend="redis",
+            limiter=self._role,
+            transition=name,
+        )
+
     def _check_circuit(self) -> None:
+        transition = None
         with self._state_lock:
-            if time.monotonic() < self._open_until:
-                raise RateLimitUnavailable(self._unavailable_retry_after)
+            if self._circuit_state == "open":
+                if time.monotonic() < self._open_until:
+                    raise RateLimitUnavailable(
+                        self._unavailable_retry_after,
+                        error_category="circuit_open",
+                    )
+                self._circuit_state = "half_open"
+                transition = "retry"
+        if transition is not None:
+            self._record_circuit_transition(transition)
 
     def _record_failure(self) -> None:
+        transition = False
         with self._state_lock:
+            previous = self._circuit_state
+            self._circuit_state = "open"
             self._open_until = time.monotonic() + self._retry_seconds
+            transition = previous != "open"
+        if transition:
+            self._record_circuit_transition("open")
 
     def _record_success(self) -> None:
+        transition = False
         with self._state_lock:
+            previous = self._circuit_state
+            self._circuit_state = "closed"
             self._open_until = 0.0
+            transition = previous != "closed"
+        if transition:
+            self._record_circuit_transition("recovery")
+
+    def _record_command_latency(self, started: float) -> None:
+        METRICS.observe(
+            "rate_limit_redis_command_latency_seconds",
+            time.perf_counter() - started,
+            backend="redis",
+            limiter=self._role,
+        )
+
+    def _record_redis_failure(self, category: str, operation: str = "script") -> None:
+        name = _normalize_choice(category, _REDIS_FAILURE_CATEGORIES, "redis_error")
+        op = _normalize_choice(operation, frozenset({"script", "reset"}), "script")
+        METRICS.inc(
+            "rate_limit_redis_failures_total",
+            backend="redis",
+            limiter=self._role,
+            category=name,
+            operation=op,
+        )
+        _log_event(
+            logging.WARNING,
+            "redis_failure",
+            backend="redis",
+            limiter=self._role,
+            error_category=name,
+            operation=op,
+        )
+
+    def _record_decision(self, wait: float, reason: int) -> None:
+        allowed = wait == 0.0
+        reason_name = None
+        if not allowed:
+            reason_name = "client_index_exhausted" if reason == 2 else "budget_exceeded"
+        _record_limiter_decision("redis", self._role, allowed, reason_name)
 
     @staticmethod
-    def _decode_result(result) -> float:
-        if not isinstance(result, (list, tuple)) or len(result) != 2:
+    def _decode_result(result) -> tuple[float, int]:
+        if not isinstance(result, (list, tuple)) or len(result) not in (2, 3):
             raise ValueError("unexpected limiter result")
         allowed = int(result[0])
         wait_ms = int(result[1])
-        if allowed not in (0, 1) or wait_ms < 0:
+        reason = int(result[2]) if len(result) == 3 else (0 if allowed == 1 else 1)
+        if allowed not in (0, 1) or wait_ms < 0 or reason not in (0, 1, 2):
             raise ValueError("unexpected limiter result")
         if allowed:
-            return 0.0
-        return max(1, wait_ms) / 1000.0
+            if reason != 0:
+                raise ValueError("unexpected limiter result")
+            return 0.0, 0
+        return max(1, wait_ms) / 1000.0, (reason or 1)
 
     def _execute_sync(self, keys, args) -> float:
         self._check_circuit()
         state = self._ensure_clients()
+        started = time.perf_counter()
         try:
             raw = state.sync_script(keys=keys, args=args, client=state.sync_client)
-            wait = self._decode_result(raw)
-        except state.error_types:
+            wait, reason = self._decode_result(raw)
+        except state.error_types as exc:
+            self._record_command_latency(started)
+            category = _classify_redis_error(exc, state)
+            self._record_redis_failure(category, "script")
             self._record_failure()
-            raise RateLimitUnavailable(self._unavailable_retry_after) from None
+            raise RateLimitUnavailable(
+                self._unavailable_retry_after,
+                error_category=category,
+            ) from None
+        self._record_command_latency(started)
         self._record_success()
+        self._record_decision(wait, reason)
         return wait
 
     async def _execute_async(self, keys, args) -> float:
         self._check_circuit()
         state = self._ensure_clients()
+        started = time.perf_counter()
         try:
             raw = await state.async_script(keys=keys, args=args, client=state.async_client)
-            wait = self._decode_result(raw)
-        except state.error_types:
+            wait, reason = self._decode_result(raw)
+        except state.error_types as exc:
+            self._record_command_latency(started)
+            category = _classify_redis_error(exc, state)
+            self._record_redis_failure(category, "script")
             self._record_failure()
-            raise RateLimitUnavailable(self._unavailable_retry_after) from None
+            raise RateLimitUnavailable(
+                self._unavailable_retry_after,
+                error_category=category,
+            ) from None
+        self._record_command_latency(started)
         self._record_success()
+        self._record_decision(wait, reason)
         return wait
 
     def _key(self, digest: str) -> str:
@@ -680,6 +1110,7 @@ class _RedisLimiterBase:
         """Delete only this limiter namespace (never FLUSHDB; Redis may be shared)."""
         with self._state_lock:
             self._open_until = 0.0
+            self._circuit_state = "closed"
         state = self._ensure_clients()
         sync_client = state.sync_client
         pattern = f"{{{self._namespace}:*"
@@ -692,9 +1123,32 @@ class _RedisLimiterBase:
                     batch = []
             if batch:
                 sync_client.delete(*batch)
-        except state.error_types:
+        except state.error_types as exc:
+            category = _classify_redis_error(exc, state)
+            self._record_redis_failure(category, "reset")
             self._record_failure()
-            raise RateLimitUnavailable(self._unavailable_retry_after) from None
+            raise RateLimitUnavailable(
+                self._unavailable_retry_after,
+                error_category=category,
+            ) from None
+
+    def redis_reachability(self) -> tuple[bool, str | None]:
+        """Read-only Redis reachability probe for readiness diagnostics.
+
+        A PING does not run a limiter script and does not spend a budget. It
+        also does not change the circuit state or record request metrics.
+        """
+        try:
+            state = self._ensure_clients()
+        except Exception:
+            return False, "initialization"
+        try:
+            state.sync_client.ping()
+        except state.error_types as exc:
+            return False, _classify_redis_error(exc, state)
+        except Exception:
+            return False, "redis_error"
+        return True, None
 
     def close(self) -> None:
         with self._state_lock:
@@ -737,6 +1191,7 @@ class RedisSlidingWindowLimiter(_RedisLimiterBase):
         timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
         retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS,
         unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+        role: str | None = None,
     ):
         super().__init__(
             redis_url,
@@ -745,6 +1200,7 @@ class RedisSlidingWindowLimiter(_RedisLimiterBase):
             timeout_seconds=timeout_seconds,
             retry_seconds=retry_seconds,
             unavailable_retry_after_seconds=unavailable_retry_after_seconds,
+            role=role,
         )
         self.limit = max(1, int(limit))
         self.window = max(0.1, float(window_seconds))
@@ -785,6 +1241,7 @@ class RedisTieredSlidingWindowLimiter(_RedisLimiterBase):
         timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
         retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS,
         unavailable_retry_after_seconds: int = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+        role: str | None = None,
     ):
         super().__init__(
             redis_url,
@@ -793,6 +1250,7 @@ class RedisTieredSlidingWindowLimiter(_RedisLimiterBase):
             timeout_seconds=timeout_seconds,
             retry_seconds=retry_seconds,
             unavailable_retry_after_seconds=unavailable_retry_after_seconds,
+            role=role,
         )
         self.client_limit = max(1, int(client_limit))
         self.global_limit = max(1, int(global_limit))
@@ -835,16 +1293,23 @@ def build_limiters(config: RateLimitConfig | None = None):
     if config.backend == RATE_LIMIT_BACKEND_MEMORY:
         return (
             SlidingWindowLimiter(
-                config.share_create_limit, config.share_window_seconds, max_keys=config.max_clients
+                config.share_create_limit,
+                config.share_window_seconds,
+                max_keys=config.max_clients,
+                role=LIMITER_ROLE_SHARE_CREATE,
             ),
             SlidingWindowLimiter(
-                config.share_read_limit, config.share_window_seconds, max_keys=config.max_clients
+                config.share_read_limit,
+                config.share_window_seconds,
+                max_keys=config.max_clients,
+                role=LIMITER_ROLE_SHARE_READ,
             ),
             TieredSlidingWindowLimiter(
                 config.compute_client_limit,
                 config.compute_global_limit,
                 config.compute_window_seconds,
                 max_keys=config.max_clients,
+                role=LIMITER_ROLE_COMPUTE,
             ),
         )
     if config.backend != RATE_LIMIT_BACKEND_REDIS or not config.redis_url:
@@ -864,12 +1329,14 @@ def build_limiters(config: RateLimitConfig | None = None):
             config.share_create_limit,
             config.share_window_seconds,
             namespace=f"{prefix}:share-create",
+            role=LIMITER_ROLE_SHARE_CREATE,
             **common,
         ),
         RedisSlidingWindowLimiter(
             config.share_read_limit,
             config.share_window_seconds,
             namespace=f"{prefix}:share-read",
+            role=LIMITER_ROLE_SHARE_READ,
             **common,
         ),
         RedisTieredSlidingWindowLimiter(
@@ -877,6 +1344,7 @@ def build_limiters(config: RateLimitConfig | None = None):
             config.compute_global_limit,
             config.compute_window_seconds,
             namespace=f"{prefix}:compute",
+            role=LIMITER_ROLE_COMPUTE,
             **common,
         ),
     )
@@ -1032,6 +1500,8 @@ class ShareCreateRateLimitMiddleware:
     untouched, and the read endpoint keeps its own limiter in the handler.
     """
 
+    role = LIMITER_ROLE_SHARE_CREATE
+
     def __init__(self, app, limiter_provider, path: str = SHARE_CREATE_PATH):
         self.app = app
         # A callable, not the limiter itself: the app is installed at import time
@@ -1059,9 +1529,11 @@ class ShareCreateRateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        limiter = self._limiter_provider()
         try:
-            wait = await check_limiter(self._limiter_provider(), client_key_from_scope(scope))
+            wait = await check_limiter(limiter, client_key_from_scope(scope))
         except RateLimitUnavailable as exc:
+            record_http_unavailable(limiter, self.role, exc.error_category)
             await send_rate_limit_unavailable_response(send, exc.retry_after)
             return
         if wait:
@@ -1086,6 +1558,8 @@ class ComputeRateLimitMiddleware:
     downstream -- not the router, not BodySizeLimitMiddleware -- reads the body.
     """
 
+    role = LIMITER_ROLE_COMPUTE
+
     def __init__(self, app, limiter_provider, paths=COMPUTE_PATHS):
         self.app = app
         self._limiter_provider = limiter_provider
@@ -1104,9 +1578,11 @@ class ComputeRateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        limiter = self._limiter_provider()
         try:
-            wait = await check_limiter(self._limiter_provider(), client_key_from_scope(scope))
+            wait = await check_limiter(limiter, client_key_from_scope(scope))
         except RateLimitUnavailable as exc:
+            record_http_unavailable(limiter, self.role, exc.error_category)
             await send_rate_limit_unavailable_response(send, exc.retry_after)
             return
         if wait:
@@ -1114,3 +1590,88 @@ class ComputeRateLimitMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+def limiter_diagnostics(limiters: dict[str, object]) -> dict:
+    """Safe operational readiness/diagnostic summary for the configured limiters.
+
+    Accepts a mapping of fixed role names to limiter instances. The result only
+    contains the backend type, Redis reachability, circuit-breaker state, a
+    fixed safe error category and whether the limiter is operational. Redis
+    URLs, hostnames, ports, credentials, client identifiers and exception text
+    are never included. A memory backend is always operational and does not
+    probe Redis.
+    """
+    entries = []
+    backends = set()
+    redis_entries = []
+    for key, limiter in limiters.items():
+        role = _normalize_choice(key, _LIMITER_ROLES, LIMITER_ROLE_OTHER)
+        backend = limiter_backend(limiter)
+        backends.add(backend)
+        if backend == "redis":
+            status = getattr(limiter, "circuit_status", None)
+            circuit = status() if callable(status) else "closed"
+            circuit = _normalize_choice(circuit, frozenset({"closed", "half_open", "open"}), "open")
+            redis_entries.append((role, limiter))
+            entries.append({"limiter": role, "backend": backend, "circuit_breaker": circuit})
+        else:
+            entries.append({"limiter": role, "backend": backend, "circuit_breaker": "not_applicable"})
+    if "redis" in backends and "memory" in backends:
+        backend_name = "mixed"
+    elif "redis" in backends:
+        backend_name = "redis"
+    elif "memory" in backends:
+        backend_name = "memory"
+    else:
+        backend_name = "other"
+    if not redis_entries:
+        return {
+            "backend": backend_name,
+            "operational": True,
+            "redis_reachable": None,
+            "circuit_breaker": "not_applicable",
+            "error_category": None,
+            "limiters": entries,
+        }
+    states = [entry["circuit_breaker"] for entry in entries if entry["backend"] == "redis"]
+    if "open" in states:
+        circuit = "open"
+    elif "half_open" in states:
+        circuit = "half_open"
+    else:
+        circuit = "closed"
+    reachable = True
+    probe_category = None
+    for _, limiter in redis_entries:
+        probe = getattr(limiter, "redis_reachability", None)
+        if not callable(probe):
+            continue
+        try:
+            ok, category = probe()
+        except Exception:
+            ok, category = False, "redis_error"
+        if not ok:
+            reachable = False
+            if probe_category is None:
+                probe_category = category
+            break
+    # A half-open circuit means the cooldown elapsed and the next request will
+    # probe Redis. With a successful reachability ping that limiter can serve
+    # traffic, so readiness must not stay 503 waiting for a request that the
+    # readiness check itself would block.
+    operational = bool(reachable and circuit != "open")
+    if not reachable:
+        error_category = _normalize_choice(probe_category, _ERROR_CATEGORIES, "other")
+    elif not operational:
+        error_category = "circuit_open"
+    else:
+        error_category = None
+    return {
+        "backend": backend_name,
+        "operational": operational,
+        "redis_reachable": reachable,
+        "circuit_breaker": circuit,
+        "error_category": error_category,
+        "limiters": entries,
+    }

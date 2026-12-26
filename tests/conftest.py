@@ -121,7 +121,9 @@ def _reset_rate_limits():
     pass or fail depending on order. Each test starts with a full allowance; the
     test that checks the limit spends it deliberately."""
     from app import main as main_module
+    from app import rate_limit
 
+    rate_limit.reset_metrics()
     main_module._SHARE_CREATE_LIMITER.reset()
     main_module._SHARE_READ_LIMITER.reset()
     main_module._COMPUTE_LIMITER.reset()
