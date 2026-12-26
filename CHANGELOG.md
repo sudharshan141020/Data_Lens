@@ -2333,3 +2333,54 @@ changed.
 `tests/test_job_admission.py` (new), `tests/test_jobs_postgres.py` (new),
 `tests/test_combined_upload_limit.py` (new), `README.md`,
 `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — Phase 2: distributed shared rate limiting with Redis
+
+**Why.** The PR #15 limiter kept per-client and global counters in each API
+process, so multiple API processes or instances each allowed the full budget.
+Deployments that run several API processes need shared, atomic counters without
+assuming Redis exists in production.
+
+**What changed.**
+- `app/rate_limit.py`: kept `memory` as the default backend and added
+  `RedisSlidingWindowLimiter` and `RedisTieredSlidingWindowLimiter`. Each uses
+  an atomic Lua sliding-window script with Redis server `TIME`, sorted sets,
+  per-key TTLs, an atomic global plus per-client check, and a bounded client
+  index. `DATALENS_RATE_LIMIT_BACKEND=redis` enables it;
+  `DATALENS_RATE_LIMIT_REDIS_URL` and related validation/settings are documented
+  in `.env.example`. Configuration is validated at startup and errors name the
+  setting without printing values or credentials.
+- `app/rate_limit.py`, `app/main.py`: middleware uses async limiter checks and
+  returns `503` with `Retry-After`, `Cache-Control: no-store` and a generic
+  detail when Redis fails, times out or returns an invalid reply. The share-read
+  path maps the same failure to `503`. No fallback to memory and no unlimited
+  mode. A per-process circuit breaker fails closed during the retry delay and
+  probes again automatically. Redis clients close on lifespan shutdown.
+- `requirements.txt`: listed `redis>=5.0` directly. `docker-compose.yml`: local
+  API defaults to Redis database 2 (separate from the Celery broker and result
+  backend), opt-out with `memory`. `.env.example`: documents all configuration
+  and defaults to memory. `render.yaml` and production deployment settings were
+  not changed.
+- `.github/workflows/ci.yml`: backend job runs a Redis 7 service with
+  `DATALENS_TEST_REDIS_URL=redis://localhost:6379/15` and
+  `DATALENS_TEST_REDIS_REQUIRED=1`.
+- `tests/test_distributed_rate_limit.py` (new): 26 real-Redis tests for shared
+  counters, atomic concurrency, expiry, bounded keys, trusted proxies, fail-closed
+  503 behavior, timeout and recovery, invalid/missing configuration, and two
+  real API processes sharing one Redis.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-006), HANDOFF and
+  CHANGELOG with architecture, configuration, failure behavior, limitations and
+  test commands.
+
+**Tests.** Focused real-Redis module plus existing share/compute rate-limit
+suites: **83 passed**. Full backend suite with local Redis 7.2.5:
+**868 passed**, 29 existing warnings (excludes PostgreSQL-only modules).
+PostgreSQL job tests were not affected and were not rerun. Frontend/E2E were
+not affected; Docker/Compose CLI validation was not run because Docker is not
+available in the workspace, though `docker-compose.yml`,
+`.github/workflows/ci.yml` and `render.yaml` parsed successfully with PyYAML.
+
+**Files:** `app/rate_limit.py`, `app/main.py`, `requirements.txt`,
+`docker-compose.yml`, `.env.example`, `.github/workflows/ci.yml`,
+`tests/test_distributed_rate_limit.py` (new), `README.md`, `PROJECT_STATUS.md`,
+`KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`, `CHANGELOG.md`.

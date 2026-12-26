@@ -1,6 +1,6 @@
 # DataLens — Known Issues
 
-Last reviewed: 2026-12-25
+Last reviewed: 2026-12-26
 
 This file records confirmed unresolved problems and residual limits. It is not a
 production-readiness claim.
@@ -76,15 +76,29 @@ Implemented on the feature branch and covered by tests. These limits remain:
 
 - Share links default to the in-memory store; a restart, spin-down or redeploy
   ends them unless `DATALENS_SHARE_STORE=database` is used.
-- The share and compute rate limiters are in memory per process; multiple
-  workers or instances each keep their own per-client and global counters. The
-  compute global limit is not shared across processes or instances.
+- The default rate-limit backend is still in memory per process; multiple
+  workers or instances each keep their own per-client and global counters. Set
+  `DATALENS_RATE_LIMIT_BACKEND=redis` and `DATALENS_RATE_LIMIT_REDIS_URL` to share
+  counters across processes. Production Render has no approved Redis service and
+  keeps the memory backend; no production deployment configuration was changed.
+- Redis-backed limits fail closed: Redis unavailable, timeout or an invalid
+  reply answers protected requests with `503` and `Retry-After`. This makes the
+  rate-limited endpoints depend on Redis availability. There is no fallback to
+  memory and no silent unlimited mode.
+- Redis-backed counters use one Redis endpoint and Lua scripts, with server
+  `TIME` and per-key TTLs. Sentinel, cluster failover, replication guarantees and
+  Redis persistence are outside this implementation. A Redis restart or data
+  loss resets the sliding windows (rate limits may briefly allow a fresh budget).
+- The Redis client index is bounded by `DATALENS_RATE_LIMIT_MAX_CLIENTS`; new
+  clients over the cap receive `429` rather than creating unbounded keys. This
+  can refuse new legitimate clients during an address-rotation attack until old
+  windows expire; the global budget still applies.
+- Memory-backed rate-limit counters reset on process restart. Queued job caps
+  return `429` with a short `Retry-After` without predicting when a queued job
+  will finish.
 - Job admission caps are cross-process on PostgreSQL (transaction-scoped
   advisory lock). On SQLite the lock is in-process plus `BEGIN IMMEDIATE`; that
   backend is for tests and single-process development.
-- Known limitations: rate-limit counters reset on restart, and queued job caps
-  return `429` with a short `Retry-After` without predicting when a queued job
-  will finish.
 - Existing pandas/`dateutil` timestamp-inference warnings in
   `app/column_detector.py` and `app/semantic_roles.py` remain; they do not fail
   tests.

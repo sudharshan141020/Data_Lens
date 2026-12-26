@@ -122,6 +122,12 @@ services:
     environment:
       <<: *db-env
       DATALENS_REDIS_URL: redis://redis:6379/0
+      # Shared rate-limit counters live in Redis database 2, separate from the
+      # Celery broker (/0) and result backend (/1). The local Compose stack
+      # defaults to redis because it already runs Redis; set memory to return
+      # to per-process counters. Render is not changed here.
+      DATALENS_RATE_LIMIT_BACKEND: ${DATALENS_RATE_LIMIT_BACKEND:-redis}
+      DATALENS_RATE_LIMIT_REDIS_URL: ${DATALENS_RATE_LIMIT_REDIS_URL:-redis://redis:6379/2}
       # Master key for the encrypted secret store (app/secrets.py). Compose
       # refuses to start without it: a placeholder would seal credentials
       # under a guessable key. Generate one as .env.example shows.
