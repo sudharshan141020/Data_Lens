@@ -2408,3 +2408,60 @@ rerun.
 
 **Files:** `app/rate_limit.py`, `tests/test_distributed_rate_limit.py`,
 `README.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — Phase 3: rate-limit observability and operational monitoring
+
+**Why.** The PR #16 Redis rate limiter had fail-closed behavior and a circuit
+breaker but no operational metrics, structured logs or separate readiness view.
+Operators could not see allowed/429/503 outcomes, Redis latency or failure types,
+circuit transitions, client-index exhaustion or initialization failures, and had
+no safe dependency-readiness signal distinct from liveness.
+
+**What changed.**
+- `app/rate_limit.py`: added a thread-safe, in-process `RateLimitMetrics` registry
+  with fixed label vocabularies and a JSON snapshot. Metrics cover request
+  outcomes by memory/Redis backend, Redis command latency histogram, Redis
+  failure categories (connection, timeout, script, protocol, redis_error),
+  initialization failures, circuit-breaker transitions (open, retry, recovery)
+  and client-index capacity exhaustion. Redis Lua scripts return a third safe
+  reason code to distinguish index exhaustion from an ordinary budget refusal;
+  the wait result and HTTP response shapes are unchanged.
+- `app/rate_limit.py`: added structured `app.rate_limit` logs for significant
+  events only (429 rejections, 503 fail-closed responses, Redis failures,
+  initialization failures, client-index exhaustion, circuit transitions).
+  Successful requests are not logged. Logs include event type, backend and safe
+  categories only; no client key, IP, header, body, path, Redis URL, credential
+  or exception text. Memory and Redis limiters now carry a fixed limiter role and
+  backend for bounded labels.
+- `app/rate_limit.py`, `app/main.py`: added `limiter_diagnostics()` and read-only
+  health routes. `GET /api/health` stays liveness only and never touches Redis.
+  `GET /api/health/ready` reports backend, Redis reachability (read-only PING),
+  circuit state, safe error category and operational status (`200`/`503`) without
+  spending budgets or mutating circuit state. `GET /api/health/metrics` returns
+  the safe metrics snapshot. `_enforce_rate_limit` counts and logs share-read
+  503s; middleware does the same for share-create and compute 503s.
+- `tests/test_rate_limit_observability.py` (new): 12 tests covering memory and
+  real Redis metrics for allowed/429/503, Redis latency, real connection/timeout/
+  script failures, circuit open/retry/recovery and recovery after a real
+  `CLIENT PAUSE`, failed initialization with retry, client-index exhaustion,
+  bounded metric cardinality, no secrets in logs/metrics/diagnostics, and health
+  and readiness during Redis outages. `tests/conftest.py` resets metrics between
+  tests.
+- No Prometheus or other monitoring dependency was added. Existing project
+  logging conventions and the existing `/api/health` contract are preserved.
+  `render.yaml`, production secrets, databases, Celery, retention settings and
+  rate-limit thresholds were not changed.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-007), HANDOFF and
+  CHANGELOG with metrics, events, health semantics, limitations and evidence.
+
+**Tests.** Focused observability plus distributed/share/compute rate-limit
+suites: **97 passed** (12 new observability + 28 distributed + 57 existing),
+using a real local Redis 7.2.5. Full backend suite with real Redis: **882
+passed**, 29 existing warnings (PostgreSQL-only modules excluded and not rerun).
+Frontend/E2E were not run because no frontend code changed; Docker was not run
+because it is unavailable in the workspace.
+
+**Files:** `app/rate_limit.py`, `app/main.py`,
+`tests/test_rate_limit_observability.py` (new), `tests/conftest.py`,
+`README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+`HANDOFF.md`, `CHANGELOG.md`.

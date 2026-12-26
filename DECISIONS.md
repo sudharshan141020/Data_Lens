@@ -310,3 +310,47 @@ service), and the application must not assume Redis is available.
   an outage refuses those requests rather than letting them through.
 - The implementation uses one Redis endpoint and does not provide Sentinel,
   cluster failover or persistence guarantees. Redis data loss resets windows.
+
+## ADR-007: In-process low-cardinality rate-limit metrics and separate readiness
+
+### Context
+
+PR #16 introduced the opt-in Redis rate-limit backend, fail-closed `503`
+behavior and a per-process circuit breaker, but had no operational metrics,
+structured logs or dependency-readiness signal. The project has no Prometheus
+or other monitoring stack, uses standard-library logging, and keeps a minimal
+dependency list. Production Render is still on the memory backend, with no
+approved production Redis service.
+
+### Decision
+
+1. Keep metrics in-process in `app/rate_limit.py` through a small thread-safe
+   registry. Use only fixed label vocabularies (backend, limiter role, outcome,
+   safe error category, operation, transition). Never accept client keys, IPs,
+   headers, paths, Redis URLs, credentials or exception messages as labels.
+2. Emit structured operational logs on logger `app.rate_limit` for rejections,
+   fail-closed responses, Redis failures, initialization failures, client-index
+   exhaustion and circuit transitions. Do not log successful requests. Log only
+   fixed safe fields.
+3. Keep `GET /api/health` as a pure liveness check that never touches Redis.
+   Add `GET /api/health/ready` for dependency readiness with backend, Redis
+   reachability, circuit state, safe error category and operational status
+   (`200`/`503`), and `GET /api/health/metrics` for the JSON metrics snapshot.
+4. Readiness uses a read-only Redis `PING` (no limiter script, no budget spend,
+   no key writes, no circuit mutation). Health routes are GET-only and are not
+   rate-limited. A half-open circuit whose cooldown elapsed reports ready when
+   the ping succeeds so readiness does not block recovery traffic.
+5. Do not add Prometheus or another monitoring dependency. Expose the bounded
+   JSON snapshot through the existing app instead. External scraping or alerting
+   infrastructure is a separate decision.
+
+### Consequences
+
+- Metrics and logs are per process, reset on restart and are not aggregated
+  across API workers. There is no metrics history or alerting.
+- `/api/health/ready` adds one read-only Redis check per call, bounded by the
+  configured Redis timeout, only when a Redis limiter backend is configured.
+- Existing `429`/`503` client responses, `/api/health` liveness behavior,
+  thresholds and production configuration are unchanged.
+- Adding Prometheus metrics, a scrape endpoint or production Redis still needs a
+  separate infrastructure and approval decision.

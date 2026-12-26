@@ -409,6 +409,26 @@ so measure your own.
   Redis backend because no approved production Redis service exists; its effective backend stays
   `memory`. The local Compose stack defaults to Redis database 2, separate from the Celery broker
   and result backend.
+- **Rate-limit observability and health checks.** Rate limiters keep low-cardinality in-process
+  metrics: `rate_limit_requests_total` (labels `backend`, `limiter`, `outcome`
+  `allowed|rejected_429|rejected_503`), `rate_limit_redis_command_latency_seconds` (labels
+  `backend`, `limiter`; seconds), `rate_limit_redis_failures_total` (`category` and `operation`),
+  `rate_limit_redis_initialization_failures_total`, `rate_limit_circuit_breaker_transitions_total`
+  (`transition` `open|retry|recovery`) and `rate_limit_client_index_exhausted_total`. Labels use
+  fixed vocabularies only; no IP address, client key, header, path, Redis URL, credential or
+  exception text is used as a label. `GET /api/health/metrics` returns a JSON snapshot of this
+  process's metrics; metrics reset on restart and are not aggregated across workers. Structured
+  logs use logger `app.rate_limit` with `event=... backend=... limiter=...` and safe fields.
+  Successful requests are not logged; rejections, 503s, Redis failures, initialization failures,
+  client-index exhaustion and circuit transitions (`event=circuit_breaker_transition
+  transition=open|retry|recovery`) are logged without secrets or client identifiers.
+  `GET /api/health` remains liveness only and never touches Redis. `GET /api/health/ready` reports
+  the limiter backend, Redis reachability, circuit state and whether the limiter is operational;
+  it returns `503` when a Redis backend is unreachable or its circuit is open, and `200` for the
+  memory backend. Health endpoints are GET-only and do not spend rate-limit budgets; the readiness
+  probe runs a read-only Redis `PING` and does not create rate-limit keys. No Prometheus dependency
+  was added; this keeps the existing minimal dependency set. Metrics and health details are per
+  process and are not a production-readiness claim.
 - **Queued-mode job caps (F-2) and ordering (F-4).** When queued mode is used, a new upload or a
   retry is refused with `429` when queued plus processing jobs reach
   `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` (default 100) or
@@ -489,7 +509,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 870 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 882 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit and observability tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 
@@ -511,14 +531,17 @@ with a separate logical database:
 
 ```bash
 DATALENS_TEST_REDIS_URL=redis://127.0.0.1:6379/15 DATALENS_TEST_REDIS_REQUIRED=1 \
-  python -m pytest tests/test_distributed_rate_limit.py -q
+  python -m pytest tests/test_distributed_rate_limit.py tests/test_rate_limit_observability.py -q
 ```
 
-Without `DATALENS_TEST_REDIS_URL` the module skips locally; CI sets it to a Redis 7 service and
-sets `DATALENS_TEST_REDIS_REQUIRED=1`, so missing or unreachable Redis fails instead of skipping.
-The tests use real Redis for shared per-client and global budgets, atomic concurrent increments,
-window reset and TTL expiry, bounded client keys, trusted-proxy keys, fail-closed error responses,
-timeout recovery, and two real API processes sharing one Redis.
+Without `DATALENS_TEST_REDIS_URL` the real-Redis tests skip locally; CI sets it to a Redis 7
+service and sets `DATALENS_TEST_REDIS_REQUIRED=1`, so missing or unreachable Redis fails instead of
+skipping. The tests use real Redis for shared per-client and global budgets, atomic concurrent
+increments, window reset and TTL expiry, bounded client keys, trusted-proxy keys, fail-closed error
+responses, timeout recovery, metrics and circuit transitions, readiness during outages and
+recovery, and two real API processes sharing one Redis. Log and diagnostic safety checks assert
+that client addresses, cookies, authorization headers, request bodies, Redis URLs and credentials,
+and exception messages never appear in rate-limit logs, metrics or readiness responses.
 
 After an intentional change to the API response shape, refresh the captured fixture:
 `python scripts/regenerate_frontend_fixture.py`, then re-run `npm test`.

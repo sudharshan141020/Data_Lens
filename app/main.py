@@ -1519,6 +1519,43 @@ def health():
     return {"status": "ok", "max_file_mb": MAX_FILE_SIZE_MB}
 
 
+def _limiter_status_inputs():
+    return {
+        rate_limit.LIMITER_ROLE_SHARE_CREATE: _SHARE_CREATE_LIMITER,
+        rate_limit.LIMITER_ROLE_SHARE_READ: _SHARE_READ_LIMITER,
+        rate_limit.LIMITER_ROLE_COMPUTE: _COMPUTE_LIMITER,
+    }
+
+
+@app.get("/api/health/ready")
+def health_ready(response: Response):
+    """Dependency readiness for the rate limiter; separate from liveness.
+
+    `/api/health` stays a pure liveness check and never touches Redis. This
+    endpoint reports the configured limiter backend, Redis reachability, a safe
+    circuit-breaker state and whether the limiter is operational. A memory
+    backend is always ready. A Redis backend answers 503 while Redis is
+    unreachable or the circuit is open, and returns only fixed safe categories
+    (never a URL, host, port, credential or exception detail). The read-only
+    PING does not run a limiter script and does not spend a rate-limit budget.
+    """
+    diagnostics = rate_limit.limiter_diagnostics(_limiter_status_inputs())
+    ready = bool(diagnostics.get("operational"))
+    response.status_code = 200 if ready else 503
+    return {"status": "ready" if ready else "not_ready", "limiter": diagnostics}
+
+
+@app.get("/api/health/metrics")
+def health_metrics():
+    """Safe low-cardinality snapshot of in-process rate-limit metrics.
+
+    Metrics are per API process and reset on restart. Labels use fixed backend,
+    limiter-role and outcome vocabularies only; no client address, header,
+    path, URL or exception text is exposed.
+    """
+    return {"rate_limit": rate_limit.metrics_snapshot()}
+
+
 class PdfExportRequest(BaseModel):
     file_name: str
     v2: dict
@@ -1583,10 +1620,15 @@ _SHARE_CREATE_LIMITER, _SHARE_READ_LIMITER, _COMPUTE_LIMITER = rate_limit.build_
 _SHARE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
-def _enforce_rate_limit(limiter, request: Request) -> None:
+def _enforce_rate_limit(
+    limiter,
+    request: Request,
+    limiter_role: str = rate_limit.LIMITER_ROLE_SHARE_READ,
+) -> None:
     try:
         wait = limiter.check(rate_limit.client_key(request))
     except rate_limit.RateLimitUnavailable as exc:
+        rate_limit.record_http_unavailable(limiter, limiter_role, exc.error_category)
         raise HTTPException(
             status_code=503,
             detail=rate_limit.UNAVAILABLE_DETAIL,

@@ -1767,3 +1767,58 @@ production needs approval for a Redis service and deployment setting change.
   Focused rate-limit suites: **85 passed** (28 distributed + 57 existing). Full
   backend suite: **870 passed**, 29 existing warnings. No Render, production,
   Celery or retention changes.
+
+## Phase 3 — Rate-limit observability and operational monitoring (2026-12-26)
+
+Branch `feat/rate-limit-observability` stacked on `feat/distributed-rate-limiting`
+(head `12f1e84`, which already contains latest `develop` `1df81fa`). The new PR
+targets `develop` and is not merged. No Render configuration, production Redis,
+secrets, databases, Celery, retention or rate-limit thresholds were changed.
+
+- **Metrics.** `app/rate_limit.py` adds `RateLimitMetrics` (thread-safe,
+  in-process, fixed low-cardinality labels). Metrics: `rate_limit_requests_total`
+  (`backend`, `limiter`, `outcome` `allowed|rejected_429|rejected_503`),
+  `rate_limit_redis_command_latency_seconds` (`backend`, `limiter`),
+  `rate_limit_redis_failures_total` (`category`, `operation`),
+  `rate_limit_redis_initialization_failures_total` (`category`),
+  `rate_limit_circuit_breaker_transitions_total` (`transition`
+  `open|retry|recovery`) and `rate_limit_client_index_exhausted_total`. Request
+  outcomes are counted in the limiter `check`/`acheck` paths; Redis 503s are
+  counted where the middleware and share-read handler map `RateLimitUnavailable`.
+  The Lua scripts now return a third reason code (budget vs client-index full)
+  without changing the two-element wait behavior or client response.
+- **Logging.** Logger `app.rate_limit` emits structured `key=value` lines with
+  fixed fields only: `event`, `backend`, `limiter`, safe `error_category`,
+  `reason`, `operation`, `transition`. Events: `request_rejected` (429),
+  `request_unavailable` (503), `redis_failure`, `redis_initialization_failed`,
+  `client_index_exhausted`, `circuit_breaker_transition`. Successful requests are
+  not logged. No IP, client key, cookie, authorization header, body, path, Redis
+  URL, credential or exception message is logged.
+- **Health.** `GET /api/health` is unchanged liveness (`status`, `max_file_mb`)
+  and never touches Redis. New `GET /api/health/ready` reports backend, Redis
+  reachability, circuit breaker state, safe error category and operational flag;
+  `200` for memory or healthy Redis, `503` when Redis is unreachable or the
+  circuit is open. It uses a read-only `PING` with no script, no budget spend and
+  no circuit mutation. New `GET /api/health/metrics` returns `metrics_snapshot()`.
+  Health routes are GET and do not consume rate-limit budgets. A half-open
+  circuit whose cooldown elapsed reports ready when the ping succeeds, so a
+  readiness probe cannot block the recovery traffic it depends on.
+- **Tests.** New `tests/test_rate_limit_observability.py`: 12 tests (memory and
+  real Redis) for allowed/429/503 metrics, Redis latency, connection/timeout/
+  script failure categories, circuit open/retry/recovery, real `CLIENT PAUSE`
+  recovery, initialization failure retry, client-index exhaustion, bounded
+  cardinality, log/diagnostic secrecy, and readiness during outages. Focused
+  suite (observability + distributed + share/compute rate limit): **97 passed**.
+  Full backend suite with local Redis 7.2.5: **882 passed**, 29 existing
+  warnings (PostgreSQL-only modules excluded and not rerun). `tests/conftest.py`
+  resets in-process metrics between tests. Frontend/E2E/Docker not run (no
+  frontend, deploy or container changes; Render untouched).
+- **Files:** `app/rate_limit.py`, `app/main.py`,
+  `tests/test_rate_limit_observability.py` (new), `tests/conftest.py`,
+  `README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+  `HANDOFF.md`, `CHANGELOG.md`.
+
+Remaining limits: metrics and logs are per process and reset on restart; no
+Prometheus scraping or cross-worker aggregation; production Render keeps the
+memory backend until a production Redis service is approved; enabling Redis in
+production or adding a monitoring stack needs separate approval.
