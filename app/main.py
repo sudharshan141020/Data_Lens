@@ -1546,13 +1546,32 @@ def health_ready(response: Response):
 
 
 @app.get("/api/health/metrics")
-def health_metrics():
+def health_metrics(request: Request, response: Response):
     """Safe low-cardinality snapshot of in-process rate-limit metrics.
 
     Metrics are per API process and reset on restart. Labels use fixed backend,
     limiter-role and outcome vocabularies only; no client address, header,
-    path, URL or exception text is exposed.
+    path, URL or exception text is exposed. Access requires an operator bearer
+    token from DATALENS_METRICS_TOKEN. If the token is not configured, the
+    endpoint fails closed with 503 while liveness and readiness keep working.
     """
+    auth_state = rate_limit.metrics_authorization_state(request.headers.get("authorization"))
+    if auth_state == "disabled":
+        raise HTTPException(
+            status_code=503,
+            detail=rate_limit.METRICS_DISABLED_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        )
+    if auth_state != "authorized":
+        raise HTTPException(
+            status_code=401,
+            detail=rate_limit.METRICS_UNAUTHORIZED_DETAIL,
+            headers={
+                "WWW-Authenticate": "Bearer",
+                "Cache-Control": "no-store",
+            },
+        )
+    response.headers["Cache-Control"] = "no-store"
     return {"rate_limit": rate_limit.metrics_snapshot()}
 
 

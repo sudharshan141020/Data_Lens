@@ -23,6 +23,14 @@ def client():
 
 
 @pytest.fixture
+def metrics_auth(monkeypatch):
+    """Configure a test-only operator token and return its bearer header."""
+    token = "datalens-test-metrics-token-0123456789abcdef"
+    monkeypatch.setenv("DATALENS_METRICS_TOKEN", token)
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
 def rng():
     return np.random.default_rng(42)
 

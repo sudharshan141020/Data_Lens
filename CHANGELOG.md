@@ -2465,3 +2465,60 @@ because it is unavailable in the workspace.
 `tests/test_rate_limit_observability.py` (new), `tests/conftest.py`,
 `README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
 `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — Phase 4: operational safety for rate limiting
+
+**Why.** The Phase 3 metrics endpoint was readable without authorization, and
+rate-limit configuration still silently fell back on some bad values. Operators
+also had metrics and logs but no documented alert rules or incident steps.
+
+**What changed.**
+- `app/rate_limit.py`, `app/main.py`: protected `GET /api/health/metrics` with an
+  operator bearer token from `DATALENS_METRICS_TOKEN`. The token must be 32 to
+  512 visible ASCII characters with no spaces, is validated at startup, is not
+  stored in the config object, and is compared with `hmac.compare_digest`.
+  Unset or invalid configuration returns `503`; missing, malformed, or wrong
+  authorization returns `401` with `WWW-Authenticate: Bearer`; authorized
+  responses return `200` with `Cache-Control: no-store`. Supplied tokens and
+  authorization headers are never logged. `/api/health` and
+  `/api/health/ready` stay public and do not spend budgets. Metrics reads remain
+  read-only and do not create Redis keys or change circuit state.
+- `app/rate_limit.py`: made startup validation strict for backend, Redis URL
+  shape, key prefix, maximum clients, Redis timeout/retry/Retry-After, share and
+  compute windows and thresholds, trusted proxies, and the metrics token. Bad
+  values now raise `RateLimitConfigurationError` naming the setting without
+  printing its value, URL, or credentials. Windows require at least 1 second;
+  counts and capacities are positive integers; trusted proxies is non-negative.
+  Default `memory` backend and Redis fail-closed behavior are unchanged. A valid
+  Redis URL may remain set with `memory` because local Compose keeps it for an
+  opt-out; a malformed URL is rejected.
+- `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md` (new): vendor-neutral alert rules and
+  response steps for sustained 503s, circuit opening/failure to recover, Redis
+  initialization failures, Redis command latency, client-index exhaustion, and
+  Redis connection failures. Each rule includes signal, suggested warning and
+  critical thresholds, evaluation window and recovery, likely causes,
+  investigation, safe mitigation, and owner placeholder
+  `RATE_LIMIT_OPERATIONS_OWNER_TBD`. Alert delivery is not configured or
+  active; no provider or destination was invented.
+- `tests/test_rate_limit_operational_safety.py` (new): 61 tests for authorized,
+  unauthorized, malformed and missing metrics access, constant-time comparison,
+  valid/boundary/invalid startup config, secret-free errors, subprocess startup
+  failure, and real-Redis read-only metrics access with an open circuit.
+  `tests/test_rate_limit_observability.py` now authenticates the metrics
+  endpoint; `tests/conftest.py` provides a test-only token fixture.
+- Updated `.env.example`, README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS
+  (ADR-008), HANDOFF and CHANGELOG. No Render, production Redis, secret,
+  database, Celery, retention or rate-limit threshold change was made.
+
+**Tests.** New operational-safety tests: **61 passed**. Focused suites (new +
+observability + distributed + share/compute): **158 passed** with real local
+Redis 7.2.5. Full backend suite with real Redis: **943 passed**, 29 existing
+warnings (PostgreSQL-only modules excluded and not rerun). Frontend, E2E,
+Docker and PostgreSQL-only modules were not run because no frontend, deploy,
+container or database code changed.
+
+**Files:** `app/rate_limit.py`, `app/main.py`,
+`tests/test_rate_limit_operational_safety.py` (new), `tests/conftest.py`,
+`tests/test_rate_limit_observability.py`, `.env.example`, `README.md`,
+`PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+`docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md` (new), `HANDOFF.md`, `CHANGELOG.md`.

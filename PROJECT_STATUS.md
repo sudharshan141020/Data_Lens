@@ -577,3 +577,53 @@ secrets, databases, Celery, retention policy or rate-limit threshold was changed
   adds a read-only Redis `PING` bounded by the Redis timeout when a Redis backend
   is configured. Production Render keeps the memory backend because Redis is not
   approved for production; no production configuration was changed.
+
+## Phase 4 — Operational safety for rate limiting (2026-12-26)
+
+Branch `feat/rate-limit-operational-safety` from `develop` `924ff8f`, after
+PR #16 and PR #17 were merged. No Render configuration, production Redis,
+secrets, databases, Celery, retention settings or rate-limit thresholds were
+changed.
+
+- **Metrics endpoint protection.** `GET /api/health/metrics` now requires
+  `Authorization: Bearer <token>` with an operator token from
+  `DATALENS_METRICS_TOKEN` (32 to 512 visible ASCII characters, no spaces). The
+  token is read from the environment, validated at startup, and never stored in
+  `RateLimitConfig` or logged. Missing or invalid configuration fails closed
+  with `503`; missing, malformed, or wrong authorization returns `401` with
+  `WWW-Authenticate: Bearer`; authorized responses return `200` with
+  `Cache-Control: no-store`. Token comparison uses `hmac.compare_digest`.
+  `GET /api/health` and `GET /api/health/ready` stay public. The metrics endpoint
+  remains read-only: it creates no Redis keys and does not change metrics or
+  circuit state.
+- **Startup validation.** `load_rate_limit_config()` now validates all rate-limit
+  settings and fails startup on bad values instead of silently falling back:
+  backend, Redis URL shape when present, key prefix, maximum clients, Redis
+  timeout/retry/Retry-After values, share and compute windows and thresholds,
+  trusted proxies, and the metrics token. Windows must be at least 1 second and
+  thresholds/capacities must be positive integers. `memory` stays the default
+  backend; a valid Redis URL with `memory` is accepted because local Compose
+  keeps it available for an opt-out, while a malformed URL is rejected. Errors
+  name the setting and never print values, URLs, or credentials. Redis runtime
+  behavior remains fail closed.
+- **Alerts and runbook.** New `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md` documents
+  six vendor-neutral alert rules: sustained 503s, circuit opening/failure to
+  recover, Redis initialization failures, Redis command latency, client-index
+  exhaustion, and Redis connection failures. Each includes signal, suggested
+  warning/critical thresholds, evaluation and recovery conditions, likely
+  causes, investigation, safe mitigation, and the explicit owner placeholder
+  `RATE_LIMIT_OPERATIONS_OWNER_TBD`. Monitoring instrumentation is implemented,
+  alert rules are documented, and alert delivery is not configured or active.
+- **Tests.** New `tests/test_rate_limit_operational_safety.py` has 61 tests for
+  authorized/unauthorized/malformed/missing access, constant-time comparison,
+  secret-free logs, invalid startup settings, boundary values, secret-free
+  errors, subprocess startup failure, and read-only metrics access against real
+  Redis (no new keys, no circuit mutation). Existing observability tests now
+  authenticate the metrics endpoint. Focused rate-limit suites: **158 passed**
+  (61 new + 12 observability + 28 distributed + 57 existing). Full backend suite
+  with local Redis 7.2.5: **943 passed**, 29 existing warnings (PostgreSQL-only
+  modules excluded and not rerun).
+- **Operational gates.** Alert delivery, a monitoring collector/provider, a
+  production metrics token, a named owner, and production Redis approval are
+  still required before alerts can be called operational. No production service
+  or secret was changed.

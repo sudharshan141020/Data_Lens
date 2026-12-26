@@ -354,3 +354,47 @@ approved production Redis service.
   thresholds and production configuration are unchanged.
 - Adding Prometheus metrics, a scrape endpoint or production Redis still needs a
   separate infrastructure and approval decision.
+
+## ADR-008: Operator bearer token for metrics and strict startup validation
+
+### Context
+
+`GET /api/health/metrics` from ADR-007 was readable without authorization.
+Rate-limit configuration also used forgiving fallbacks for share/compute
+windows and thresholds, so a bad value could silently change from the intended
+setting. There is no account system, API gateway auth, or monitoring provider
+in the repository.
+
+### Decision
+
+1. Protect only `GET /api/health/metrics` with a single operator bearer token
+   from `DATALENS_METRICS_TOKEN`. The token is environment-based, 32 to 512
+   visible ASCII characters with no spaces, validated at startup, never stored
+   in `RateLimitConfig`, never logged, and compared with
+   `hmac.compare_digest`. No external authentication framework is added.
+2. Fail closed on the endpoint: an unset or invalid token returns `503`; missing,
+   malformed, or wrong authorization returns `401` with
+   `WWW-Authenticate: Bearer`. Successful responses include
+   `Cache-Control: no-store`. Liveness and readiness remain public and do not
+   depend on this token.
+3. Validate every rate-limit setting at startup and reject bad values instead
+   of falling back. Preserve the `memory` default and Redis fail-closed runtime
+   behavior. Error messages name the setting and never print values, URLs, or
+   credentials. A valid Redis URL with the `memory` backend stays accepted so
+   the Compose opt-out keeps working; a malformed URL is rejected.
+4. Keep alert rules vendor-neutral in
+   `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md`. Do not add a provider or claim alert
+   delivery until a collector, destination, owner, and production secrets are
+   configured and tested.
+
+### Consequences
+
+- Operators need a shared secret before metrics can be scraped. Rotating it
+  requires a coordinated update of the deployment and collector.
+- A missing or invalid token disables metrics but keeps liveness and readiness
+  working. There is no per-operator identity or audit trail for metrics reads.
+- Previously ignored bad rate-limit values now stop startup. Defaults and the
+  memory/Redis behavior are unchanged.
+- Alert rules are documentation only. Monitoring history, provider setup, alert
+  delivery, owner assignment, and production Redis remain separate operational
+  gates.

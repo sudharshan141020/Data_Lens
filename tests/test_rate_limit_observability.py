@@ -793,7 +793,7 @@ def test_failed_initialization_metric_and_safe_log_with_retry_real_redis(limiter
 # ---------------------------------------------------------------------------
 # health and readiness endpoints
 # ---------------------------------------------------------------------------
-def test_health_memory_is_ready_and_health_checks_do_not_spend_budget(client, monkeypatch):
+def test_health_memory_is_ready_and_health_checks_do_not_spend_budget(client, metrics_auth, monkeypatch):
     create = SlidingWindowLimiter(1, 60, role=LIMITER_ROLE_SHARE_CREATE)
     read = SlidingWindowLimiter(5, 60, role=LIMITER_ROLE_SHARE_READ)
     compute = TieredSlidingWindowLimiter(1, 100, 60, role=LIMITER_ROLE_COMPUTE)
@@ -817,22 +817,23 @@ def test_health_memory_is_ready_and_health_checks_do_not_spend_budget(client, mo
     assert diag["error_category"] is None
     assert {entry["limiter"] for entry in diag["limiters"]} == {"share_create", "share_read", "compute"}
 
-    metrics = client.get("/api/health/metrics")
+    metrics = client.get("/api/health/metrics", headers=metrics_auth)
     assert metrics.status_code == 200
+    assert metrics.headers["cache-control"] == "no-store"
     assert metrics.json() == {"rate_limit": {"counters": [], "histograms": []}}
 
     # Repeated health calls must not touch the limiter or its budget.
     for _ in range(3):
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/health/ready").status_code == 200
-        assert client.get("/api/health/metrics").status_code == 200
-    assert client.get("/api/health/metrics").json()["rate_limit"]["counters"] == []
+        assert client.get("/api/health/metrics", headers=metrics_auth).status_code == 200
+    assert client.get("/api/health/metrics", headers=metrics_auth).json()["rate_limit"]["counters"] == []
 
     payload = {"file_name": "d.csv", "kpis": {}, "v2": CLEAN_V2}
     assert client.post("/api/share", json=payload).status_code == 200
     assert client.post("/api/share", json=payload).status_code == 429
 
-    served = client.get("/api/health/metrics")
+    served = client.get("/api/health/metrics", headers=metrics_auth)
     assert served.status_code == 200
     counters = served.json()["rate_limit"]["counters"]
     by_outcome = {
@@ -844,7 +845,7 @@ def test_health_memory_is_ready_and_health_checks_do_not_spend_budget(client, mo
     assert by_outcome == {"allowed": 1, "rejected_429": 1}
 
 
-def test_health_redis_outage_keeps_liveness_and_hides_details(client, limiter_factory, monkeypatch, caplog):
+def test_health_redis_outage_keeps_liveness_and_hides_details(client, metrics_auth, limiter_factory, monkeypatch, caplog):
     port = _closed_port()
     bad_url = f"redis://:super-secret-password@127.0.0.1:{port}/0"
     create = limiter_factory(
@@ -866,7 +867,7 @@ def test_health_redis_outage_keeps_liveness_and_hides_details(client, limiter_fa
     with caplog.at_level(logging.INFO, logger="app.rate_limit"):
         live = client.get("/api/health")
         ready = client.get("/api/health/ready")
-        metrics = client.get("/api/health/metrics")
+        metrics = client.get("/api/health/metrics", headers=metrics_auth)
 
     # Liveness never depends on Redis availability.
     assert live.status_code == 200
@@ -904,7 +905,7 @@ def test_health_redis_outage_keeps_liveness_and_hides_details(client, limiter_fa
 
 
 def test_health_redis_ready_outage_and_recovery_real_redis(
-    client, limiter_factory, admin, prefix, monkeypatch
+    client, metrics_auth, limiter_factory, admin, prefix, monkeypatch
 ):
     create = limiter_factory(
         "simple", role=LIMITER_ROLE_SHARE_CREATE, limit=5, timeout_seconds=0.1, retry_seconds=0.2
@@ -940,9 +941,9 @@ def test_health_redis_ready_outage_and_recovery_real_redis(
     for _ in range(3):
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/health/ready").status_code == 200
-        assert client.get("/api/health/metrics").status_code == 200
+        assert client.get("/api/health/metrics", headers=metrics_auth).status_code == 200
     assert _keys(admin, prefix) == []
-    assert client.get("/api/health/metrics").json() == {
+    assert client.get("/api/health/metrics", headers=metrics_auth).json() == {
         "rate_limit": {"counters": [], "histograms": []}
     }
     assert compute.check("health-client") == 0.0
