@@ -122,6 +122,16 @@ async def _lifespan(_app: FastAPI):
     """
     secret_store.validate_configured()
     yield
+    for limiter in (_SHARE_CREATE_LIMITER, _SHARE_READ_LIMITER, _COMPUTE_LIMITER):
+        aclose = getattr(limiter, "aclose", None)
+        close = getattr(limiter, "close", None)
+        try:
+            if aclose is not None:
+                await aclose()
+            elif close is not None:
+                close()
+        except Exception:
+            pass
 
 
 app = FastAPI(title="DataLens", default_response_class=SafeJSONResponse, lifespan=_lifespan)
@@ -142,7 +152,8 @@ app.add_middleware(rate_limit.ShareCreateRateLimitMiddleware,
 
 # The expensive compute endpoints get a per-client and a global budget here, for
 # the same reason: a refused request must not be parsed before it is refused.
-# Registered last, so it is the outermost middleware. In memory per process.
+# Registered last, so it is the outermost middleware. Counters are in memory
+# per process by default, or shared in Redis when DATALENS_RATE_LIMIT_BACKEND=redis.
 app.add_middleware(rate_limit.ComputeRateLimitMiddleware,
                    limiter_provider=lambda: _COMPUTE_LIMITER)
 
@@ -1560,18 +1571,10 @@ class ShareCreateResponse(BaseModel):
     share_path: str
 
 
-# The two endpoints that accept a caller-supplied payload and do real work on it
-# without an account (app/rate_limit.py explains the budgets and the key).
-_SHARE_CREATE_LIMITER = rate_limit.SlidingWindowLimiter(rate_limit.SHARE_CREATE_LIMIT, rate_limit.WINDOW_SECONDS)
-_SHARE_READ_LIMITER = rate_limit.SlidingWindowLimiter(rate_limit.SHARE_READ_LIMIT, rate_limit.WINDOW_SECONDS)
-
-# One client budget and one global budget for the expensive compute routes.
-# In-memory per process (app/rate_limit.py explains the deployment limit).
-_COMPUTE_LIMITER = rate_limit.TieredSlidingWindowLimiter(
-    rate_limit.COMPUTE_CLIENT_LIMIT,
-    rate_limit.COMPUTE_GLOBAL_LIMIT,
-    rate_limit.COMPUTE_WINDOW_SECONDS,
-)
+# The two share endpoints and the compute routes share one limiter factory.
+# In-memory per process by default; set DATALENS_RATE_LIMIT_BACKEND=redis and
+# DATALENS_RATE_LIMIT_REDIS_URL to share counters across API processes.
+_SHARE_CREATE_LIMITER, _SHARE_READ_LIMITER, _COMPUTE_LIMITER = rate_limit.build_limiters()
 
 # A share response carries the shared result itself (or the column names a refusal
 # is about): neither belongs in a browser or proxy cache, where it would outlive the
@@ -1581,7 +1584,14 @@ _SHARE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
 def _enforce_rate_limit(limiter, request: Request) -> None:
-    wait = limiter.check(rate_limit.client_key(request))
+    try:
+        wait = limiter.check(rate_limit.client_key(request))
+    except rate_limit.RateLimitUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=rate_limit.UNAVAILABLE_DETAIL,
+            headers={"Retry-After": str(exc.retry_after), "Cache-Control": "no-store"},
+        ) from None
     if wait:
         seconds = rate_limit.retry_after_header(wait)
         raise HTTPException(

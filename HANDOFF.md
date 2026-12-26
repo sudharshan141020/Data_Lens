@@ -1675,3 +1675,95 @@ Existing recovery artifacts were preserved byte-for-byte.
 Remaining risks: the rate limiter is per process and resets on restart; the
 admission cap is a short `Retry-After` refusal, not a completion-time estimate;
 and a local database holds no rate-limit state shared with other workers.
+
+## Phase 2 — Distributed shared rate limiting (2026-12-26)
+
+Branch `feat/distributed-rate-limiting` from `develop` `1df81fa`. The PR #15
+in-memory limiter is preserved as the default `memory` backend. No production
+Redis was added or contacted, and Render, production secrets, databases and
+deployment settings were not changed.
+
+- **Shared backend.** `app/rate_limit.py` adds `RedisSlidingWindowLimiter` for
+  share create/read and `RedisTieredSlidingWindowLimiter` for compute per-client
+  plus global budgets. Each check runs one Lua script atomically: prune expired
+  sorted-set members using Redis `TIME`, check the client and global limits,
+  record the request only if both allow it, update the bounded client index and
+  refresh TTLs. Refused requests record nothing. Keys for one limiter share a
+  hash tag under `DATALENS_RATE_LIMIT_KEY_PREFIX`; `reset()` deletes only that
+  namespace and never runs `FLUSHDB`.
+- **Configuration.** `DATALENS_RATE_LIMIT_BACKEND=memory` (default) or `redis`;
+  `DATALENS_RATE_LIMIT_REDIS_URL` is required for Redis and accepts `redis://`,
+  `rediss://` and `unix://`; `DATALENS_RATE_LIMIT_KEY_PREFIX` (default
+  `datalens:ratelimit`); `DATALENS_RATE_LIMIT_MAX_CLIENTS` (default 10000);
+  `DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS` (0.5),
+  `DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS` (1.0) and
+  `DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS` (5). Existing share and
+  compute budgets/window settings and trusted-proxy handling are unchanged.
+  Invalid backend, missing or malformed URL, bad prefix or bad Redis timing
+  raises `RateLimitConfigurationError` at startup. Error messages name the
+  setting and never print its value or credentials.
+- **Failure policy.** Redis unavailable, timed out, returning an invalid reply
+  or failing script execution causes `RateLimitUnavailable`; middleware returns
+  `503` with `Retry-After` and `Cache-Control: no-store` before reading the body,
+  and the sync share-read handler returns the same `503`. The detail is the
+  generic `UNAVAILABLE_DETAIL`, with no host, port, URL, credential or exception
+  text. There is no memory fallback and no unlimited mode. A per-process circuit
+  breaker stays open for the retry delay after a failure, then probes Redis
+  again automatically. `app/main.py` uses async limiter checks in middleware and
+  closes Redis clients on lifespan shutdown.
+- **Deployment/config files.** `requirements.txt` lists `redis>=5.0` explicitly.
+  `.env.example` defaults to memory and documents every Redis setting. Local
+  `docker-compose.yml` defaults the API to Redis database 2 (Celery broker is 0,
+  result backend is 1); setting `DATALENS_RATE_LIMIT_BACKEND=memory` restores
+  the local single-process baseline. `render.yaml` is untouched, so Render keeps
+  the memory backend until an approved production Redis service and settings
+  change exist. The SQLite backend CI job adds a Redis 7 service and sets
+  `DATALENS_TEST_REDIS_URL=redis://localhost:6379/15` and
+  `DATALENS_TEST_REDIS_REQUIRED=1`; the PostgreSQL CI job is unchanged.
+- **Evidence.** Local Redis 7.2.5 on loopback. New
+  `tests/test_distributed_rate_limit.py` has 28 real-Redis tests: shared
+  per-client and global counters across limiter instances, concurrent atomic
+  increments, window reset and TTL expiry, bounded client index, trusted-proxy
+  handling, share limiter/middleware/read path, fail-closed 503 with hidden
+  details, timeout via real `CLIENT PAUSE` and automatic recovery, invalid and
+  missing configuration (including subprocess import failure without secret
+  leakage), and two real uvicorn API processes sharing one Redis. Focused
+  distributed plus existing share/compute rate-limit suites: **85 passed**.
+  Full backend suite with real Redis: **870 passed**, 29 existing warnings.
+  PostgreSQL job tests were not affected and were not rerun. Frontend and E2E
+  were not run (no frontend code changed). Docker/Compose CLI validation was not
+  run because Docker is not available in this workspace; `docker-compose.yml`,
+  `.github/workflows/ci.yml` and `render.yaml` parsed successfully with PyYAML.
+- **Files:** `app/rate_limit.py`, `app/main.py`, `requirements.txt`,
+  `docker-compose.yml`, `.env.example`, `.github/workflows/ci.yml`,
+  `tests/test_distributed_rate_limit.py` (new), `README.md`,
+  `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`,
+  `CHANGELOG.md`.
+
+Remaining limits: memory stays the default when Redis is not configured; Redis
+backend makes protected endpoints depend on Redis availability (fail-closed
+503); a single Redis endpoint is used with no Sentinel/cluster or persistence
+change, so Redis restart/data loss resets sliding windows; enabling Redis in
+production needs approval for a Redis service and deployment setting change.
+
+### PR #16 follow-up — atomic Redis limiter initialization (2026-12-26)
+
+- **Root cause.** `_ensure_clients` assigned `_sync_client` and `_async_client`
+  before Lua script registration and the Redis error tuple were complete. A
+  concurrent caller that read the fast path could observe missing scripts or an
+  empty error tuple, and a failure during registration could leave partial
+  clients published.
+- **Fix.** Construct and validate both Redis clients, both script registrations
+  and the error types privately, then publish one immutable `_RedisClientState`
+  under `_state_lock`. A failed build closes any created clients and leaves
+  `_clients_state` unset, so the next call retries cleanly. Read-only properties
+  keep the old private attribute names for introspection without exposing
+  partial state. Close/aclose clear the whole state together.
+- **Tests.** Added real-Redis deterministic cold-start tests in
+  `tests/test_distributed_rate_limit.py`: concurrent sync and async callers use
+  barriers/events to contend during script registration; no caller proceeds until
+  both scripts are registered and complete state is published; initialization is
+  counted once; failed initialization closes partial clients and a retry works.
+  Focused rate-limit suites: **85 passed** (28 distributed + 57 existing). Full
+  backend suite: **870 passed**, 29 existing warnings. No Render, production,
+  Celery or retention changes.

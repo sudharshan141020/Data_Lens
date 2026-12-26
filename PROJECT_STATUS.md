@@ -1,6 +1,6 @@
 # DataLens — Project Status
 
-Last reviewed: 2026-12-25
+Last reviewed: 2026-12-26
 
 ## 1. Project overview
 
@@ -455,3 +455,66 @@ PR #15 is open for review and is not merged.
   completion-time SLA. Production Celery remains disabled, and Render,
   production infrastructure, secrets, retention defaults and deployment
   settings were not changed.
+
+## Phase 2 — Distributed shared rate limiting (2026-12-26)
+
+Branch `feat/distributed-rate-limiting` from `develop` `1df81fa`. The PR #15
+in-memory limiter is preserved as the default `memory` backend. No production
+Redis service was added, and Render, production secrets, databases and
+deployment settings were not changed.
+
+- **Architecture.** `app/rate_limit.py` adds `RedisSlidingWindowLimiter` (share
+  create/read) and `RedisTieredSlidingWindowLimiter` (compute per-client plus
+  global). Both use one atomic Lua script per limiter call, Redis server `TIME`
+  for a shared clock, sorted sets for sliding windows, per-key TTLs, and a
+  bounded client index. The scripts return the allowed/refused decision and wait
+  in one round trip; refused requests record nothing. Redis keys are namespaced
+  with `DATALENS_RATE_LIMIT_KEY_PREFIX` and use hash tags so all keys for a
+  limiter share one slot. `reset()` deletes only the limiter namespace (never
+  `FLUSHDB`).
+- **Configuration.** `DATALENS_RATE_LIMIT_BACKEND=memory|redis` (default
+  `memory`), `DATALENS_RATE_LIMIT_REDIS_URL` (required for Redis; supports
+  `redis://`, `rediss://`, `unix://`), `DATALENS_RATE_LIMIT_KEY_PREFIX`,
+  `DATALENS_RATE_LIMIT_MAX_CLIENTS`, `DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS`,
+  `DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS` and
+  `DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS`. Existing client/global
+  limits and windows are unchanged. Invalid backend, missing/malformed URL, bad
+  prefix or bad Redis timing fails startup with an error that names the setting
+  and never prints its value.
+- **Fail-closed policy.** Unavailable, timed-out or malformed Redis replies
+  return `503` with `Retry-After` and `Cache-Control: no-store`, with a generic
+  detail that exposes no infrastructure or credential detail. Middleware
+  refuses before reading the body; the sync share-read path maps the same error.
+  No memory fallback and no unlimited mode. A per-process short circuit breaker
+  fails closed immediately during an outage and retries after the retry delay,
+  so recovery needs no restart.
+- **Integration.** `app/main.py` builds all three limiters with
+  `rate_limit.build_limiters()`, checks limiters through the async backend path
+  in middleware, closes Redis clients during lifespan shutdown, and maps shared
+  backend errors to `503` in the share-read handler. `requirements.txt` lists
+  `redis>=5.0` explicitly. Local `docker-compose.yml` defaults the API to Redis
+  database 2 (Celery uses 0 and 1); `.env.example` defaults to memory. The
+  backend CI job runs a Redis 7 service with `DATALENS_TEST_REDIS_URL` and
+  `DATALENS_TEST_REDIS_REQUIRED=1`.
+- **Tests.** New `tests/test_distributed_rate_limit.py`: 28 real-Redis tests
+  covering shared per-client/global budgets, atomic concurrency, window reset
+  and TTL expiry, bounded client keys, trusted-proxy behavior, share middleware,
+  fail-closed error responses, timeout and recovery, invalid/missing config,
+  cold-start sync/async initialization contention, failed-init retry, and two
+  real uvicorn API processes sharing one Redis. Local verification used Redis
+  7.2.5 on loopback. Focused suites (distributed + existing share/compute rate
+  limit): 85 passed. Full backend suite with real Redis: 870 passed, 29 existing
+  warnings. PostgreSQL job tests were not affected and were not rerun.
+- **PR #16 follow-up.** `_RedisLimiterBase` now builds Redis clients, Lua script
+  registrations and error types privately, then publishes one immutable
+  `_RedisClientState` under the lock. Failed initialization discards partial
+  clients and leaves no state, so the next call retries safely. Cold-start tests
+  use barriers/events to contend concurrent sync and async callers and verify
+  every caller sees complete state with scripts registered and no duplicate
+  initialization.
+- **Limitations.** Memory remains the default when Redis is not configured; N
+  processes each keep their own budget in that mode. Redis backend makes the
+  protected endpoints depend on Redis availability (fail-closed 503). Single
+  Redis endpoint; no Sentinel/cluster or persistence guarantee in this change.
+  Redis restart/data loss resets windows. Enabling Redis in production needs an
+  approved Redis service and deployment setting change, which was not made.

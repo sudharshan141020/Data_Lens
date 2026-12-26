@@ -19,7 +19,7 @@ marketing, education, HR, traffic, or finance data.
 
 - **What it is:** drop in a CSV or Excel file and get a report that adapts to the kind of data it sees, with a plain-English story, statistically-checked findings, and concrete next steps.
 - **No AI service behind it.** It is rule-based end to end, so there are no API keys and no per-use cost, and every number traces back to a rule or a standard statistical test.
-- **Built to be checked, not just trusted.** The newest features answer follow-up questions (*where did this change come from? is B really different from A? does this hold without the outliers?*), and are verified by tests that run the real thing: 723 backend tests, plus frontend and real-browser tests, all in CI. See [`docs/CASE_STUDY.md`](docs/CASE_STUDY.md) for what that testing caught.
+- **Built to be checked, not just trusted.** The newest features answer follow-up questions (*where did this change come from? is B really different from A? does this hold without the outliers?*), and are verified by tests that run the real thing: 870 backend tests, plus frontend and real-browser tests, all in CI. See [`docs/CASE_STUDY.md`](docs/CASE_STUDY.md) for what that testing caught.
 - **Run it:** on Windows, double-click `start.bat`. Anywhere else: `pip install -r requirements.txt`, then `python run.py`, and open <http://127.0.0.1:8000>.
 
 ---
@@ -383,13 +383,32 @@ so measure your own.
   `DATALENS_COMPUTE_CLIENT_LIMIT`, `DATALENS_COMPUTE_GLOBAL_LIMIT` and
   `DATALENS_COMPUTE_RATE_WINDOW_SECONDS`. Limits are checked before the request body is read and
   answer `429` with `Retry-After`; configure `DATALENS_TRUSTED_PROXIES` so `X-Forwarded-For` is not
-  caller-controlled. These counters are in memory per process: multiple workers or instances each
-  get their own budget, so this is not distributed protection. Request bodies are refused over
-  25MB before they are parsed (`DATALENS_MAX_BODY_MB`; uploads keep their own cap). A combined
-  upload checks the file count (at most 10) before reading and enforces the per-file cap and the
-  cumulative cap (2 x `DATALENS_MAX_FILE_MB`) while streaming, so an oversized request stops
-  part-way. Each address may hold 15MB / 20 share links out of the cache's 64MB. In the default
-  inline mode nothing is stored beyond share links, but the server does the work for every request.
+  caller-controlled. Request bodies are refused over 25MB before they are parsed
+  (`DATALENS_MAX_BODY_MB`; uploads keep their own cap). A combined upload checks the file count (at
+  most 10) before reading and enforces the per-file cap and the cumulative cap (2 x
+  `DATALENS_MAX_FILE_MB`) while streaming, so an oversized request stops part-way. Each address
+  may hold 15MB / 20 share links out of the cache's 64MB. In the default inline mode nothing is
+  stored beyond share links, but the server does the work for every request.
+- **Rate-limit backends and Redis.** The default backend (`DATALENS_RATE_LIMIT_BACKEND=memory`)
+  keeps counters in each API process: multiple workers or instances each get the full budget, so
+  that mode is not distributed protection. Set `DATALENS_RATE_LIMIT_BACKEND=redis` and
+  `DATALENS_RATE_LIMIT_REDIS_URL` to share counters across API processes and instances. Redis then
+  stores atomic sliding-window counters for the share endpoints and for compute per-client and
+  global budgets. A Lua script checks both budgets and records the request in one atomic step,
+  uses Redis `TIME` for one shared clock and sets a TTL on every key. The client index is capped by
+  `DATALENS_RATE_LIMIT_MAX_CLIENTS`; new clients over the cap are refused rather than growing Redis
+  key storage without a bound. Optional settings: `DATALENS_RATE_LIMIT_KEY_PREFIX`,
+  `DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS`, `DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS` and
+  `DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS`. **Failure policy:** Redis is not assumed to
+  be present. Selecting Redis validates configuration at startup; invalid or missing configuration
+  stops the app. If Redis is unavailable, times out or returns an invalid reply, protected requests
+  fail closed with HTTP `503`, `Retry-After` and `Cache-Control: no-store`. Failures never fall back
+  to memory counters and never allow unlimited requests. After a failure each process fails closed
+  for the retry delay, then tries Redis again automatically. The public error message is generic
+  and contains no host, port, credential or backend exception detail. The Render deployment sets no
+  Redis backend because no approved production Redis service exists; its effective backend stays
+  `memory`. The local Compose stack defaults to Redis database 2, separate from the Celery broker
+  and result backend.
 - **Queued-mode job caps (F-2) and ordering (F-4).** When queued mode is used, a new upload or a
   retry is refused with `429` when queued plus processing jobs reach
   `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` (default 100) or
@@ -470,7 +489,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 723 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 870 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 
@@ -485,6 +504,21 @@ A few tests are worth singling out because they check the *answer*, not just tha
 First run of the browser test: `cd frontend && npx playwright install chromium`.
 If you can't download browsers, point `PLAYWRIGHT_CHROMIUM_EXECUTABLE` at any Chromium/Chrome binary.
 The exported-script test needs `python` (or `python3`, or `$PYTHON`) on the PATH.
+
+**Distributed rate-limit tests.** Start a local Redis 7 server (for example
+`redis-server --port 6379 --save "" --appendonly no`) and run the real-Redis module
+with a separate logical database:
+
+```bash
+DATALENS_TEST_REDIS_URL=redis://127.0.0.1:6379/15 DATALENS_TEST_REDIS_REQUIRED=1 \
+  python -m pytest tests/test_distributed_rate_limit.py -q
+```
+
+Without `DATALENS_TEST_REDIS_URL` the module skips locally; CI sets it to a Redis 7 service and
+sets `DATALENS_TEST_REDIS_REQUIRED=1`, so missing or unreachable Redis fails instead of skipping.
+The tests use real Redis for shared per-client and global budgets, atomic concurrent increments,
+window reset and TTL expiry, bounded client keys, trusted-proxy keys, fail-closed error responses,
+timeout recovery, and two real API processes sharing one Redis.
 
 After an intentional change to the API response shape, refresh the captured fixture:
 `python scripts/regenerate_frontend_fixture.py`, then re-run `npm test`.

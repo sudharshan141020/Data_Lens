@@ -20,6 +20,9 @@ alembic>=1.13
 # ImportError('Missing redis library') on the worker's first connection, so the
 # container starts and then fails every task it is given.
 celery[redis]>=5.3
+# Shared rate-limit counters (also installed by celery[redis]; listed directly
+# because app/rate_limit.py imports the Redis client itself when enabled).
+redis>=5.0
 # S3-compatible object storage (Phase 3), boto3 is the SDK many providers speak
 boto3>=1.34
 # Secret storage — AES-256-GCM sealing for operator-provided credentials

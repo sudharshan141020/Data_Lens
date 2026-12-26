@@ -269,3 +269,44 @@ commands cannot disagree.
 - SQLite in-memory databases and other dialects are refused by `verify`
   instead of using a writable connection.
 - Legacy repair remains a separate reviewed plan; `verify` does not repair.
+
+## ADR-006: Opt-in Redis shared rate-limit backend with fail-closed outages
+
+### Context
+
+The PR #15 limiter keeps per-client and global sliding-window counters in each
+API process. Multiple API processes or instances therefore each allow the full
+budget. A shared store is needed to enforce one budget across processes, but
+Redis is not currently part of the production deployment (Render has no Redis
+service), and the application must not assume Redis is available.
+
+### Decision
+
+1. Keep the existing in-memory limiters as the default `memory` backend and
+   preserve their settings, middleware ordering, trusted-proxy client key and
+   `429` response shape.
+2. Add opt-in `redis` backend limiters. Each check is one atomic Lua script that
+   prunes by Redis `TIME`, checks the per-client and global budgets together,
+   records only allowed requests, maintains a bounded client index and sets TTLs
+   on every key. Keys are namespaced and include a hash tag.
+3. Validate Redis configuration at startup. Missing or invalid configuration
+   fails startup; Redis connection or script errors at runtime fail closed with
+   `503`, `Retry-After` and a generic detail. Do not fall back to memory and do
+   not allow unlimited requests. Keep a short per-process retry delay so the
+   process recovers automatically.
+4. Do not change Render or production deployment configuration. Enable Redis in
+   local Compose on a dedicated logical database; leave `.env.example` on memory.
+   A production Redis service and setting change need separate approval.
+5. Test against a real Redis server (single database, disposable key prefixes,
+   two real API processes, real timeout and recovery); mocked Redis does not
+   count as distributed evidence.
+
+### Consequences
+
+- Deployments with Redis configured get shared per-client and global budgets.
+- Deployments without Redis keep the previous per-process behavior, including
+  Render, until a production Redis dependency is approved.
+- With Redis enabled, the rate-limited endpoints depend on Redis availability;
+  an outage refuses those requests rather than letting them through.
+- The implementation uses one Redis endpoint and does not provide Sentinel,
+  cluster failover or persistence guarantees. Redis data loss resets windows.
