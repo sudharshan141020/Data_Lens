@@ -400,8 +400,8 @@ so measure your own.
   key storage without a bound. Optional settings: `DATALENS_RATE_LIMIT_KEY_PREFIX`,
   `DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS`, `DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS` and
   `DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS`. **Failure policy:** Redis is not assumed to
-  be present. Selecting Redis validates configuration at startup; invalid or missing configuration
-  stops the app. If Redis is unavailable, times out or returns an invalid reply, protected requests
+  be present. All rate-limit settings are validated at startup; invalid values stop the app instead
+  of falling back to a default. Selecting Redis also requires a valid URL. If Redis is unavailable, times out or returns an invalid reply, protected requests
   fail closed with HTTP `503`, `Retry-After` and `Cache-Control: no-store`. Failures never fall back
   to memory counters and never allow unlimited requests. After a failure each process fails closed
   for the retry delay, then tries Redis again automatically. The public error message is generic
@@ -417,7 +417,11 @@ so measure your own.
   (`transition` `open|retry|recovery`) and `rate_limit_client_index_exhausted_total`. Labels use
   fixed vocabularies only; no IP address, client key, header, path, Redis URL, credential or
   exception text is used as a label. `GET /api/health/metrics` returns a JSON snapshot of this
-  process's metrics; metrics reset on restart and are not aggregated across workers. Structured
+  process's metrics only with an operator bearer token from `DATALENS_METRICS_TOKEN` (32 to 512
+  visible ASCII characters, no spaces; keep it in the deployment secret store). Requests send
+  `Authorization: Bearer <token>`. If the token is unset or invalid the endpoint fails closed with
+  `503`; missing, malformed, or wrong authorization returns `401`; liveness and readiness remain
+  public. Metrics reset on restart and are not aggregated across workers. Structured
   logs use logger `app.rate_limit` with `event=... backend=... limiter=...` and safe fields.
   Successful requests are not logged; rejections, 503s, Redis failures, initialization failures,
   client-index exhaustion and circuit transitions (`event=circuit_breaker_transition
@@ -428,7 +432,9 @@ so measure your own.
   memory backend. Health endpoints are GET-only and do not spend rate-limit budgets; the readiness
   probe runs a read-only Redis `PING` and does not create rate-limit keys. No Prometheus dependency
   was added; this keeps the existing minimal dependency set. Metrics and health details are per
-  process and are not a production-readiness claim.
+  process and are not a production-readiness claim. Vendor-neutral alert definitions and the
+  response runbook are in `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md`; no alert destination or delivery
+  is configured, and no alert is actively sent.
 - **Queued-mode job caps (F-2) and ordering (F-4).** When queued mode is used, a new upload or a
   retry is refused with `429` when queued plus processing jobs reach
   `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` (default 100) or

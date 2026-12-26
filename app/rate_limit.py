@@ -49,6 +49,7 @@ handler is paid for with the parse it is supposed to prevent.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -66,30 +67,83 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 
 
-def _env_int(name: str, default: int) -> int:
-    """A positive integer from the environment, or `default` -- a bad value must
-    not stop the app from starting."""
-    try:
-        value = int(os.environ.get(name, "") or default)
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
+class RateLimitConfigurationError(ValueError):
+    """Invalid rate-limit configuration. Messages name the setting, never its value."""
 
 
-WINDOW_SECONDS = _env_int("DATALENS_RATE_WINDOW_SECONDS", 60)
-# Creating a link is the expensive one (serialise + scan + 15MB retained).
-SHARE_CREATE_LIMIT = _env_int("DATALENS_SHARE_CREATE_LIMIT", 30)
-# Reading is cheap but public, and 120 a minute is far more than a person opening
-# a link will ever use while still bounding a loop.
-SHARE_READ_LIMIT = _env_int("DATALENS_SHARE_READ_LIMIT", 120)
-# How many proxies in front append to X-Forwarded-For. 0 = no proxy trusted.
-TRUSTED_PROXIES = _env_int("DATALENS_TRUSTED_PROXIES", 0)
+DEFAULT_SHARE_WINDOW_SECONDS = 60
+DEFAULT_SHARE_CREATE_LIMIT = 30
+DEFAULT_SHARE_READ_LIMIT = 120
+DEFAULT_COMPUTE_WINDOW_SECONDS = 60
+DEFAULT_COMPUTE_CLIENT_LIMIT = 30
+DEFAULT_COMPUTE_GLOBAL_LIMIT = 120
+DEFAULT_TRUSTED_PROXIES = 0
 MAX_TRACKED_CLIENTS = 10_000   # the counter table needs a bound of its own
 
+
+def _env_positive_int_strict(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RateLimitConfigurationError(f"{name} must be a positive integer") from None
+    if value <= 0:
+        raise RateLimitConfigurationError(f"{name} must be a positive integer")
+    return value
+
+
+def _env_positive_float_strict(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RateLimitConfigurationError(f"{name} must be a positive number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise RateLimitConfigurationError(f"{name} must be a positive number")
+    return value
+
+
+def _env_nonnegative_int_strict(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RateLimitConfigurationError(f"{name} must be a non-negative integer") from None
+    if value < 0:
+        raise RateLimitConfigurationError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _env_window_seconds_strict(name: str, default: float) -> float:
+    value = _env_positive_float_strict(name, default)
+    if value < 1.0:
+        raise RateLimitConfigurationError(f"{name} must be at least 1 second")
+    return value
+
+
+# Module-level values keep existing imports working. Startup validation re-reads
+# every setting through load_rate_limit_config() and rejects bad values.
+WINDOW_SECONDS = _env_window_seconds_strict("DATALENS_RATE_WINDOW_SECONDS", DEFAULT_SHARE_WINDOW_SECONDS)
+# Creating a link is the expensive one (serialise + scan + 15MB retained).
+SHARE_CREATE_LIMIT = _env_positive_int_strict("DATALENS_SHARE_CREATE_LIMIT", DEFAULT_SHARE_CREATE_LIMIT)
+# Reading is cheap but public, and 120 a minute is far more than a person opening
+# a link will ever use while still bounding a loop.
+SHARE_READ_LIMIT = _env_positive_int_strict("DATALENS_SHARE_READ_LIMIT", DEFAULT_SHARE_READ_LIMIT)
+# How many proxies in front append to X-Forwarded-For. 0 = no proxy trusted.
+TRUSTED_PROXIES = _env_nonnegative_int_strict("DATALENS_TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES)
+
 # Expensive compute endpoints: one per-client and one global budget per window.
-COMPUTE_WINDOW_SECONDS = _env_int("DATALENS_COMPUTE_RATE_WINDOW_SECONDS", 60)
-COMPUTE_CLIENT_LIMIT = _env_int("DATALENS_COMPUTE_CLIENT_LIMIT", 30)
-COMPUTE_GLOBAL_LIMIT = _env_int("DATALENS_COMPUTE_GLOBAL_LIMIT", 120)
+COMPUTE_WINDOW_SECONDS = _env_window_seconds_strict(
+    "DATALENS_COMPUTE_RATE_WINDOW_SECONDS", DEFAULT_COMPUTE_WINDOW_SECONDS
+)
+COMPUTE_CLIENT_LIMIT = _env_positive_int_strict("DATALENS_COMPUTE_CLIENT_LIMIT", DEFAULT_COMPUTE_CLIENT_LIMIT)
+COMPUTE_GLOBAL_LIMIT = _env_positive_int_strict("DATALENS_COMPUTE_GLOBAL_LIMIT", DEFAULT_COMPUTE_GLOBAL_LIMIT)
 
 # Shared backend configuration. "memory" is the default so an app without
 # Redis (including the Render deployment) keeps its existing behaviour. Redis
@@ -101,7 +155,11 @@ DEFAULT_REDIS_RETRY_SECONDS = 1.0
 DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS = 5
 DEFAULT_KEY_PREFIX = "datalens:ratelimit"
 UNAVAILABLE_DETAIL = "Rate limiting is temporarily unavailable. Try again shortly."
+METRICS_TOKEN_ENV = "DATALENS_METRICS_TOKEN"
+METRICS_DISABLED_DETAIL = "Metrics endpoint is not configured."
+METRICS_UNAUTHORIZED_DETAIL = "Authorization required."
 _KEY_NAMESPACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_METRICS_TOKEN_RE = re.compile(r"^[\x21-\x7e]{32,512}$")
 
 # Operational metrics are low-cardinality and in-process. Labels only ever use
 # these fixed vocabularies; client keys, paths, exception messages and Redis
@@ -310,10 +368,6 @@ def record_http_unavailable(limiter, limiter_role: str, error_category: str) -> 
     )
 
 
-class RateLimitConfigurationError(ValueError):
-    """Invalid rate-limit configuration. Messages name the setting, never its value."""
-
-
 class RateLimitUnavailable(RuntimeError):
     """The shared limiter could not decide, so the caller must be refused.
 
@@ -341,6 +395,7 @@ class RateLimitConfig:
     compute_global_limit: int
     compute_window_seconds: float
     max_clients: int
+    trusted_proxies: int = DEFAULT_TRUSTED_PROXIES
     redis_url: str | None = None
     redis_timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS
     redis_retry_seconds: float = DEFAULT_REDIS_RETRY_SECONDS
@@ -348,30 +403,49 @@ class RateLimitConfig:
     key_prefix: str = DEFAULT_KEY_PREFIX
 
 
-def _env_positive_int_strict(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        raise RateLimitConfigurationError(f"{name} must be a positive integer") from None
-    if value <= 0:
-        raise RateLimitConfigurationError(f"{name} must be a positive integer")
+def _load_key_prefix_strict() -> str:
+    value = os.environ.get("DATALENS_RATE_LIMIT_KEY_PREFIX", "").strip() or DEFAULT_KEY_PREFIX
+    if not _KEY_NAMESPACE_RE.fullmatch(value):
+        raise RateLimitConfigurationError(
+            "DATALENS_RATE_LIMIT_KEY_PREFIX may contain only letters, digits, '_', '.', ':' and '-'"
+        )
     return value
 
 
-def _env_positive_float_strict(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
+def load_metrics_access_token() -> str | None:
+    """Return the operator metrics token, or None when protection is not set."""
+    raw = os.environ.get(METRICS_TOKEN_ENV, "")
+    if raw == "":
+        return None
+    if not _METRICS_TOKEN_RE.fullmatch(raw):
+        raise RateLimitConfigurationError(
+            f"{METRICS_TOKEN_ENV} must be 32 to 512 visible ASCII characters with no spaces"
+        )
+    return raw
+
+
+def metrics_authorization_state(authorization: str | None) -> str:
+    """Classify metrics authorization as disabled, unauthorized or authorized.
+
+    Tokens are compared in constant time. The supplied header and expected
+    token are never logged or returned in an error.
+    """
     try:
-        value = float(raw)
-    except ValueError:
-        raise RateLimitConfigurationError(f"{name} must be a positive number") from None
-    if not math.isfinite(value) or value <= 0:
-        raise RateLimitConfigurationError(f"{name} must be a positive number")
-    return value
+        expected = load_metrics_access_token()
+    except RateLimitConfigurationError:
+        return "disabled"
+    if expected is None:
+        return "disabled"
+    if not isinstance(authorization, str):
+        return "unauthorized"
+    scheme, separator, supplied = authorization.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not supplied:
+        return "unauthorized"
+    if supplied != supplied.strip() or any(ord(char) < 33 or ord(char) > 126 for char in supplied):
+        return "unauthorized"
+    if hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        return "authorized"
+    return "unauthorized"
 
 
 def _validate_redis_url(url: str) -> None:
@@ -396,13 +470,12 @@ def _validate_redis_url(url: str) -> None:
 
 
 def load_rate_limit_config() -> RateLimitConfig:
-    """Read and validate rate-limit configuration from the environment.
+    """Read and validate all rate-limit configuration from the environment.
 
-    Existing share/compute limit variables keep their forgiving fallback
-    behaviour. Selecting Redis is strict: an unknown backend, a missing or
-    malformed URL, an invalid key prefix or a bad Redis timing value raises
-    RateLimitConfigurationError, so the app does not start with a limiter that
-    would silently allow unlimited requests.
+    Bad values fail startup instead of falling back. Selecting Redis requires
+    a valid Redis URL, but a valid URL may stay present with the memory backend
+    because local Compose keeps it available for an opt-out. Every error names
+    the setting and never prints its value or credentials.
     """
     raw_backend = os.environ.get("DATALENS_RATE_LIMIT_BACKEND", "").strip().lower()
     backend = raw_backend or RATE_LIMIT_BACKEND_MEMORY
@@ -411,46 +484,61 @@ def load_rate_limit_config() -> RateLimitConfig:
             "DATALENS_RATE_LIMIT_BACKEND must be 'memory' or 'redis'"
         )
 
-    redis_url = None
-    timeout = DEFAULT_REDIS_TIMEOUT_SECONDS
-    retry_after_failure = DEFAULT_REDIS_RETRY_SECONDS
-    unavailable_retry_after = DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS
-    key_prefix = DEFAULT_KEY_PREFIX
-    max_clients = _env_positive_int_strict("DATALENS_RATE_LIMIT_MAX_CLIENTS", MAX_TRACKED_CLIENTS)
-
-    if backend == RATE_LIMIT_BACKEND_REDIS:
-        redis_url = os.environ.get("DATALENS_RATE_LIMIT_REDIS_URL", "").strip()
-        if not redis_url:
-            raise RateLimitConfigurationError(
-                "DATALENS_RATE_LIMIT_REDIS_URL is required when "
-                "DATALENS_RATE_LIMIT_BACKEND=redis"
-            )
+    redis_url = os.environ.get("DATALENS_RATE_LIMIT_REDIS_URL", "").strip() or None
+    if redis_url is not None:
         _validate_redis_url(redis_url)
-        key_prefix = os.environ.get("DATALENS_RATE_LIMIT_KEY_PREFIX", "").strip() or DEFAULT_KEY_PREFIX
-        if not _KEY_NAMESPACE_RE.fullmatch(key_prefix):
-            raise RateLimitConfigurationError(
-                "DATALENS_RATE_LIMIT_KEY_PREFIX may contain only letters, digits, '_', '.', ':' and '-'"
-            )
-        timeout = _env_positive_float_strict(
-            "DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS", DEFAULT_REDIS_TIMEOUT_SECONDS
+    elif backend == RATE_LIMIT_BACKEND_REDIS:
+        raise RateLimitConfigurationError(
+            "DATALENS_RATE_LIMIT_REDIS_URL is required when "
+            "DATALENS_RATE_LIMIT_BACKEND=redis"
         )
-        retry_after_failure = _env_positive_float_strict(
-            "DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS", DEFAULT_REDIS_RETRY_SECONDS
-        )
-        unavailable_retry_after = _env_positive_int_strict(
-            "DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS",
-            DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
-        )
+
+    key_prefix = _load_key_prefix_strict()
+    max_clients = _env_positive_int_strict("DATALENS_RATE_LIMIT_MAX_CLIENTS", MAX_TRACKED_CLIENTS)
+    timeout = _env_positive_float_strict(
+        "DATALENS_RATE_LIMIT_REDIS_TIMEOUT_SECONDS", DEFAULT_REDIS_TIMEOUT_SECONDS
+    )
+    retry_after_failure = _env_positive_float_strict(
+        "DATALENS_RATE_LIMIT_REDIS_RETRY_SECONDS", DEFAULT_REDIS_RETRY_SECONDS
+    )
+    unavailable_retry_after = _env_positive_int_strict(
+        "DATALENS_RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS",
+        DEFAULT_UNAVAILABLE_RETRY_AFTER_SECONDS,
+    )
+    share_create_limit = _env_positive_int_strict(
+        "DATALENS_SHARE_CREATE_LIMIT", DEFAULT_SHARE_CREATE_LIMIT
+    )
+    share_read_limit = _env_positive_int_strict(
+        "DATALENS_SHARE_READ_LIMIT", DEFAULT_SHARE_READ_LIMIT
+    )
+    share_window_seconds = _env_window_seconds_strict(
+        "DATALENS_RATE_WINDOW_SECONDS", DEFAULT_SHARE_WINDOW_SECONDS
+    )
+    compute_client_limit = _env_positive_int_strict(
+        "DATALENS_COMPUTE_CLIENT_LIMIT", DEFAULT_COMPUTE_CLIENT_LIMIT
+    )
+    compute_global_limit = _env_positive_int_strict(
+        "DATALENS_COMPUTE_GLOBAL_LIMIT", DEFAULT_COMPUTE_GLOBAL_LIMIT
+    )
+    compute_window_seconds = _env_window_seconds_strict(
+        "DATALENS_COMPUTE_RATE_WINDOW_SECONDS", DEFAULT_COMPUTE_WINDOW_SECONDS
+    )
+    trusted_proxies = _env_nonnegative_int_strict(
+        "DATALENS_TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES
+    )
+    # Validate the metrics token early without storing it in the config object.
+    load_metrics_access_token()
 
     return RateLimitConfig(
         backend=backend,
-        share_create_limit=SHARE_CREATE_LIMIT,
-        share_read_limit=SHARE_READ_LIMIT,
-        share_window_seconds=WINDOW_SECONDS,
-        compute_client_limit=COMPUTE_CLIENT_LIMIT,
-        compute_global_limit=COMPUTE_GLOBAL_LIMIT,
-        compute_window_seconds=COMPUTE_WINDOW_SECONDS,
+        share_create_limit=share_create_limit,
+        share_read_limit=share_read_limit,
+        share_window_seconds=share_window_seconds,
+        compute_client_limit=compute_client_limit,
+        compute_global_limit=compute_global_limit,
+        compute_window_seconds=compute_window_seconds,
         max_clients=max_clients,
+        trusted_proxies=trusted_proxies,
         redis_url=redis_url,
         redis_timeout_seconds=timeout,
         redis_retry_seconds=retry_after_failure,

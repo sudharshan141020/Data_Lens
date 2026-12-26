@@ -101,17 +101,26 @@ Implemented on the feature branch and covered by tests. These limits remain:
   backend is for tests and single-process development.
 - Rate-limit metrics and logs are in-process per worker. Metrics reset on
   restart, are not aggregated across API processes and are not scraped by
-  Prometheus or another monitoring system; `GET /api/health/metrics` exposes only
-  the current process's bounded JSON snapshot. No extra monitoring dependency
-  was added.
+  Prometheus or another monitoring system. `GET /api/health/metrics` exposes only
+  the current process's bounded JSON snapshot and requires an operator bearer
+  token from `DATALENS_METRICS_TOKEN`. If the token is unset or invalid the
+  endpoint fails closed with `503`; missing, malformed, or wrong authorization
+  returns `401`. Liveness and readiness stay public. No extra monitoring
+  dependency was added.
+- Alert definitions and the incident runbook are documented in
+  `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md`. No alert provider, collector,
+  destination, or delivery path is configured or tested; no alert is actively
+  sent. Alert thresholds are suggestions until a real monitoring system and an
+  operational owner exist.
 - `GET /api/health/ready` runs a read-only Redis `PING` bounded by the Redis
   timeout when a Redis backend is configured. It answers `503` while Redis is
   unreachable or the circuit is open, while `GET /api/health` remains a pure
   liveness check with `200` and no Redis call. Circuit state is per process.
   Health checks do not run limiter scripts and do not spend rate-limit budgets.
 - Rate-limit operational logs contain fixed event fields only. There is no
-  per-client audit trail, and the public diagnostics endpoints expose only fixed
-  backend/circuit/metric fields without URLs, credentials or client identifiers.
+  per-client audit trail. Liveness, readiness, and the protected metrics
+  endpoint expose only fixed backend/circuit/metric fields without URLs,
+  credentials or client identifiers.
 - Existing pandas/`dateutil` timestamp-inference warnings in
   `app/column_detector.py` and `app/semantic_roles.py` remain; they do not fail
   tests.
