@@ -181,3 +181,91 @@ current models.
   tests cover the reflection helpers, and live PostgreSQL 16 migration tests
   pass in the dedicated CI job.
 - Existing-database adoption and legacy repair stay open F-7 work.
+
+## ADR-004: Verified adoption of pre-Alembic databases
+
+- **Status:** Accepted
+- **Date:** 2026-12-21
+
+### Context
+
+Databases created before Alembic have application tables but no
+`alembic_version` table. Running `upgrade head` on them refuses, which stops
+the Docker Compose `api` and `worker` services because they wait for the
+`migrate` service. Automatically stamping those databases would hide schema
+drift. Adding a second revision while `stamp` only accepts head would also
+make later adoption harder: an old database could no longer be stamped at
+`0001_baseline`.
+
+### Decision
+
+1. Add `python -m app.migrate adopt <revision>` as the explicit adoption
+   command. `stamp <revision>` remains a compatibility alias.
+2. Resolve the expected schema for the named revision by replaying the
+   migration scripts from base through that revision into metadata. This keeps
+   `0001_baseline` verifiable after later revisions exist. A migration
+   operation that cannot be replayed fails closed; verification is never
+   weakened.
+3. Compare the complete live schema against the expected revision metadata
+   using the existing strict checks. Stamp only on an exact match. Adoption
+   writes only `alembic_version`; it never creates, drops, changes or repairs
+   application tables.
+4. Keep `upgrade head` fail-closed for existing unversioned databases by
+   default. The opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting allows a
+   Compose start to run the same verified adoption before `upgrade head`. It
+   is empty/disabled by default and cannot skip verification.
+5. Drifted legacy schemas are refused with exact differences. Legacy repair
+   is a separate reviewed plan with backup and restore checks; Stage 2A does
+   not create a repair migration or execute destructive repair.
+6. API and worker startup do not run migrations. Production Celery stays
+   disabled.
+
+### Consequences
+
+- Docker Compose fresh databases still run `upgrade head`. Existing matching
+  volumes can use explicit adoption, or the opt-in one-start setting after a
+  backup.
+- Historical `79ecdf3` and `691d48f` schemas are not compatible with the
+  baseline and are refused. Schemas created from `803e2e8` onward match the
+  baseline only if live verification finds no differences.
+- Future revisions must keep migration operations replayable for adoption
+  targets, or adoption of that revision fails closed until replay support is
+  added.
+- Production pipeline schema gating and Stage 2B remain separate work.
+
+## ADR-005: Read-only schema verification for named revisions
+
+- **Status:** Accepted
+- **Date:** 2026-12-25
+
+### Context
+
+`adopt` verifies a schema and stamps it on an exact match. Operators also need
+to inspect any database, including live production databases, without writing
+`alembic_version` or changing schema or data. Inspection must use the same
+strict comparison and the same named-revision replay as adoption so the two
+commands cannot disagree.
+
+### Decision
+
+1. Add `python -m app.migrate verify <revision>` with the same revision replay
+   and strict `schema_differences` comparison used by adoption and `check`.
+2. Use a read-only database connection: SQLite URI `mode=ro` plus `PRAGMA
+   query_only` on every connection; PostgreSQL connections with
+   `default_transaction_read_only=on`. Fail closed if read-only state cannot be
+   confirmed or the dialect is unsupported.
+3. Never call Alembic write commands, never write `alembic_version`, never
+   create, drop or alter schema objects, and never modify application data.
+   Migration replay builds metadata only and fails closed on unsupported
+   operations.
+4. Return 0 only for an exact match; return non-zero for drift, invalid
+   revisions, replay limitations or inspection errors. Redact database
+   passwords from all output.
+5. Keep `adopt` and `upgrade` safety rules and Compose defaults unchanged.
+
+### Consequences
+
+- Operators can capture exact drift differences on live databases read-only.
+- SQLite in-memory databases and other dialects are refused by `verify`
+  instead of using a writable connection.
+- Legacy repair remains a separate reviewed plan; `verify` does not repair.

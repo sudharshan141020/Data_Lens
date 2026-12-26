@@ -85,8 +85,17 @@ services:
   # Without it a stack started with DATALENS_SHARE_STORE=database has no
   # share_links table, and the first share create answers 500 ("relation does
   # not exist") instead of working. `upgrade head` is a no-op at head, so this
-  # is safe on every start. An existing database with no alembic_version table
-  # is refused, not stamped automatically; verify and stamp it by hand once.
+  # is safe on every start.
+  #
+  # Fresh empty database: `upgrade head` creates the schema.
+  # Existing unversioned database (created before Alembic): `upgrade head`
+  # refuses by default, so api and worker do not start. Back up the volume,
+  # then either run the explicit adoption once:
+  #   docker compose run --rm migrate python -m app.migrate adopt 0001_baseline
+  # or set DATALENS_MIGRATE_ADOPT_REVISION=0001_baseline in .env for one start.
+  # Both paths verify the complete existing schema against that revision and
+  # refuse drift. Never delete or reset the db_data volume to get past this.
+  # See docs/DB_ADOPTION_AND_DEPLOY.md.
   migrate:
     <<: *image
     restart: "no"
@@ -95,6 +104,9 @@ services:
         condition: service_healthy
     environment:
       <<: *db-env
+      # Opt-in and disabled by default. Empty means fail closed for an existing
+      # unversioned database; a named revision still passes full verification.
+      DATALENS_MIGRATE_ADOPT_REVISION: ${DATALENS_MIGRATE_ADOPT_REVISION:-}
     command: ["python", "-m", "app.migrate", "upgrade", "head"]
 
   api:

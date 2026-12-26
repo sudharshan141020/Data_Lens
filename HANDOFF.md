@@ -1508,11 +1508,114 @@ Remaining F-7 work: existing-database adoption/stamping, legacy drift repair
 decision, deploy-time pre-check gating, and the first real schema change
 (`client_sessions`) as separately approved Stage 2 work.
 
+## F-7 Stage 2A — existing-database adoption and Compose startup (2026-12-21)
+
+Implemented on branch `f7-stage2a-adoption-gate` (not merged; Stage 2B not
+started):
+
+- `app/migrate.py`: added `adopt <revision>` (with `stamp` kept as a
+  compatibility alias). Adoption replays the migration chain up to the named
+  revision into expected metadata, runs the full strict schema comparison
+  against that revision, and stamps only on an exact match. It preserves all
+  rows and objects and writes only `alembic_version`. The previous head-only
+  stamp restriction is removed, so `0001_baseline` remains verifiable when a
+  later revision exists. Unsupported replay operations fail closed.
+- `upgrade head` still refuses existing unversioned databases by default. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting names a revision; when set,
+  `upgrade` runs the same verified adoption before applying upgrades. Empty by
+  default; it never bypasses verification and skips fresh/versioned databases.
+- `docker-compose.yml`: the one-shot `migrate` service still runs
+  `upgrade head`; it now passes `DATALENS_MIGRATE_ADOPT_REVISION` (default
+  empty). Fresh volumes create the schema. Existing volumes need explicit
+  adoption after a backup, either with
+  `docker compose run --rm migrate python -m app.migrate adopt 0001_baseline`
+  or the opt-in one-start setting. API, worker and beat still wait for migrate
+  and never run migrations themselves.
+- Historical compatibility: `79ecdf3` had `users.is_active` and lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`;
+  `691d48f` still lacked `secret_values`; `803e2e8` onward match the baseline
+  only when live verification finds no differences. Drifted schemas are
+  refused with exact differences and need a separate reviewed repair plan.
+- Added `docs/DB_ADOPTION_AND_DEPLOY.md` and tests for fresh/opt-in Compose
+  startup, explicit adoption, data preservation, drift refusal, historical
+  legacy shapes, later revisions, repeated adoption and password redaction
+  on SQLite and PostgreSQL 16. No new schema revision, `client_sessions`,
+  repair migration, production database change, Render change or Celery
+  enablement.
+
+## F-7 Stage 2A — read-only schema verify command (2026-12-25)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR #14, not merged; Stage 2B
+not started):
+
+- `app/migrate.py`: added `verify <revision>`. It reuses the existing
+  named-revision replay and strict `schema_differences` comparison from
+  adoption, so it compares against the requested revision's schema rather
+  than always the latest models. Invalid or unreplayable revisions and
+  inspection errors fail closed with non-zero exit codes and redacted
+  passwords.
+- Strict read-only path: SQLite uses URI `mode=ro` plus `PRAGMA query_only=ON`
+  on every connection; PostgreSQL uses `default_transaction_read_only=on`.
+  Verify confirms read-only state before comparing and fails closed if it
+  cannot. It never calls `stamp`, `upgrade`, `downgrade` or repair, never
+  writes `alembic_version`, and never creates, drops or changes schema
+  objects or application data.
+- Tests cover SQLite and live PostgreSQL 16: exact baseline match, missing and
+  unexpected tables/columns, index direction/collation/predicate drift,
+  CHECK/unique/foreign-key constraint drift, invalid and unreplayable
+  revisions, password redaction, read-only enforcement and fail-closed
+  checks, existing data and `alembic_version` preservation, and named-revision
+  comparison when later revisions exist.
+- `.github/workflows/ci.yml`: PostgreSQL 16 job inventory now requires 25
+  tests and at least 9 verify tests, with zero skips/failures/errors.
+- Updated CLI documentation and examples in `README.md`,
+  `docs/DB_ADOPTION_AND_DEPLOY.md` and `docs/LEGACY_DB_REPAIR_PLANS.md`, plus
+  `DECISIONS.md` (ADR-005) and `KNOWN_ISSUES.md`. No repair migration or SQL
+  execution, no adoption safety or Compose default change, no production
+  database connection, no Stage 2B, no `client_sessions`, no retention
+  change, no production Celery enablement and no Render change.
+
+**Tests.** `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+PostgreSQL 16 CI job: 25 passed; JUnit `tests=25 verify_tests=9 failures=0
+errors=0 skipped=0`. Backend CI job: 789 passed, 29 warnings (excludes
+PostgreSQL-only module). Frontend, E2E and Docker CI checks passed.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `docs/LEGACY_DB_REPAIR_PLANS.md`,
+`DECISIONS.md`, `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.
+
+## F-7 Stage 2A — legacy database read-only verification checklist (2026-12-25)
+
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, an operator-run checklist
+  for `python -m app.migrate verify 0001_baseline`. It covers target
+  confirmation without credentials, verified backup, engine/version record,
+  read-only verify run, exact output and exit-code capture, classification
+  (matching, known legacy drift, unexpected drift), evidence for a separate
+  repair review and confirmation that nothing was stamped or changed.
+- Includes SQLite and PostgreSQL examples, safe SQLite file identification and
+  checks, and PostgreSQL password handling without shell history or log
+  exposure. It explicitly forbids `adopt`, `stamp`, `upgrade`, repair SQL and
+  destructive commands inside the checklist.
+- Linked from `README.md` and `docs/DB_ADOPTION_AND_DEPLOY.md`. Documentation
+  only: no application, migration, test, Compose or CI change, no database
+  connection or change, no repair SQL or migration, no Stage 2B and no PR #14
+  merge.
+- Documentation commit `a7650a7` CI run `51746971881` passed all 5 jobs.
+
+**Files:** `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.
+
 ## Security and availability audit priorities (2026-12-25)
 
-Branch `fix/audit-priority-security`, based on `develop`
-`a2b774fe347aeea63e1bce2eeffd6bc02e54fa6c`. PR #14 was open (not merged), and
-its head was not used as the base. Existing recovery artifacts were preserved.
+Branch `fix/audit-priority-security`. It started from `develop`
+`a2b774fe347aeea63e1bce2eeffd6bc02e54fa6c` while PR #14 was open. PR #14 merged
+during the work, so `develop` `89610d3` (the PR #14 merge) was merged into the
+feature branch without rebasing or force-pushing. PR #15 is open for review.
+Existing recovery artifacts were preserved byte-for-byte.
 
 - **Compute rate limits.** One `TieredSlidingWindowLimiter` (per client plus
   global) covers `/api/analyze`, `/api/compare`, `/api/analyze-combined`,
@@ -1549,18 +1652,21 @@ its head was not used as the base. Existing recovery artifacts were preserved.
   reading and uses `_read_combined_uploads` to enforce the per-file cap and the
   cumulative cap while streaming. Each read asks only for the bytes left before
   a cap plus one, so an oversized combined request stops part-way. Existing
-  single-upload behavior and response messages are preserved (the cumulative
+  single-upload behavior and response contracts are preserved (the cumulative
   message no longer prints an exact total because the true total is not read).
 - **CI.** The PostgreSQL 16 job runs `tests/test_migrations_postgres.py` and
-  `tests/test_jobs_postgres.py`; the SQLite backend job ignores both modules.
-- **Tests.** Focused suites passed: compute rate limits, job admission, combined
-  upload limits and existing upload/request guards. Full backend suite: **815
-  passed**, 29 existing warnings (excluding both PostgreSQL-only modules).
-  Local PostgreSQL 16.2: 15 passed (`tests/test_migrations_postgres.py` 11,
+  `tests/test_jobs_postgres.py`; its inventory check still requires 25+ total
+  tests and 9+ verify tests. The SQLite backend job ignores both PostgreSQL-only
+  modules.
+- **Tests on the merged tree.** Full backend suite: **842 passed**, 29 existing
+  warnings (excluding both PostgreSQL-only modules). Local PostgreSQL 16.2:
+  **29 passed** (`tests/test_migrations_postgres.py` 25,
   `tests/test_jobs_postgres.py` 4) using a disposable database per test. The
-  concurrency tests cover global admission, per-owner admission, and fresh
-  uploads racing retries. Frontend, E2E and Docker checks were not run because
-  no frontend, deploy or container files changed (only CI workflow config).
+  four job tests cover global admission, per-owner admission, fresh uploads
+  racing retries, and retry refusal over the cap. Focused compute rate-limit,
+  job-admission and combined-upload suites also passed. Frontend, E2E and Docker
+  checks were not run because no frontend, deploy or container files changed
+  (only CI workflow config).
 - **Unchanged.** No production database was contacted, no Render or live
   service was called, Celery was not enabled, and `render.yaml`, deployment
   settings, secrets, retention defaults and Stage 2B/`client_sessions` were not

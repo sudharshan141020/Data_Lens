@@ -330,10 +330,87 @@ checks passed. F-7 stays open for existing-database adoption/stamping, legacy
 repair migrations and startup/deploy schema enforcement. No Stage 2 work or
 `client_sessions` change was started.
 
+## F-7 Stage 2A — existing-database adoption and Compose startup (2026-12-21)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR pending review;
+Stage 2B not started):
+
+- `python -m app.migrate adopt <revision>` explicitly verifies an existing
+  unversioned database against the named revision and stamps it only on an
+  exact match. `stamp` remains a compatibility alias.
+- The expected schema for a named revision is replayed from the migration
+  chain up to that revision, so `0001_baseline` stays verifiable when later
+  revisions exist. Unsupported replay operations fail closed. Verification
+  still checks every table, column, type, default, constraint, index and
+  foreign key, including PostgreSQL collation and index semantics.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting (empty by default) lets the
+  Compose `migrate` service verify and adopt before `upgrade head`. It never
+  skips verification and does nothing to fresh or already-versioned databases.
+- Docker Compose keeps `upgrade head` as the `migrate` command. Fresh empty
+  volumes create the schema. Existing volumes need explicit adoption after a
+  backup; no volume is ever dropped, reset or overwritten automatically.
+- Historical schema inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`; `691d48f`
+  still lacked `secret_values`; schemas from `803e2e8` onward match the
+  baseline when verification finds no differences. Incompatible schemas are
+  refused and need a separate reviewed repair plan.
+- `docs/DB_ADOPTION_AND_DEPLOY.md` documents inventory, backup and restore
+  checks, fresh versus existing identification, verified adoption, drifted
+  legacy handling, migration execution, pre-deployment checks, version
+  compatibility and rollback/recovery.
+- No new schema revision, `client_sessions` work, repair migration, production
+  database change, Render change or Celery enablement.
+
+## F-7 Stage 2A — read-only schema verify command (2026-12-25)
+
+Implemented on branch `f7-stage2a-adoption-gate` (PR #14, not merged; Stage 2B
+not started):
+
+- `python -m app.migrate verify <revision>` compares the live schema with the
+  schema replayed for the named revision using the existing strict
+  comparison. It exits 0 only on an exact match and returns non-zero for
+  drift, invalid or unreplayable revisions and inspection errors, with
+  database passwords redacted.
+- Strict read-only connection path: SQLite URI `mode=ro` plus
+  `PRAGMA query_only=ON`; PostgreSQL `default_transaction_read_only=on`.
+  Verify confirms read-only state or fails closed. It never writes
+  `alembic_version`, never stamps, upgrades, downgrades or repairs, and never
+  changes schema objects or application data. It works on fresh, existing,
+  versioned and unversioned databases.
+- `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+  PostgreSQL 16 CI job (run `51746195473`): 25 passed, JUnit `tests=25
+  verify_tests=9 failures=0 errors=0 skipped=0`. Backend CI job: 789 passed,
+  29 warnings. Frontend, E2E and Docker CI checks passed.
+- Updated `README.md`, `docs/DB_ADOPTION_AND_DEPLOY.md`,
+  `docs/LEGACY_DB_REPAIR_PLANS.md`, `DECISIONS.md` (ADR-005),
+  `KNOWN_ISSUES.md`, `HANDOFF.md` and `CHANGELOG.md` with command distinction
+  and fresh/existing examples. No repair migration or SQL execution, no
+  adoption safety or Compose default change, no production database
+  connection, no Stage 2B, no `client_sessions`, no retention change, no
+  production Celery enablement and no Render change.
+
+## F-7 Stage 2A — legacy database read-only verification checklist (2026-12-25)
+
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md` with the operator-run
+  procedure for `python -m app.migrate verify 0001_baseline`: target check
+  without credentials, verified backup, engine/version record, read-only run,
+  exact output and exit-code capture, result classification, evidence for a
+  separate repair review and confirmation that no stamp or change happened.
+- Includes SQLite and PostgreSQL examples and an explicit ban on `adopt`,
+  `stamp`, `upgrade`, repair SQL and destructive commands in the checklist.
+  Documentation only; no database was connected to or modified, no repair SQL
+  or migration was created, and PR #14 stays open and unmerged.
+- CI run `51746971881` on documentation commit `a7650a7`: all 5 jobs passed.
+
 ## Security and availability audit priorities (2026-12-25)
 
-Implemented on branch `fix/audit-priority-security` from `develop`
-`a2b774fe347aeea63e1bce2eeffd6bc02e54fa6c` (PR #14 was still open, not merged):
+Implemented on branch `fix/audit-priority-security`. The branch started from
+`develop` `a2b774fe347aeea63e1bce2eeffd6bc02e54fa6c` while PR #14 was still open;
+PR #14 merged during the work, so the latest `develop` (`89610d3`, merge of
+PR #14) was merged into the feature branch without rebasing or force-pushing.
+PR #15 is open for review and is not merged.
 
 - **Compute rate limits.** `POST /api/analyze`, `/api/compare`,
   `/api/analyze-combined`, `/api/analyze-joined`, `/api/export/cleaned-csv`,
@@ -347,10 +424,10 @@ Implemented on branch `fix/audit-priority-security` from `develop`
   in memory per process, so multiple workers each keep their own budgets; this
   is not distributed rate limiting. Configuration: `DATALENS_COMPUTE_CLIENT_LIMIT`,
   `DATALENS_COMPUTE_GLOBAL_LIMIT`, `DATALENS_COMPUTE_RATE_WINDOW_SECONDS`.
-- **F-4 ordering.** `app/jobs.py` now creates job and dataset rows in one
-  admitted transaction, writes objects next, and publishes the Celery task last
-  for single, multi-input, cleaned-CSV and report export jobs. A storage or
-  publish failure removes rows, written objects and a newly created owner row.
+- **F-4 ordering.** `app/jobs.py` creates job and dataset rows in one admitted
+  transaction, writes objects next, and publishes the Celery task last for
+  single, multi-input, cleaned-CSV and report export jobs. A storage or publish
+  failure removes rows, written objects and a newly created owner row.
 - **F-2 admission cap.** Queued plus processing jobs are capped globally
   (default 100) and per owner (default 10); retries count too. The count,
   decision and insert/reset happen in one transaction guarded by a PostgreSQL
@@ -362,17 +439,19 @@ Implemented on branch `fix/audit-priority-security` from `develop`
 - **Combined upload memory protection.** `/api/analyze-combined` checks the file
   count before reading and enforces the per-file and cumulative caps chunk by
   chunk, stopping immediately when either is crossed. Existing single-file
-  capture and response messages are preserved.
+  capture and response contracts are preserved.
 - **Tests.** New `tests/test_compute_rate_limit.py`,
   `tests/test_job_admission.py`, `tests/test_jobs_postgres.py` and
   `tests/test_combined_upload_limit.py`; `tests/conftest.py` resets compute
-  counters between tests. Focused tests passed, and `tests/test_jobs_postgres.py`
-  plus `tests/test_migrations_postgres.py` passed against local PostgreSQL 16.2
-  (15 passed total). Full backend suite: **815 passed**, 29 existing warnings
-  (excluding the two PostgreSQL-only modules). Frontend/E2E/Docker were not
-  re-run because no frontend, deploy or container files changed except the CI
-  workflow.
+  counters between tests. On the merged tree, the full backend suite passed
+  **842 tests** with 29 existing warnings (excluding the two PostgreSQL-only
+  modules). Local PostgreSQL 16.2 passed **29 tests** (`tests/test_migrations_postgres.py`
+  25 and `tests/test_jobs_postgres.py` 4), including global admission, per-owner
+  admission, and upload-versus-retry concurrency races. Frontend, E2E and Docker
+  were not run because no frontend, deploy or container files changed except the
+  CI workflow.
 - **Remaining limits.** Rate limits and global compute budgets are per process
   and reset on restart. The admission cap is a queue protection, not a
   completion-time SLA. Production Celery remains disabled, and Render,
-  production infrastructure, secrets and deployment settings were not changed.
+  production infrastructure, secrets, retention defaults and deployment
+  settings were not changed.

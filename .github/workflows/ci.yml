@@ -99,11 +99,18 @@ jobs:
           failures = sum(int(suite.attrib.get("failures", 0)) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", 0)) for suite in suites)
           skipped = sum(int(suite.attrib.get("skipped", 0)) for suite in suites)
+          verify_tests = sum(
+              1
+              for suite in suites
+              for case in suite.iter("testcase")
+              if "_verify_" in case.attrib.get("name", "")
+          )
           print(
               "PostgreSQL JUnit results: "
-              f"tests={tests} failures={failures} errors={errors} skipped={skipped}"
+              f"tests={tests} verify_tests={verify_tests} "
+              f"failures={failures} errors={errors} skipped={skipped}"
           )
-          if tests < 10 or failures or errors or skipped:
+          if tests < 25 or verify_tests < 9 or failures or errors or skipped:
               raise SystemExit("PostgreSQL migration test inventory check failed")
           PY
       - uses: actions/upload-artifact@v4
