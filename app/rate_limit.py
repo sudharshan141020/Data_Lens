@@ -49,6 +49,7 @@ handler is paid for with the parse it is supposed to prevent.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -452,6 +453,17 @@ return {1, 0}
 """
 
 
+@dataclass(frozen=True)
+class _RedisClientState:
+    """Complete, immutable Redis initialization state published in one step."""
+
+    sync_client: object
+    async_client: object
+    sync_script: object
+    async_script: object
+    error_types: tuple
+
+
 class _RedisLimiterBase:
     """Shared Redis storage and fail-closed behaviour for both limiters.
 
@@ -487,52 +499,124 @@ class _RedisLimiterBase:
         self._unavailable_retry_after = max(1, int(unavailable_retry_after_seconds))
         self._open_until = 0.0
         self._state_lock = threading.Lock()
-        self._sync_client = None
-        self._async_client = None
-        self._sync_script = None
-        self._async_script = None
-        self._redis_error_types = ()
+        self._clients_state: _RedisClientState | None = None
 
-    def _ensure_clients(self):
-        if self._sync_client is not None:
-            return self._sync_client, self._async_client, self._sync_script, self._async_script
-        with self._state_lock:
-            if self._sync_client is None:
+    @property
+    def _sync_client(self):
+        state = self._clients_state
+        return state.sync_client if state is not None else None
+
+    @property
+    def _async_client(self):
+        state = self._clients_state
+        return state.async_client if state is not None else None
+
+    @property
+    def _sync_script(self):
+        state = self._clients_state
+        return state.sync_script if state is not None else None
+
+    @property
+    def _async_script(self):
+        state = self._clients_state
+        return state.async_script if state is not None else None
+
+    @property
+    def _redis_error_types(self):
+        state = self._clients_state
+        return state.error_types if state is not None else ()
+
+    @staticmethod
+    def _discard_clients(sync_client, async_client) -> None:
+        if sync_client is not None:
+            close = getattr(sync_client, "close", None)
+            if close is not None:
                 try:
-                    import redis as redis_lib
-                    import redis.asyncio as redis_async
-                except ImportError:
-                    raise RateLimitConfigurationError(
-                        "The redis package is required when DATALENS_RATE_LIMIT_BACKEND=redis"
-                    ) from None
+                    close()
+                except Exception:
+                    pass
+        if async_client is not None:
+            close = getattr(async_client, "aclose", None) or getattr(async_client, "close", None)
+            if close is not None:
                 try:
-                    sync_client = redis_lib.Redis.from_url(
-                        self._redis_url,
-                        socket_connect_timeout=self._timeout,
-                        socket_timeout=self._timeout,
-                        retry_on_timeout=False,
-                    )
-                    async_client = redis_async.Redis.from_url(
-                        self._redis_url,
-                        socket_connect_timeout=self._timeout,
-                        socket_timeout=self._timeout,
-                        retry_on_timeout=False,
-                    )
-                except ValueError:
-                    raise RateLimitConfigurationError(
-                        "DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL"
-                    ) from None
-                self._sync_client = sync_client
-                self._async_client = async_client
-                self._sync_script = sync_client.register_script(self._script)
-                self._async_script = async_client.register_script(self._script)
-                self._redis_error_types = (
+                    import asyncio
+
+                    result = close()
+                    if inspect.iscoroutine(result):
+                        try:
+                            asyncio.get_running_loop()
+                        except RuntimeError:
+                            asyncio.run(result)
+                        else:
+                            # A failed init has not opened connections; discard the
+                            # coroutine instead of leaking an un-awaited warning.
+                            result.close()
+                except Exception:
+                    pass
+
+    def _build_clients_state(self) -> _RedisClientState:
+        """Build every Redis object privately. Nothing is published on failure."""
+        sync_client = None
+        async_client = None
+        try:
+            try:
+                import redis as redis_lib
+                import redis.asyncio as redis_async
+            except ImportError:
+                raise RateLimitConfigurationError(
+                    "The redis package is required when DATALENS_RATE_LIMIT_BACKEND=redis"
+                ) from None
+            try:
+                sync_client = redis_lib.Redis.from_url(
+                    self._redis_url,
+                    socket_connect_timeout=self._timeout,
+                    socket_timeout=self._timeout,
+                    retry_on_timeout=False,
+                )
+                async_client = redis_async.Redis.from_url(
+                    self._redis_url,
+                    socket_connect_timeout=self._timeout,
+                    socket_timeout=self._timeout,
+                    retry_on_timeout=False,
+                )
+            except ValueError:
+                raise RateLimitConfigurationError(
+                    "DATALENS_RATE_LIMIT_REDIS_URL is not a valid Redis URL"
+                ) from None
+            if sync_client is None or async_client is None:
+                raise RateLimitConfigurationError("Redis client initialization failed")
+            sync_script = sync_client.register_script(self._script)
+            async_script = async_client.register_script(self._script)
+            if not callable(sync_script) or not callable(async_script):
+                raise RateLimitConfigurationError("Redis Lua script registration failed")
+            return _RedisClientState(
+                sync_client=sync_client,
+                async_client=async_client,
+                sync_script=sync_script,
+                async_script=async_script,
+                error_types=(
                     redis_lib.exceptions.RedisError,
                     OSError,
                     ValueError,
                     TypeError,
-                )
-        return self._sync_client, self._async_client, self._sync_script, self._async_script
+                ),
+            )
+        except BaseException:
+            self._discard_clients(sync_client, async_client)
+            raise
+
+    def _ensure_clients(self) -> _RedisClientState:
+        """Return complete Redis state, initializing it atomically once."""
+        state = self._clients_state
+        if state is not None:
+            return state
+        with self._state_lock:
+            state = self._clients_state
+            if state is None:
+                state = self._build_clients_state()
+                # Publish clients, scripts and error types together as one object.
+                self._clients_state = state
+            return state
 
     def _check_circuit(self) -> None:
         with self._state_lock:
@@ -561,11 +645,11 @@ class _RedisLimiterBase:
 
     def _execute_sync(self, keys, args) -> float:
         self._check_circuit()
-        sync_client, _, sync_script, _ = self._ensure_clients()
+        state = self._ensure_clients()
         try:
-            raw = sync_script(keys=keys, args=args, client=sync_client)
+            raw = state.sync_script(keys=keys, args=args, client=state.sync_client)
             wait = self._decode_result(raw)
-        except self._redis_error_types:
+        except state.error_types:
             self._record_failure()
             raise RateLimitUnavailable(self._unavailable_retry_after) from None
         self._record_success()
@@ -573,11 +657,11 @@ class _RedisLimiterBase:
 
     async def _execute_async(self, keys, args) -> float:
         self._check_circuit()
-        _, async_client, _, async_script = self._ensure_clients()
+        state = self._ensure_clients()
         try:
-            raw = await async_script(keys=keys, args=args, client=async_client)
+            raw = await state.async_script(keys=keys, args=args, client=state.async_client)
             wait = self._decode_result(raw)
-        except self._redis_error_types:
+        except state.error_types:
             self._record_failure()
             raise RateLimitUnavailable(self._unavailable_retry_after) from None
         self._record_success()
@@ -596,7 +680,8 @@ class _RedisLimiterBase:
         """Delete only this limiter namespace (never FLUSHDB; Redis may be shared)."""
         with self._state_lock:
             self._open_until = 0.0
-        sync_client = self._ensure_clients()[0]
+        state = self._ensure_clients()
+        sync_client = state.sync_client
         pattern = f"{{{self._namespace}:*"
         batch = []
         try:
@@ -607,37 +692,31 @@ class _RedisLimiterBase:
                     batch = []
             if batch:
                 sync_client.delete(*batch)
-        except self._redis_error_types:
+        except state.error_types:
             self._record_failure()
             raise RateLimitUnavailable(self._unavailable_retry_after) from None
 
     def close(self) -> None:
         with self._state_lock:
-            sync_client = self._sync_client
-            self._sync_client = None
-            self._sync_script = None
-        if sync_client is not None:
-            try:
-                sync_client.close()
-            except Exception:
-                pass
+            state = self._clients_state
+            self._clients_state = None
+        if state is not None:
+            self._discard_clients(state.sync_client, state.async_client)
 
     async def aclose(self) -> None:
         with self._state_lock:
-            sync_client = self._sync_client
-            async_client = self._async_client
-            self._sync_client = None
-            self._async_client = None
-            self._sync_script = None
-            self._async_script = None
-        if async_client is not None:
+            state = self._clients_state
+            self._clients_state = None
+        if state is None:
+            return
+        if state.async_client is not None:
             try:
-                await async_client.aclose()
+                await state.async_client.aclose()
             except Exception:
                 pass
-        if sync_client is not None:
+        if state.sync_client is not None:
             try:
-                sync_client.close()
+                state.sync_client.close()
             except Exception:
                 pass
 

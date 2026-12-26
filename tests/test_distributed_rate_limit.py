@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 import redis
+import redis.asyncio as redis_asyncio
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -306,6 +307,249 @@ def test_invalid_redis_config_stops_app_import_and_hides_the_secret():
     assert result.returncode != 0
     assert "DATALENS_RATE_LIMIT_REDIS_URL" in result.stderr
     assert "do-not-print-this" not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# cold-start initialization is atomic for concurrent sync and async callers
+# ---------------------------------------------------------------------------
+def test_cold_start_concurrent_sync_and_async_callers_see_complete_state(
+    redis_limiters, monkeypatch, prefix
+):
+    limiter = redis_limiters(100, 100, 60.0, namespace=f"{prefix}:cold-start")
+    assert limiter._clients_state is None                 # completely uninitialized
+
+    # Bypass the circuit-state lock so every caller can reach _ensure_clients
+    # and contend directly on cold-start initialization.
+    limiter._check_circuit = lambda: None
+
+    real_sync_from_url = redis.Redis.from_url
+    real_async_from_url = redis_asyncio.Redis.from_url
+    real_sync_register = redis.Redis.register_script
+    real_async_register = redis_asyncio.Redis.register_script
+
+    sync_from_url_calls = []
+    async_from_url_calls = []
+    sync_registrations = []
+    async_registrations = []
+    results = []
+    results_lock = threading.Lock()
+    errors = []
+    errors_lock = threading.Lock()
+    hook_lock = threading.Lock()
+    first_registration = {"seen": False}
+    entered = {"count": 0}
+    enough_entered = threading.Event()
+
+    num_sync = 4
+    num_async = 4
+    expected_contenders = num_sync + 1  # all sync callers plus the first async caller
+    barrier = threading.Barrier(num_sync + num_async)
+    original_ensure = limiter._ensure_clients
+
+    def tracked_ensure():
+        with hook_lock:
+            entered["count"] += 1
+            if entered["count"] >= expected_contenders:
+                enough_entered.set()
+        return original_ensure()
+
+    limiter._ensure_clients = tracked_ensure
+
+    def sync_from_url(cls, url, **kwargs):
+        sync_from_url_calls.append(url)
+        return real_sync_from_url.__func__(cls, url, **kwargs)
+
+    def async_from_url(cls, url, **kwargs):
+        async_from_url_calls.append(url)
+        return real_async_from_url.__func__(cls, url, **kwargs)
+
+    def sync_register(client, script):
+        script_obj = real_sync_register(client, script)
+        sync_registrations.append(script_obj)
+        return script_obj
+
+    def async_register(client, script):
+        script_obj = real_async_register(client, script)
+        async_registrations.append(script_obj)
+        with hook_lock:
+            first = not first_registration["seen"]
+            if first:
+                first_registration["seen"] = True
+        if first:
+            # Both real scripts are now registered, but initialization must stay
+            # private until all contenders have reached _ensure_clients.
+            assert enough_entered.wait(timeout=10), "callers did not contend on initialization"
+            assert getattr(limiter, "_clients_state", None) is None
+            assert limiter._sync_client is None and limiter._async_client is None
+            assert limiter._sync_script is None and limiter._async_script is None
+            assert limiter._redis_error_types == ()
+            assert len(sync_registrations) == 1 and len(async_registrations) == 1
+            assert callable(sync_registrations[0]) and callable(async_registrations[0])
+            with results_lock:
+                assert results == []                      # no caller proceeded yet
+        return script_obj
+
+    monkeypatch.setattr(redis.Redis, "from_url", classmethod(sync_from_url))
+    monkeypatch.setattr(redis_asyncio.Redis, "from_url", classmethod(async_from_url))
+    monkeypatch.setattr(redis.Redis, "register_script", sync_register)
+    monkeypatch.setattr(redis_asyncio.Redis, "register_script", async_register)
+
+    def verify_complete_state():
+        state = limiter._clients_state
+        assert isinstance(state, rate_limit._RedisClientState)
+        assert state.sync_client is not None and state.async_client is not None
+        assert callable(state.sync_script) and callable(state.async_script)
+        assert state.error_types
+        assert limiter._sync_client is state.sync_client
+        assert limiter._async_client is state.async_client
+        assert limiter._sync_script is state.sync_script
+        assert limiter._async_script is state.async_script
+
+    def sync_caller(index):
+        try:
+            barrier.wait(timeout=10)
+            wait = limiter.check(f"sync-{index}")
+            verify_complete_state()
+            with results_lock:
+                results.append(("sync", wait))
+        except BaseException as exc:  # noqa: BLE001 - keep thread errors for the assertion
+            with errors_lock:
+                errors.append(exc)
+
+    async def async_scenario():
+        async def async_caller(index):
+            try:
+                await asyncio.to_thread(barrier.wait, 10)
+                wait = await limiter.acheck(f"async-{index}")
+                verify_complete_state()
+                with results_lock:
+                    results.append(("async", wait))
+            except BaseException as exc:  # noqa: BLE001 - keep task errors for the assertion
+                with errors_lock:
+                    errors.append(exc)
+
+        await asyncio.gather(*(async_caller(i) for i in range(num_async)))
+
+    loop_holder = {}
+    loop_ready = threading.Event()
+    async_errors = []
+
+    def async_thread():
+        loop = asyncio.new_event_loop()
+        loop_holder["loop"] = loop
+        loop_holder["start"] = asyncio.Event()
+        asyncio.set_event_loop(loop)
+        loop_ready.set()
+        try:
+            loop.run_until_complete(loop_holder["start"].wait())
+            loop.run_until_complete(async_scenario())
+        except BaseException as exc:  # noqa: BLE001 - keep loop errors for the assertion
+            async_errors.append(exc)
+        finally:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
+
+    threads = [threading.Thread(target=sync_caller, args=(i,)) for i in range(num_sync)]
+    async_worker = threading.Thread(target=async_thread)
+    async_worker.start()
+    assert loop_ready.wait(timeout=10)
+    for thread in threads:
+        thread.start()
+    loop_holder["loop"].call_soon_threadsafe(loop_holder["start"].set)
+    for thread in threads:
+        thread.join(timeout=20)
+    async_worker.join(timeout=20)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert not async_worker.is_alive()
+    assert async_errors == []
+    assert errors == []
+    assert len(results) == num_sync + num_async
+    assert all(wait == 0.0 for _, wait in results)
+    assert {kind for kind, _ in results} == {"sync", "async"}
+    assert len(sync_from_url_calls) == 1
+    assert len(async_from_url_calls) == 1
+    assert len(sync_registrations) == 1
+    assert len(async_registrations) == 1
+
+
+def test_failed_initialization_can_retry_without_partial_state(
+    redis_limiters, monkeypatch, prefix
+):
+    limiter = redis_limiters(10, 100, 60.0, namespace=f"{prefix}:init-retry")
+    assert limiter._clients_state is None
+
+    real_sync_from_url = redis.Redis.from_url
+    real_async_from_url = redis_asyncio.Redis.from_url
+    real_async_register = redis_asyncio.Redis.register_script
+    sync_clients = []
+    async_clients = []
+    sync_closed = []
+    async_closed = []
+
+    def tracked_sync_from_url(cls, url, **kwargs):
+        client = real_sync_from_url.__func__(cls, url, **kwargs)
+        flag = {"closed": False}
+        original_close = client.close
+
+        def tracked_close():
+            flag["closed"] = True
+            return original_close()
+
+        client.close = tracked_close
+        sync_clients.append(client)
+        sync_closed.append(flag)
+        return client
+
+    def tracked_async_from_url(cls, url, **kwargs):
+        client = real_async_from_url.__func__(cls, url, **kwargs)
+        flag = {"closed": False}
+        original_aclose = client.aclose
+
+        async def tracked_aclose():
+            flag["closed"] = True
+            await original_aclose()
+
+        client.aclose = tracked_aclose
+        async_clients.append(client)
+        async_closed.append(flag)
+        return client
+
+    attempts = {"count": 0}
+
+    def flaky_async_register(client, script):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("simulated script registration failure")
+        return real_async_register(client, script)
+
+    monkeypatch.setattr(redis.Redis, "from_url", classmethod(tracked_sync_from_url))
+    monkeypatch.setattr(redis_asyncio.Redis, "from_url", classmethod(tracked_async_from_url))
+    monkeypatch.setattr(redis_asyncio.Redis, "register_script", flaky_async_register)
+
+    with pytest.raises(RuntimeError, match="simulated script registration failure"):
+        limiter.check("client-a")
+
+    assert attempts["count"] == 1
+    assert limiter._clients_state is None
+    assert limiter._sync_client is None and limiter._async_client is None
+    assert limiter._sync_script is None and limiter._async_script is None
+    assert limiter._redis_error_types == ()
+    assert len(sync_clients) == 1 and len(async_clients) == 1
+    assert sync_closed[0]["closed"] is True
+    assert async_closed[0]["closed"] is True
+
+    # The next call must initialize fresh clients and scripts without stale state.
+    assert limiter.check("client-a") == 0.0
+    assert attempts["count"] == 2
+    assert len(sync_clients) == 2 and len(async_clients) == 2
+    state = limiter._clients_state
+    assert isinstance(state, rate_limit._RedisClientState)
+    assert state.sync_client is sync_clients[1]
+    assert state.async_client is async_clients[1]
+    assert callable(state.sync_script) and callable(state.async_script)
+    assert state.error_types
+    assert limiter.check("client-a") == 0.0
 
 
 # ---------------------------------------------------------------------------

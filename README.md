@@ -19,7 +19,7 @@ marketing, education, HR, traffic, or finance data.
 
 - **What it is:** drop in a CSV or Excel file and get a report that adapts to the kind of data it sees, with a plain-English story, statistically-checked findings, and concrete next steps.
 - **No AI service behind it.** It is rule-based end to end, so there are no API keys and no per-use cost, and every number traces back to a rule or a standard statistical test.
-- **Built to be checked, not just trusted.** The newest features answer follow-up questions (*where did this change come from? is B really different from A? does this hold without the outliers?*), and are verified by tests that run the real thing: 868 backend tests, plus frontend and real-browser tests, all in CI. See [`docs/CASE_STUDY.md`](docs/CASE_STUDY.md) for what that testing caught.
+- **Built to be checked, not just trusted.** The newest features answer follow-up questions (*where did this change come from? is B really different from A? does this hold without the outliers?*), and are verified by tests that run the real thing: 870 backend tests, plus frontend and real-browser tests, all in CI. See [`docs/CASE_STUDY.md`](docs/CASE_STUDY.md) for what that testing caught.
 - **Run it:** on Windows, double-click `start.bat`. Anywhere else: `pip install -r requirements.txt`, then `python run.py`, and open <http://127.0.0.1:8000>.
 
 ---
@@ -489,7 +489,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 868 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 870 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 

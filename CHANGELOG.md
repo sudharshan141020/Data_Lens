@@ -2384,3 +2384,27 @@ available in the workspace, though `docker-compose.yml`,
 `docker-compose.yml`, `.env.example`, `.github/workflows/ci.yml`,
 `tests/test_distributed_rate_limit.py` (new), `README.md`, `PROJECT_STATUS.md`,
 `KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — PR #16 follow-up: atomic Redis limiter initialization
+
+**Why.** Concurrent sync and async callers could observe partial Redis
+initialization because `_sync_client` was published before script registrations
+and the error tuple were complete. A failed registration could also leave
+partially published clients behind.
+
+**What changed.** `_RedisLimiterBase._ensure_clients` now builds both clients,
+both Lua script registrations and the error tuple privately, validates them,
+then publishes one immutable `_RedisClientState` under the lock. Failed builds
+close created clients and leave no state so a retry starts fresh. Close/aclose
+clear the whole state together; read-only properties keep the old private
+attribute names without exposing partial state. Redis behavior, limits,
+fail-closed handling and memory backend are unchanged.
+
+**Tests.** Added deterministic real-Redis cold-start concurrency and
+failed-initialization retry tests using barriers/events. Focused rate-limit
+suites: **85 passed** (28 real-Redis). Full backend suite with real Redis:
+**870 passed**, 29 existing warnings. PostgreSQL tests were unaffected and not
+rerun.
+
+**Files:** `app/rate_limit.py`, `tests/test_distributed_rate_limit.py`,
+`README.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `CHANGELOG.md`.

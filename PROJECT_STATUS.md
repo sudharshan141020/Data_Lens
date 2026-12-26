@@ -496,14 +496,22 @@ deployment settings were not changed.
   database 2 (Celery uses 0 and 1); `.env.example` defaults to memory. The
   backend CI job runs a Redis 7 service with `DATALENS_TEST_REDIS_URL` and
   `DATALENS_TEST_REDIS_REQUIRED=1`.
-- **Tests.** New `tests/test_distributed_rate_limit.py`: 26 real-Redis tests
+- **Tests.** New `tests/test_distributed_rate_limit.py`: 28 real-Redis tests
   covering shared per-client/global budgets, atomic concurrency, window reset
   and TTL expiry, bounded client keys, trusted-proxy behavior, share middleware,
-  fail-closed error responses, timeout and recovery, invalid/missing config, and
-  two real uvicorn API processes sharing one Redis. Local verification used Redis
+  fail-closed error responses, timeout and recovery, invalid/missing config,
+  cold-start sync/async initialization contention, failed-init retry, and two
+  real uvicorn API processes sharing one Redis. Local verification used Redis
   7.2.5 on loopback. Focused suites (distributed + existing share/compute rate
-  limit): 83 passed. Full backend suite with real Redis: 868 passed, 29 existing
+  limit): 85 passed. Full backend suite with real Redis: 870 passed, 29 existing
   warnings. PostgreSQL job tests were not affected and were not rerun.
+- **PR #16 follow-up.** `_RedisLimiterBase` now builds Redis clients, Lua script
+  registrations and error types privately, then publishes one immutable
+  `_RedisClientState` under the lock. Failed initialization discards partial
+  clients and leaves no state, so the next call retries safely. Cold-start tests
+  use barriers/events to contend concurrent sync and async callers and verify
+  every caller sees complete state with scripts registered and no duplicate
+  initialization.
 - **Limitations.** Memory remains the default when Redis is not configured; N
   processes each keep their own budget in that mode. Redis backend makes the
   protected endpoints depend on Redis availability (fail-closed 503). Single

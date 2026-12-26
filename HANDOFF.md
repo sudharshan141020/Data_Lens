@@ -1721,15 +1721,15 @@ deployment settings were not changed.
   `DATALENS_TEST_REDIS_URL=redis://localhost:6379/15` and
   `DATALENS_TEST_REDIS_REQUIRED=1`; the PostgreSQL CI job is unchanged.
 - **Evidence.** Local Redis 7.2.5 on loopback. New
-  `tests/test_distributed_rate_limit.py` has 26 real-Redis tests: shared
+  `tests/test_distributed_rate_limit.py` has 28 real-Redis tests: shared
   per-client and global counters across limiter instances, concurrent atomic
   increments, window reset and TTL expiry, bounded client index, trusted-proxy
   handling, share limiter/middleware/read path, fail-closed 503 with hidden
   details, timeout via real `CLIENT PAUSE` and automatic recovery, invalid and
   missing configuration (including subprocess import failure without secret
   leakage), and two real uvicorn API processes sharing one Redis. Focused
-  distributed plus existing share/compute rate-limit suites: **83 passed**.
-  Full backend suite with real Redis: **868 passed**, 29 existing warnings.
+  distributed plus existing share/compute rate-limit suites: **85 passed**.
+  Full backend suite with real Redis: **870 passed**, 29 existing warnings.
   PostgreSQL job tests were not affected and were not rerun. Frontend and E2E
   were not run (no frontend code changed). Docker/Compose CLI validation was not
   run because Docker is not available in this workspace; `docker-compose.yml`,
@@ -1745,3 +1745,25 @@ backend makes protected endpoints depend on Redis availability (fail-closed
 503); a single Redis endpoint is used with no Sentinel/cluster or persistence
 change, so Redis restart/data loss resets sliding windows; enabling Redis in
 production needs approval for a Redis service and deployment setting change.
+
+### PR #16 follow-up — atomic Redis limiter initialization (2026-12-26)
+
+- **Root cause.** `_ensure_clients` assigned `_sync_client` and `_async_client`
+  before Lua script registration and the Redis error tuple were complete. A
+  concurrent caller that read the fast path could observe missing scripts or an
+  empty error tuple, and a failure during registration could leave partial
+  clients published.
+- **Fix.** Construct and validate both Redis clients, both script registrations
+  and the error types privately, then publish one immutable `_RedisClientState`
+  under `_state_lock`. A failed build closes any created clients and leaves
+  `_clients_state` unset, so the next call retries cleanly. Read-only properties
+  keep the old private attribute names for introspection without exposing
+  partial state. Close/aclose clear the whole state together.
+- **Tests.** Added real-Redis deterministic cold-start tests in
+  `tests/test_distributed_rate_limit.py`: concurrent sync and async callers use
+  barriers/events to contend during script registration; no caller proceeds until
+  both scripts are registered and complete state is published; initialization is
+  counted once; failed initialization closes partial clients and a retry works.
+  Focused rate-limit suites: **85 passed** (28 distributed + 57 existing). Full
+  backend suite: **870 passed**, 29 existing warnings. No Render, production,
+  Celery or retention changes.
