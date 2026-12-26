@@ -90,14 +90,16 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePath
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 
-from app import storage
-from app.database import session_scope
+from app import client_session, storage
+from app.database import SessionLocal, session_scope
 from app.models import STAGES, AnalysisJob, Dataset, JobStatus, JobType, User
 
 logger = logging.getLogger(__name__)
@@ -184,6 +186,109 @@ class QueueUnavailable(RuntimeError):
     """
 
 
+class JobLimitExceeded(RuntimeError):
+    """Too many queued or processing jobs; nothing was accepted.
+
+    Raised before a row or object is written, so the caller can answer 429 and
+    the client can retry later without leaving a job, dataset, object, cookie or
+    newly minted owner row behind.
+    """
+
+
+# F-2: queued and processing jobs both occupy a worker slot, so both count.
+OUTSTANDING_STATUSES = (JobStatus.QUEUED, JobStatus.PROCESSING)
+MAX_OUTSTANDING_GLOBAL_ENV = "DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL"
+MAX_OUTSTANDING_PER_OWNER_ENV = "DATALENS_MAX_OUTSTANDING_JOBS_PER_OWNER"
+DEFAULT_MAX_OUTSTANDING_GLOBAL = 100
+DEFAULT_MAX_OUTSTANDING_PER_OWNER = 10
+OUTSTANDING_JOBS_MESSAGE = (
+    "Too many jobs are already waiting or running. Wait for one to finish, then try again."
+)
+# One transaction-scoped PostgreSQL advisory lock serializes the admission check
+# and insert. The lock is released automatically on commit or rollback.
+ADMISSION_LOCK_KEY = 0x446174614C656E73
+_SQLITE_ADMISSION_LOCK = threading.Lock()
+
+
+def _positive_int_from_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("%s=%r is not an integer; using %s", name, raw, default)
+        return default
+    if value <= 0:
+        logger.warning("%s=%r is not positive; using %s", name, raw, default)
+        return default
+    return value
+
+
+def max_outstanding_global() -> int:
+    return _positive_int_from_env(MAX_OUTSTANDING_GLOBAL_ENV, DEFAULT_MAX_OUTSTANDING_GLOBAL)
+
+
+def max_outstanding_per_owner() -> int:
+    return _positive_int_from_env(MAX_OUTSTANDING_PER_OWNER_ENV, DEFAULT_MAX_OUTSTANDING_PER_OWNER)
+
+
+@contextmanager
+def _admission_session():
+    """One transaction that holds the admission lock until it commits.
+
+    PostgreSQL uses a transaction-scoped advisory lock, so concurrent API
+    processes and workers run the count and insert one at a time. SQLite (tests
+    and local single-process runs) holds a process lock and reserves the write
+    transaction with BEGIN IMMEDIATE. The lock is released only after commit or
+    rollback, so a refused request cannot leave a partial write.
+    """
+    session = SessionLocal()
+    sqlite_lock = None
+    try:
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": ADMISSION_LOCK_KEY}
+            )
+        elif dialect == "sqlite":
+            sqlite_lock = _SQLITE_ADMISSION_LOCK
+            sqlite_lock.acquire()
+            session.execute(text("BEGIN IMMEDIATE"))
+        else:
+            raise RuntimeError(f"job admission locking is not implemented for {dialect!r}")
+        yield session
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+        if sqlite_lock is not None:
+            sqlite_lock.release()
+
+
+def _check_admission(session, owner_id: str) -> None:
+    """Refuse when this insert or retry would exceed either outstanding cap."""
+    global_limit = max_outstanding_global()
+    per_owner_limit = max_outstanding_per_owner()
+    global_count = session.execute(
+        select(func.count()).select_from(AnalysisJob).where(
+            AnalysisJob.status.in_(OUTSTANDING_STATUSES)
+        )
+    ).scalar_one()
+    if global_count >= global_limit:
+        raise JobLimitExceeded(OUTSTANDING_JOBS_MESSAGE)
+    owner_count = session.execute(
+        select(func.count()).select_from(AnalysisJob).where(
+            AnalysisJob.status.in_(OUTSTANDING_STATUSES),
+            AnalysisJob.owner_id == str(owner_id),
+        )
+    ).scalar_one()
+    if owner_count >= per_owner_limit:
+        raise JobLimitExceeded(OUTSTANDING_JOBS_MESSAGE)
+
+
 # What the client is told to wait between polls. One second is enough to feel
 # live without turning polling into a load source.
 POLL_AFTER_SECONDS = 1.0
@@ -254,9 +359,13 @@ def _enqueue(job_id: str, job_type: str) -> None:
 
 
 def _discard_unpublished(
-    job_id: str, upload_uris: list[str], dataset_ids: list[str]
+    job_id: str,
+    upload_uris: list[str],
+    dataset_ids: list[str],
+    owner_id: str | None = None,
+    owner_created: bool = False,
 ) -> AnalysisJob | None:
-    """Undo an accepted job whose publish failed.
+    """Undo an accepted job whose object write or publish failed.
 
     The delete is conditional on the row still being ``queued``: a publish can
     report an error (a dropped connection) after the message actually reached
@@ -267,7 +376,9 @@ def _discard_unpublished(
 
     The rows go before the files: a worker that picks the message up now finds
     no job, ``claim`` raises ``LookupError`` and the task drops without ever
-    reading an input that is being removed.
+    reading an input that is being removed. If this request also created the
+    anonymous owner row, that row is removed too when no job or dataset still
+    names it, so a refused write leaves no orphan owner behind.
     """
     with session_scope() as session:
         removed = session.execute(
@@ -289,6 +400,23 @@ def _discard_unpublished(
                 .where(Dataset.id.in_([str(i) for i in dataset_ids]))
                 .execution_options(synchronize_session=False)
             )
+        if owner_created and owner_id:
+            remaining_jobs = session.execute(
+                select(func.count()).select_from(AnalysisJob).where(
+                    AnalysisJob.owner_id == str(owner_id)
+                )
+            ).scalar_one()
+            remaining_datasets = session.execute(
+                select(func.count()).select_from(Dataset).where(
+                    Dataset.owner_id == str(owner_id)
+                )
+            ).scalar_one()
+            if remaining_jobs == 0 and remaining_datasets == 0:
+                session.execute(
+                    delete(User)
+                    .where(User.id == str(owner_id))
+                    .execution_options(synchronize_session=False)
+                )
 
     for upload_uri in upload_uris:
         try:
@@ -304,15 +432,16 @@ def _discard_unpublished(
 
 
 def _store_input(owner_id: str, key: str, filename: str, raw: bytes) -> tuple[str, Dataset]:
-    """Write one uploaded file and return its URI plus an unsaved Dataset row.
+    """Return the URI and unsaved Dataset row for one upload, without writing it.
 
-    ``key`` names the object inside the owner's storage space: the job id for a
-    single upload, or ``<job id>-<index>`` for a job that holds several, so two
-    uploads with the same filename cannot overwrite each other.
+    The row commits first (F-4), then the caller writes the bytes to the URI,
+    and only then publishes the task. ``key`` names the object inside the
+    owner's storage space: the job id for a single upload, or
+    ``<job id>-<index>`` for a job that holds several, so two uploads with the
+    same filename cannot overwrite each other.
     """
     dataset_id = str(uuid.uuid4())
     uri = storage.storage_uri_for_upload(filename, owner_id, key)
-    storage.write_dataset_file(uri, raw, len(raw))
     dataset = Dataset(
         id=dataset_id,
         owner_id=owner_id,
@@ -326,8 +455,59 @@ def _store_input(owner_id: str, key: str, filename: str, raw: bytes) -> tuple[st
     return uri, dataset
 
 
-def _publish(job: AnalysisJob, upload_uris: list[str], dataset_ids: list[str]) -> AnalysisJob:
-    """Publish a committed job, undoing both rows and the files if it is refused."""
+def _accept_job(
+    job: AnalysisJob,
+    datasets: list[Dataset],
+    writes: list[tuple[str, object]],
+    owner_id: str,
+) -> AnalysisJob:
+    """Commit rows, write objects, then publish: the F-4 ordering for every job.
+
+    The admission check, the optional new owner row, the dataset rows and the
+    job row commit in one locked transaction. No object exists yet, so a
+    refused request has written nothing outside that transaction. Objects are
+    written next; if a write fails, the rows are removed and any object already
+    written is deleted. The publish is last, so a worker can never receive a
+    task whose rows or files are missing.
+    """
+    with _admission_session() as session:
+        _check_admission(session, owner_id)
+        owner_created = client_session.ensure_owner_in_session(session, owner_id)
+        if datasets:
+            session.add_all(datasets)
+        session.add(job)
+
+    attempted: list[str] = []
+    try:
+        for uri, write in writes:
+            attempted.append(uri)
+            write()
+    except Exception:
+        _discard_unpublished(
+            str(job.id),
+            attempted,
+            [str(dataset.id) for dataset in datasets],
+            owner_id=owner_id,
+            owner_created=owner_created,
+        )
+        raise
+    return _publish(
+        job,
+        [uri for uri, _write in writes],
+        [str(dataset.id) for dataset in datasets],
+        owner_id=owner_id,
+        owner_created=owner_created,
+    )
+
+
+def _publish(
+    job: AnalysisJob,
+    upload_uris: list[str],
+    dataset_ids: list[str],
+    owner_id: str | None = None,
+    owner_created: bool = False,
+) -> AnalysisJob:
+    """Publish a committed job, undoing its rows and files if it is refused."""
     try:
         _enqueue(str(job.id), job.job_type)
     except Exception as exc:  # noqa: BLE001 - every publish failure means the same thing here
@@ -336,7 +516,10 @@ def _publish(job: AnalysisJob, upload_uris: list[str], dataset_ids: list[str]) -
         logger.warning(
             "could not publish %s job %s; discarding it", job.job_type, job.id, exc_info=True
         )
-        running = _discard_unpublished(str(job.id), upload_uris, dataset_ids)
+        running = _discard_unpublished(
+            str(job.id), upload_uris, dataset_ids,
+            owner_id=owner_id, owner_created=owner_created,
+        )
         if running is not None:
             return running
         raise QueueUnavailable(
@@ -349,15 +532,14 @@ def _publish(job: AnalysisJob, upload_uris: list[str], dataset_ids: list[str]) -
 def enqueue_analysis(
     raw: bytes, filename: str, column_overrides: str | None, owner_id: str
 ) -> AnalysisJob:
-    """Store the upload, create the dataset and job rows, and publish the job.
+    """Create the dataset and job rows, store the upload, and publish the job.
 
-    The order matters: the upload and both rows are committed before the task is
-    published, because a worker can pick the task up the instant it is queued
-    and must find a job whose dataset names a file that already exists.
-
-    ``owner_id`` is the anonymous session that made the request. The caller has
-    already created its ``User`` row (``client_session.ensure_owner``); nothing
-    here invents an owner.
+    The order is fixed (F-4): the admission check and both rows commit first,
+    the file is written second, and the task is published last. A worker can
+    never pick up a task whose row or file is missing. ``owner_id`` is the
+    anonymous session that made the request; if its row does not exist yet it is
+    created in the same admission transaction, so a refused request leaves no
+    orphan owner.
     """
     job_id = str(uuid.uuid4())
     upload_uri, dataset = _store_input(owner_id, job_id, filename, raw)
@@ -376,12 +558,11 @@ def enqueue_analysis(
             "upload_uri": upload_uri,
         },
     )
-    # One commit for both rows: a job never names a dataset that does not exist,
-    # and a dataset never outlives a job that was never accepted.
-    with session_scope() as session:
-        session.add(dataset)
-        session.add(job)
-    return _publish(job, [upload_uri], [str(dataset.id)])
+    writes = [(
+        upload_uri,
+        lambda uri=upload_uri: storage.write_dataset_file(uri, raw, len(raw)),
+    )]
+    return _accept_job(job, [dataset], writes, owner_id)
 
 
 MULTI_INPUT_JOB_TYPES = frozenset(
@@ -395,19 +576,20 @@ def enqueue_multi(job_type: str, files: list[tuple[str, bytes]], owner_id: str) 
     Every file is stored as its own dataset, so each input is listed and owned
     exactly like a single upload; the job holds all of them in ``config`` in the
     order the request sent them, and its single ``dataset_id`` names the first.
-    The row, the datasets and the objects are written the same way for a
-    comparison, a combined analysis and a joined analysis; only the job type
-    (and therefore the worker task) differs.
+    Rows commit before any object is written, and objects are written before the
+    task is published (F-4).
     """
     if job_type not in MULTI_INPUT_JOB_TYPES:
         raise ValueError(f"{job_type} is not a multi-input job type")
     job_id = str(uuid.uuid4())
     datasets: list[Dataset] = []
     inputs: list[dict] = []
+    writes: list[tuple[str, object]] = []
     for index, (filename, raw) in enumerate(files):
         uri, dataset = _store_input(owner_id, f"{job_id}-{index}", filename, raw)
         datasets.append(dataset)
         inputs.append({"uri": uri, "dataset_id": str(dataset.id), "filename": filename})
+        writes.append((uri, lambda uri=uri, raw=raw: storage.write_dataset_file(uri, raw, len(raw))))
     job = AnalysisJob(
         id=job_id,
         owner_id=owner_id,
@@ -418,12 +600,7 @@ def enqueue_multi(job_type: str, files: list[tuple[str, bytes]], owner_id: str) 
         current_stage=STAGES[JobStatus.QUEUED],
         config={"uploads": inputs, "filenames": [name for name, _raw in files]},
     )
-    with session_scope() as session:
-        session.add_all(datasets)
-        session.add(job)
-    return _publish(
-        job, [item["uri"] for item in inputs], [item["dataset_id"] for item in inputs]
-    )
+    return _accept_job(job, datasets, writes, owner_id)
 
 
 def enqueue_compare(files: list[tuple[str, bytes]], owner_id: str) -> AnalysisJob:
@@ -446,7 +623,13 @@ def enqueue_cleaned_csv(raw: bytes, filename: str, owner_id: str) -> AnalysisJob
     job_id = str(uuid.uuid4())
     uri, dataset = _store_input(owner_id, job_id, filename, raw)
     inputs = [{"uri": uri, "dataset_id": str(dataset.id), "filename": filename}]
-    return _export_job(JobType.EXPORT_CLEANED_CSV, filename, job_id, owner_id, inputs, [dataset])
+    writes = [(
+        uri,
+        lambda uri=uri: storage.write_dataset_file(uri, raw, len(raw)),
+    )]
+    return _export_job(
+        JobType.EXPORT_CLEANED_CSV, filename, job_id, owner_id, inputs, [dataset], writes
+    )
 
 
 def enqueue_report(job_type: str, filename: str, payload: bytes, owner_id: str) -> AnalysisJob:
@@ -454,14 +637,17 @@ def enqueue_report(job_type: str, filename: str, payload: bytes, owner_id: str) 
 
     The payload is stored like any other job input so the worker — a separate
     process — can read it. It gets no Dataset row because it is an analysis
-    result, not an uploaded dataset.
+    result, not an uploaded dataset. The row commits before the payload object
+    is written, and the task is published last (F-4).
     """
     job_id = str(uuid.uuid4())
-    uri = storage.store_object(
-        EXPORT_NAMESPACE, f"{job_id}/input.json", payload, content_type="application/json"
-    )
+    uri = storage.object_uri_for(EXPORT_NAMESPACE, f"{job_id}/input.json")
     inputs = [{"uri": uri, "dataset_id": None, "filename": f"{job_id}.json"}]
-    return _export_job(job_type, filename, job_id, owner_id, inputs, [])
+    writes = [(
+        uri,
+        lambda uri=uri: storage.write_object(uri, payload, "application/json"),
+    )]
+    return _export_job(job_type, filename, job_id, owner_id, inputs, [], writes)
 
 
 def _export_job(
@@ -471,9 +657,9 @@ def _export_job(
     owner_id: str,
     inputs: list[dict],
     datasets: list[Dataset],
+    writes: list[tuple[str, object]],
 ) -> AnalysisJob:
-    """Commit and publish an export job around inputs ``enqueue_cleaned_csv``
-    (one upload) or ``enqueue_report`` (one stored payload) already prepared."""
+    """Commit, store and publish an export job around prepared inputs."""
     job = AnalysisJob(
         id=job_id,
         owner_id=owner_id,
@@ -488,10 +674,7 @@ def _export_job(
             "uploads": inputs,
         },
     )
-    with session_scope() as session:
-        session.add_all(datasets)
-        session.add(job)
-    return _publish(job, [item["uri"] for item in inputs], [str(d.id) for d in datasets])
+    return _accept_job(job, datasets, writes, owner_id)
 
 
 def _mark_published(job_id: str) -> None:
@@ -768,10 +951,27 @@ def retry_job(job_id: str, owner_id: str) -> AnalysisJob:
         if not storage.object_exists(uri):
             raise JobConflict(RETRY_UPLOAD_GONE)
 
-    config = dict(previous["config"])
-    config.pop(PUBLISHED_CONFIG_KEY, None)
     now = _now()
-    with session_scope() as session:
+    # A retry takes an outstanding slot just like a fresh upload, so the cap
+    # check and the failed -> queued reset happen in the same locked transaction.
+    with _admission_session() as session:
+        job = session.get(AnalysisJob, str(job_id))
+        if job is None or job.owner_id != str(owner_id):
+            raise LookupError(f"No analysis job {job_id}")
+        if job.status != JobStatus.FAILED:
+            raise JobConflict("This job is no longer failed, so it was not retried.")
+        job_type = job.job_type
+        if not _job_inputs(job):
+            raise JobConflict(RETRY_UPLOAD_GONE)
+        previous = {
+            "config": dict(job.config or {}),
+            "error_info": dict(job.error_info) if job.error_info else None,
+            "completed_at": job.completed_at,
+            "retry_count": job.retry_count,
+        }
+        config = dict(previous["config"])
+        config.pop(PUBLISHED_CONFIG_KEY, None)
+        _check_admission(session, owner_id)
         changed = session.execute(
             update(AnalysisJob)
             .where(

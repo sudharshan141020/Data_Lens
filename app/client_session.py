@@ -241,6 +241,33 @@ def _validated_owner_expiry(user: User, owner_id: str) -> datetime:
     return session_expires_at(user.created_at)
 
 
+def ensure_owner_in_session(session, owner_id: str) -> bool:
+    """Create the session's owner row inside the caller's transaction.
+
+    Returns True when this call inserted the row, False when it already existed.
+    The admission cap and the owner row commit together, so a refused request
+    leaves no owner behind. An existing row must still be this exact anonymous
+    session account; anything else fails closed.
+    """
+    user = session.get(User, owner_id)
+    if user is None:
+        user = User(
+            id=owner_id,
+            email=_anonymous_email(owner_id),
+            password_hash=PASSWORD_HASH,
+        )
+        session.add(user)
+        session.flush()
+        return True
+    _validated_owner_expiry(user, owner_id)
+    return False
+
+
+def new_session_max_age_seconds() -> int:
+    """The cookie lifetime for a session about to be created."""
+    return max(1, math.ceil(_session_hours() * 3600))
+
+
 def ensure_owner(owner_id: str) -> datetime:
     """Create the session's owner row once and return its UTC expiry.
 

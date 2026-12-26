@@ -21,10 +21,10 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest tests/ -q --ignore=tests/test_migrations_postgres.py
+      - run: python -m pytest tests/ -q --ignore=tests/test_migrations_postgres.py --ignore=tests/test_jobs_postgres.py
 
   migrations-postgres:
-    name: PostgreSQL 16 migration tests
+    name: PostgreSQL 16 migration and job tests
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -83,9 +83,9 @@ jobs:
           else:
               raise SystemExit(f"PostgreSQL did not become ready: {last_error}")
           PY
-      - name: Run PostgreSQL 16 migration tests
+      - name: Run PostgreSQL 16 tests
         run: |
-          python -m pytest tests/test_migrations_postgres.py -q \
+          python -m pytest tests/test_migrations_postgres.py tests/test_jobs_postgres.py -q \
             --junitxml=postgres-junit.xml
       - name: Verify PostgreSQL test inventory from JUnit
         if: always()

@@ -214,16 +214,39 @@ def read_dataset_file(uri: str) -> bytes:
     return _local_read(uri)
 
 
+def object_uri_for(bucket: str, key: str) -> str:
+    """The URI ``store_object`` would use, without writing anything yet.
+
+    A queued write needs the URI in its row before the object exists: the row
+    commits first, the object is written second, and only then is the task
+    published (F-4). ``bucket`` is a logical namespace (``shares``,
+    ``exports``), not an S3 bucket.
+    """
+    logical = _safe_key(bucket)
+    object_key = _safe_key(f"{logical}/{key}" if logical else key)
+    if backend_name() == "s3":
+        return _s3_uri_for_key(object_key)
+    return LOCAL_SCHEME + object_key
+
+
+def write_object(uri: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+    """Write an object at a URI returned by ``object_uri_for`` or ``store_object``."""
+    if isinstance(uri, str) and uri.startswith(S3_SCHEME):
+        client = _s3_client()["client"]
+        bucket, key = _s3_parse(uri)
+        client.put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type)
+        return uri
+    if isinstance(uri, str) and uri.startswith(LOCAL_SCHEME):
+        return _local_write(uri, data)
+    raise ValueError(f"Not a storage object URI: {uri!r}")
+
+
 def store_object(bucket: str, key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
     """Store an arbitrary object (analysis result, export artifact) and return
     its URI. ``bucket`` is a logical namespace (``shares``, ``exports``), not an
     S3 bucket: in S3 mode it becomes part of the key under the configured
     bucket, which is the only bucket this process is allowed to touch."""
-    logical = _safe_key(bucket)
-    object_key = _safe_key(f"{logical}/{key}" if logical else key)
-    if backend_name() == "s3":
-        return _s3_store_object(object_key, data, content_type)
-    return _local_write(LOCAL_SCHEME + object_key, data)
+    return write_object(object_uri_for(bucket, key), data, content_type)
 
 
 def read_object(uri: str, expected_sha256: str | None = None) -> bytes:

@@ -1608,3 +1608,70 @@ PostgreSQL-only module). Frontend, E2E and Docker CI checks passed.
 **Files:** `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, `README.md`,
 `docs/DB_ADOPTION_AND_DEPLOY.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
 `CHANGELOG.md`.
+
+## Security and availability audit priorities (2026-12-25)
+
+Branch `fix/audit-priority-security`. It started from `develop`
+`a2b774fe347aeea63e1bce2eeffd6bc02e54fa6c` while PR #14 was open. PR #14 merged
+during the work, so `develop` `89610d3` (the PR #14 merge) was merged into the
+feature branch without rebasing or force-pushing. PR #15 is open for review.
+Existing recovery artifacts were preserved byte-for-byte.
+
+- **Compute rate limits.** One `TieredSlidingWindowLimiter` (per client plus
+  global) covers `/api/analyze`, `/api/compare`, `/api/analyze-combined`,
+  `/api/analyze-joined`, `/api/export/cleaned-csv`, `/api/export/pdf`,
+  `/api/export/html`, `/api/export/code`, `/api/filtered-reports` and
+  `/api/hypothesis-test`. It runs in `ComputeRateLimitMiddleware`, outside
+  `BodySizeLimitMiddleware`, so an over-budget request is answered `429` with
+  `Retry-After` and `Cache-Control: no-store` without the body being read.
+  Defaults: 30 per client, 120 global, per 60 seconds
+  (`DATALENS_COMPUTE_CLIENT_LIMIT`, `DATALENS_COMPUTE_GLOBAL_LIMIT`,
+  `DATALENS_COMPUTE_RATE_WINDOW_SECONDS`). Client identity uses the existing
+  trusted-proxy-aware `client_key_from_scope`: `X-Forwarded-For` is ignored
+  unless `DATALENS_TRUSTED_PROXIES` is positive, and then the right-side value
+  appended by the trusted proxy is used. The client table is bounded by
+  `MAX_TRACKED_CLIENTS`. The limiter is in memory per process; multiple workers
+  each keep separate per-client and global budgets. It is not distributed.
+- **F-4 ordering.** `app/jobs.py` commits the admission check, dataset rows and
+  job row first, writes objects next, and publishes the task last for single,
+  multi-input, cleaned-CSV and report export jobs. `app/storage.py` has
+  `object_uri_for`/`write_object` so a report row can name its URI before the
+  object exists. A storage or publish failure removes the rows, any written
+  objects and a newly created owner row.
+- **F-2 admission cap.** Queued and processing jobs are counted globally
+  (default 100) and per owner (default 10), configurable with
+  `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` and
+  `DATALENS_MAX_OUTSTANDING_JOBS_PER_OWNER`. Retries take a slot too. The
+  admission check and insert/reset share one transaction guarded by
+  `pg_advisory_xact_lock` on PostgreSQL (SQLite uses a process lock plus
+  `BEGIN IMMEDIATE`). Over-cap writes answer `429` with `Retry-After` and leave
+  no job row, dataset row, object, cookie or new owner row. The owner row is
+  created in the admission transaction via `client_session.ensure_owner_in_session`
+  instead of before the enqueue.
+- **Combined upload memory.** `/api/analyze-combined` checks file count before
+  reading and uses `_read_combined_uploads` to enforce the per-file cap and the
+  cumulative cap while streaming. Each read asks only for the bytes left before
+  a cap plus one, so an oversized combined request stops part-way. Existing
+  single-upload behavior and response contracts are preserved (the cumulative
+  message no longer prints an exact total because the true total is not read).
+- **CI.** The PostgreSQL 16 job runs `tests/test_migrations_postgres.py` and
+  `tests/test_jobs_postgres.py`; its inventory check still requires 25+ total
+  tests and 9+ verify tests. The SQLite backend job ignores both PostgreSQL-only
+  modules.
+- **Tests on the merged tree.** Full backend suite: **842 passed**, 29 existing
+  warnings (excluding both PostgreSQL-only modules). Local PostgreSQL 16.2:
+  **29 passed** (`tests/test_migrations_postgres.py` 25,
+  `tests/test_jobs_postgres.py` 4) using a disposable database per test. The
+  four job tests cover global admission, per-owner admission, fresh uploads
+  racing retries, and retry refusal over the cap. Focused compute rate-limit,
+  job-admission and combined-upload suites also passed. Frontend, E2E and Docker
+  checks were not run because no frontend, deploy or container files changed
+  (only CI workflow config).
+- **Unchanged.** No production database was contacted, no Render or live
+  service was called, Celery was not enabled, and `render.yaml`, deployment
+  settings, secrets, retention defaults and Stage 2B/`client_sessions` were not
+  changed.
+
+Remaining risks: the rate limiter is per process and resets on restart; the
+admission cap is a short `Retry-After` refusal, not a completion-time estimate;
+and a local database holds no rate-limit state shared with other workers.

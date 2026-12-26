@@ -1,17 +1,26 @@
 # DataLens — Known Issues
 
-Last reviewed: 2026-12-21
+Last reviewed: 2026-12-25
 
 This file records confirmed unresolved problems and residual limits. It is not a
 production-readiness claim.
 
+## Resolved audit priorities (2026-12-25)
+
+- **F-2 — Job admission cap implemented.** New uploads and retries count queued
+  plus processing jobs and enforce a global cap (default 100) and a per-owner cap
+  (default 10), configurable with `DATALENS_MAX_OUTSTANDING_JOBS_GLOBAL` and
+  `DATALENS_MAX_OUTSTANDING_JOBS_PER_OWNER`. Over-cap requests answer `429` with
+  `Retry-After`. The count, admission decision and insert/reset share one locked
+  transaction (PostgreSQL advisory lock; SQLite process lock and
+  `BEGIN IMMEDIATE`).
+- **F-4 — Row-before-object-before-publish ordering implemented.** Dataset and
+  job rows commit before any object is written, and the task is published only
+  after the objects exist. A storage or publish failure removes the rows, any
+  written objects, and a newly created owner row.
+
 ## Open production gates
 
-- **F-2 — No cap on outstanding jobs.** A client can create an unbounded number
-  of queued jobs. Owner checks limit cross-session access but are not a rate
-  limit.
-- **F-4 — Object written before the row is committed.** A queued upload's
-  object is written before its job row commits.
 - **F-7 — Versioned migrations (Stage 1 and Stage 2A).** Alembic baseline
   `0001_baseline` and the `python -m app.migrate` CLI are in place. `verify`
   compares the live schema with a named revision through a read-only
@@ -30,9 +39,9 @@ production-readiness claim.
   legacy schema repair migrations for drifted pre-`803e2e8` databases,
   production pipeline schema gating, and F-7 Stage 2B (`client_sessions`).
   No real existing database was inspected or changed in Stage 2A.
-- **Production Celery remains disabled.** Do not enable it until F-2 is
-  resolved, the F-3 ownership work has passed review, and production use is
-  approved.
+- **Production Celery remains disabled.** F-2 and F-4 are addressed, but
+  production Celery stays off until production use is approved and the remaining
+  F-7 gates are closed as required. The queue configuration was not changed.
 
 ## F-3 residual limits (anonymous session ownership)
 
@@ -48,8 +57,10 @@ Implemented on the feature branch and covered by tests. These limits remain:
 - **Anonymous rows are not pruned.** Anonymous `User` rows, dataset rows and
   job rows are not deleted after expiry or retention. Stage 4 cleanup is not
   implemented. Expired data stays inaccessible but occupies storage.
-- **Orphan owner row.** A queued publish failure after the owner row is
-  written can leave an anonymous `User` row with no job.
+- **Owner row cleanup on refusal.** A refused upload or retry (admission cap,
+  storage failure or publish failure) removes a newly created anonymous owner
+  row. An accepted job that later fails, is cancelled or is pruned keeps its
+  owner row because that row owns the job and dataset records.
 - **CSRF relies on `SameSite=Lax`.** No `Origin` or `Sec-Fetch-Site` check is
   implemented for cookie-authenticated state-changing requests.
 - **Legacy rows stay inaccessible and undeleted.** Rows under the old shared
@@ -65,8 +76,15 @@ Implemented on the feature branch and covered by tests. These limits remain:
 
 - Share links default to the in-memory store; a restart, spin-down or redeploy
   ends them unless `DATALENS_SHARE_STORE=database` is used.
-- The share rate limiter is in memory per process; multiple workers each keep
-  their own counter.
+- The share and compute rate limiters are in memory per process; multiple
+  workers or instances each keep their own per-client and global counters. The
+  compute global limit is not shared across processes or instances.
+- Job admission caps are cross-process on PostgreSQL (transaction-scoped
+  advisory lock). On SQLite the lock is in-process plus `BEGIN IMMEDIATE`; that
+  backend is for tests and single-process development.
+- Known limitations: rate-limit counters reset on restart, and queued job caps
+  return `429` with a short `Retry-After` without predicting when a queued job
+  will finish.
 - Existing pandas/`dateutil` timestamp-inference warnings in
   `app/column_detector.py` and `app/semantic_roles.py` remain; they do not fail
   tests.
