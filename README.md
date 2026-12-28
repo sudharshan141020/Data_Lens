@@ -382,3 +382,4 @@ python -m app.migrate verify 0001_baseline
 ```
 
 Existing databases must not be automatically stamped or upgraded without successful schema verification.
+data manipulation up next
