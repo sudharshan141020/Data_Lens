@@ -1658,7 +1658,7 @@ def _enforce_rate_limit(
         raise HTTPException(
             status_code=429,
             detail=rate_limit.rejection_detail(seconds),
-            headers={"Retry-After": str(seconds)},
+            headers={"Retry-After": str(seconds), "Cache-Control": "no-store"},
         )
 
 

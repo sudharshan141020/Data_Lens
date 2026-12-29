@@ -627,3 +627,53 @@ changed.
   production metrics token, a named owner, and production Redis approval are
   still required before alerts can be called operational. No production service
   or secret was changed.
+
+## Phase 5 — Load testing, concurrency and Redis failure drills (2026-12-29)
+
+Branch `feat/rate-limit-load-resilience` from `develop` `45d5e07` (after PR #16,
+#17 and #18 were merged). No Render configuration, production Redis, secrets,
+databases, Celery, retention settings or rate-limit thresholds were changed.
+
+- **Tooling.** Added `scripts/load_harness.py`, `scripts/rate_limit_load_test.py`
+  and `scripts/rate_limit_failure_drills.py` for local-only, synthetic load
+  scenarios, multi-process checks and Redis failure drills (A-G plus three
+  recovery cycles). Each run starts a dedicated loopback Redis and real uvicorn
+  API processes, uses its own key prefix and reports JSON with throughput,
+  status rates, latency percentiles, Redis command latency, CPU/memory and
+  metrics-consistency checks.
+- **Baseline (local 2-vCPU VM, Python 3.12.3, Redis 7.2.5, load generator in the
+  same VM).** One API process delivered about 147-170 requests/s on the small
+  synthetic compute endpoint at 8-16 workers, using about 1.3-1.4 CPU cores;
+  rejected requests were much cheaper (spike scenario ~1,227 requests/s, 96%
+  `429`). Server-side Redis script time was 20.6-50.8 microseconds per call with
+  no latency-monitor events above 1 ms. Fixed-count scenarios matched exact
+  budgets across one and two API processes, and keys/connections stayed bounded.
+  These are local measurements, not production capacity claims.
+- **Failure drills.** All eight drills passed (233 checks): fail-closed `503`
+  with `Retry-After` and `Cache-Control: no-store` and generic bodies for Redis
+  down before/after startup, timeouts and script/command errors; automatic
+  recovery without restart; empty Redis restart resets windows (documented
+  limitation); client-index exhaustion returns `429` without growing keys;
+  repeated outage cycles recover with one circuit-open transition and one Redis
+  failure per outage, stable connection count and key count, and no leaked
+  secrets in logs or responses.
+- **Defect found and fixed.** `GET /api/share/{token}` rate-limit `429` was
+  missing `Cache-Control: no-store` (the other `429` paths and all `503` paths
+  already sent it). Fixed in `app/main.py` `_enforce_rate_limit`, with
+  regression assertions in `tests/test_rate_limit.py` and
+  `tests/test_distributed_rate_limit.py`.
+- **Tests.** New `tests/test_rate_limit_load_resilience.py` (5 deterministic
+  tests, ~25 s) runs in the existing backend CI job with the Redis 7 service:
+  concurrent per-client and global budgets across two API processes, API
+  process restart while Redis stays available, counter expiry/recovery, and
+  fail-closed startup with unreachable Redis. Full load/drill scripts stay out
+  of CI; no workflow change was needed. Focused new module: **5 passed**. Full
+  backend suite with real Redis 7.2.5: **948 passed**, 29 existing warnings
+  (PostgreSQL-only modules excluded and not rerun). All load scenarios and
+  all drills passed locally.
+- **Documentation and limits.** Added
+  `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` with the measured baseline,
+  reproduction commands, CI evaluation and limits; updated README,
+  KNOWN_ISSUES, DECISIONS (ADR-009), HANDOFF and CHANGELOG. Results are local
+  loopback measurements on a shared 2-vCPU VM; Redis remains a single endpoint
+  without Sentinel/Cluster or persistence guarantees; metrics stay per process.

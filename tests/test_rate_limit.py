@@ -129,13 +129,18 @@ def test_reading_share_links_is_limited(client, monkeypatch):
     monkeypatch.setattr(main_module, "_SHARE_READ_LIMITER", SlidingWindowLimiter(1, 60))
 
     assert client.get(f"/api/share/{token}").status_code == 200
-    assert client.get(f"/api/share/{token}").status_code == 429
+    refused = client.get(f"/api/share/{token}")
+    assert refused.status_code == 429
+    assert int(refused.headers["retry-after"]) >= 1
+    assert refused.headers["cache-control"] == "no-store"
 
 
 def test_probing_unknown_tokens_is_not_free(client, monkeypatch):
     monkeypatch.setattr(main_module, "_SHARE_READ_LIMITER", SlidingWindowLimiter(1, 60))
     assert client.get("/api/share/not-a-token").status_code == 404
-    assert client.get("/api/share/not-a-token").status_code == 429
+    refused = client.get("/api/share/not-a-token")
+    assert refused.status_code == 429
+    assert refused.headers["cache-control"] == "no-store"
 
 
 def test_the_deployed_config_counts_one_trusted_proxy():

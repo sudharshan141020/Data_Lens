@@ -515,7 +515,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 882 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit and observability tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 948 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit, observability and multi-process resilience tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 
@@ -548,6 +548,23 @@ responses, timeout recovery, metrics and circuit transitions, readiness during o
 recovery, and two real API processes sharing one Redis. Log and diagnostic safety checks assert
 that client addresses, cookies, authorization headers, request bodies, Redis URLs and credentials,
 and exception messages never appear in rate-limit logs, metrics or readiness responses.
+
+**Load tests, multi-process checks and Redis failure drills.** The repeatable
+load suite runs local API processes and a dedicated Redis against synthetic
+payloads only. The failure drills cover Redis down before/after startup,
+timeouts, recovery, empty restart, script/command errors and client-index
+exhaustion. See `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` for the measured
+local baseline, every scenario and its limits:
+
+```bash
+# Deterministic multi-process subset (also runs in CI)
+DATALENS_TEST_REDIS_URL=redis://127.0.0.1:6379/15 DATALENS_TEST_REDIS_REQUIRED=1 \
+  python -m pytest tests/test_rate_limit_load_resilience.py -q
+
+# Load scenarios and failure drills (each starts its own local processes)
+python scripts/rate_limit_load_test.py --scenario all --output load-all.json
+python scripts/rate_limit_failure_drills.py --scenario all --output drills-all.json
+```
 
 After an intentional change to the API response shape, refresh the captured fixture:
 `python scripts/regenerate_frontend_fixture.py`, then re-run `npm test`.
