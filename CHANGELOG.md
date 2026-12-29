@@ -2522,3 +2522,52 @@ container or database code changed.
 `tests/test_rate_limit_observability.py`, `.env.example`, `README.md`,
 `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
 `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md` (new), `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-29 — Phase 5: load testing, concurrency and Redis failure drills
+
+**Why.** The Redis-backed limiter and protected endpoints had correctness tests
+but no repeatable load measurement, no concurrent multi-process budget check and
+no controlled Redis failure drills. We needed measured local baselines and
+evidence for fail-closed behavior, recovery and bounded resource use.
+
+**What changed.**
+- `scripts/load_harness.py` (new), `scripts/rate_limit_load_test.py` (new),
+  `scripts/rate_limit_failure_drills.py` (new): local-only loopback tools that
+  start dedicated Redis and uvicorn API processes with synthetic payloads.
+  Load scenarios cover normal traffic, sudden spikes, sustained concurrency,
+  many distinct clients, two API processes sharing per-client and global
+  budgets, boundary/reset, simultaneous same-client requests and mixed
+  share/compute traffic. Drills cover Redis down before/after startup, slow
+  timeout (`CLIENT PAUSE`), recovery, empty restart, ACL-denied script commands
+  and client-index exhaustion, plus three recovery cycles. Reports include RPS,
+  status rates, p50/p95/p99 latency, Redis command latency, CPU/memory and
+  metrics-consistency checks.
+- `tests/test_rate_limit_load_resilience.py` (new): 5 deterministic tests for
+  concurrent shared budgets across two real API processes, process restart with
+  Redis available, counter expiry/recovery and fail-closed startup. Runs in the
+  existing backend CI job; load and drill scripts are not collected by pytest.
+- `app/main.py`: `GET /api/share/{token}` rate-limit `429` now includes
+  `Cache-Control: no-store`, matching the other `429` and `503` paths. Found by
+  the mixed load scenario. Regression assertions added in
+  `tests/test_rate_limit.py` and `tests/test_distributed_rate_limit.py`.
+- `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` (new): measured local baseline,
+  environment, reproduction commands, drill results, defect/fix, CI decision
+  and limitations. Updated `README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`,
+  `DECISIONS.md` (ADR-009), `HANDOFF.md`, `CHANGELOG.md`. No Render, production
+  Redis, production secret, database, Celery, retention, deployment or
+  rate-limit threshold change was made.
+
+**Tests.** New resilience tests: **5 passed** (~25 s) with real Redis 7.2.5.
+Full backend suite with real Redis: **948 passed**, 29 existing warnings
+(PostgreSQL-only modules excluded and not rerun). All 9 load scenarios passed
+and all 8 drills passed (233 checks) locally on the 2-vCPU VM; measured baseline
+is local only.
+
+**Files:** `app/main.py`, `scripts/load_harness.py` (new),
+`scripts/rate_limit_load_test.py` (new),
+`scripts/rate_limit_failure_drills.py` (new),
+`tests/test_rate_limit_load_resilience.py` (new), `tests/test_rate_limit.py`,
+`tests/test_distributed_rate_limit.py`,
+`docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` (new), `README.md`,
+`PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.

@@ -124,3 +124,26 @@ Implemented on the feature branch and covered by tests. These limits remain:
 - Existing pandas/`dateutil` timestamp-inference warnings in
   `app/column_detector.py` and `app/semantic_roles.py` remain; they do not fail
   tests.
+
+## Rate-limit load and failure-drill limits (2026-12-29)
+
+- The measured load baseline is local loopback only (2-vCPU shared VM, load
+  generator and API in the same VM, synthetic small compute payloads). It is not
+  a production capacity, multi-host throughput or latency guarantee. See
+  `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md`.
+- The full load and failure-drill scripts manage their own local Redis and API
+  processes and are not run in CI. CI runs only the deterministic 5-test subset
+  in `tests/test_rate_limit_load_resilience.py`. A local `redis-server` binary
+  is required to reproduce the load and drill runs.
+- Failure drills cover stopped Redis, client pause/timeout, empty restart,
+  ACL-denied script commands and client-index exhaustion. They do not cover
+  packet loss, DNS failure, TLS errors, disk failure, Sentinel/Cluster failover
+  or multi-host network partitions; those features are not implemented.
+- Redis command latency is reported as the server-side average from `INFO
+  commandstats` and as bucket-approximate in-process histogram percentiles that
+  include waiting inside the API process. No exact server-side percentile log is
+  kept; the 1 ms latency-monitor threshold recorded no events during the
+  measured runs.
+- A Redis restart without persistence loses counters and restores a fresh
+  budget (verified in drill E). Redis remains a single endpoint with no
+  Sentinel, Cluster, replication or persistence guarantee in this project.

@@ -728,6 +728,7 @@ def test_share_read_enforcement_uses_redis_and_preserves_429(redis_limiters, pre
         main_module._enforce_rate_limit(limiter, request)
     assert exc.value.status_code == 429
     assert int(exc.value.headers["Retry-After"]) >= 1
+    assert exc.value.headers["Cache-Control"] == "no-store"
     assert exc.value.detail.startswith("Too many requests. Try again in ")
 
 

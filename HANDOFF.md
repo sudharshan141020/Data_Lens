@@ -1872,3 +1872,47 @@ Remaining limits: metrics remain per process with no collector or history; the
 metrics token is a single shared operator token with no per-user identity or
 audit; alert rules are not loaded into any provider and no alerts are delivered;
 production Redis and its secrets are still unapproved and unconfigured.
+
+## Phase 5 — Load testing, concurrency and Redis failure drills (2026-12-29)
+
+Branch `feat/rate-limit-load-resilience` from `develop` `45d5e07` (PR #16, #17
+and #18 merged). No Render, production Redis, secret, database, Celery,
+retention, deployment or rate-limit threshold change was made.
+
+- **New tools:** `scripts/load_harness.py` (loopback Redis/API process helpers,
+  synthetic payloads, proc/Redis metrics), `scripts/rate_limit_load_test.py`
+  (scenarios: normal, spike, sustained, distinct_clients, multi_worker,
+  multi_worker_global, boundary, same_client, mixed_share_compute; JSON report),
+  and `scripts/rate_limit_failure_drills.py` (drills A-G and three recovery
+  cycles, JSON report). Neither script is collected by pytest.
+- **New CI subset:** `tests/test_rate_limit_load_resilience.py` (5 deterministic
+  tests, ~25 s) runs in the existing backend CI job against its Redis 7 service:
+  concurrent shared per-client and global budgets across two API processes, API
+  process restart with Redis kept up, counter expiry/recovery, and fail-closed
+  startup with unreachable Redis. Load and drill scripts stay out of CI.
+- **Bug fixed:** `GET /api/share/{token}` rate-limit `429` was missing
+  `Cache-Control: no-store`. Fixed in `app/main.py` `_enforce_rate_limit`;
+  regression assertions added in `tests/test_rate_limit.py` and
+  `tests/test_distributed_rate_limit.py`. Found by the mixed load scenario.
+- **Measured local baseline:** on the 2-vCPU sandbox VM (Python 3.12.3, Redis
+  7.2.5, load generator in the same VM), one API process gave ~147-170 req/s on
+  the small synthetic compute endpoint at 8-16 workers (~1.3-1.4 CPU cores,
+  ~399-469 MB RSS per process). Spike rejections reached ~1,227 req/s. Redis
+  server-side script time was 20.6-50.8 microseconds/call, no latency event
+  above 1 ms. These are local figures, not production capacity claims.
+- **Drills:** all 8 passed (233 checks). Fail-closed `503` with `Retry-After`
+  and `Cache-Control: no-store` and generic bodies for Redis down before/after
+  startup, pause/timeout and ACL-denied script commands; automatic recovery;
+  empty restart resets counters; client-index cap returns `429` with bounded
+  keys; three recovery cycles kept `connected_clients` at 5 and 3 keys, with
+  one circuit-open transition and one Redis failure per outage.
+- **Evidence:** new module 5 passed; full backend suite with real Redis 7.2.5:
+  **948 passed**, 29 existing warnings (PostgreSQL-only modules excluded and
+  not rerun). All 9 load scenarios and all drills passed locally.
+- **Docs:** `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` (new) has commands,
+  baseline tables, drill evidence, CI evaluation and limitations; README,
+  PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-009) and CHANGELOG updated.
+
+Remaining limits: local measurements only; no production Redis, Render or
+alerting changes; single Redis endpoint without Sentinel/Cluster/persistence;
+metrics per process; CI excludes timing-based loads and destructive drills.

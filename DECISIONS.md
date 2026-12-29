@@ -398,3 +398,45 @@ in the repository.
 - Alert rules are documentation only. Monitoring history, provider setup, alert
   delivery, owner assignment, and production Redis remain separate operational
   gates.
+
+## ADR-009: Local load and failure-drill tools separate from ordinary CI
+
+### Context
+
+The Redis rate limiter needed repeatable load measurements, concurrent
+multi-process budget checks and controlled Redis failure drills. Running
+duration-based load or destructive drills inside the ordinary pytest job would
+make CI slower and timing-sensitive, while the existing backend CI job already
+provides a real Redis 7 service.
+
+### Decision
+
+1. Keep repeatable load scenarios and Redis failure drills as standalone local
+   scripts (`scripts/rate_limit_load_test.py`,
+   `scripts/rate_limit_failure_drills.py`, shared helpers in
+   `scripts/load_harness.py`). They start their own loopback Redis (no
+   persistence) and uvicorn API processes, use synthetic payloads and unique
+   key prefixes, and never contact Render or any external service.
+2. Put only a small deterministic subset in `tests/`
+   (`tests/test_rate_limit_load_resilience.py`): fixed-count concurrent shared
+   budget checks across two API processes, process restart with Redis available,
+   counter expiry/recovery and fail-closed startup. These run in the existing
+   backend CI job against its Redis 7 service.
+3. Report local baseline numbers as measured local results only, with hardware,
+   versions, concurrency and limitations documented in
+   `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md`; make no production capacity
+   claim. Keep production Render, Redis, secrets, thresholds, retention and
+   deployment configuration unchanged.
+
+### Consequences
+
+- CI gains about 25 seconds of deterministic real-Redis multi-process checks,
+  without adding a workflow or load runner. Throughput numbers vary between
+  runs on the shared 2-vCPU VM; reproducibility comes from the commands and
+  measured method, not from fixed RPS assertions.
+- Larger load and failure drills remain manual, require a local Redis 7 binary
+  and are not a merge gate. They should be rerun when limiter logic, Redis
+  scripts or protected endpoints change.
+- Failure drills cover stopped Redis, client pause, empty restart, ACL-denied
+  commands and client-index exhaustion; Sentinel, Cluster, replication and
+  multi-host network faults remain out of scope.
