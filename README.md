@@ -383,3 +383,39 @@ python -m app.migrate verify 0001_baseline
 
 Existing databases must not be automatically stamped or upgraded without successful schema verification.
 data manipulation up next
+## Production Readiness & Development Status
+
+DataLens is actively evolving from a privacy-first data analysis platform toward a reliable, production-oriented application.
+
+### Implemented Engineering Foundations
+
+- **Privacy and ownership:** Anonymous session ownership, protected dataset and job access, and secure share-link handling.
+- **Rate limiting:** Per-client and global request limits, with an optional distributed Redis-backed implementation.
+- **Operational visibility:** Rate-limit metrics, structured logging, protected diagnostics and readiness checks.
+- **Database migrations:** Alembic-based schema management with explicit adoption and verification for existing databases.
+- **Upload protection:** Request-size limits, streaming upload handling and file-path security controls.
+- **Testing:** Backend, PostgreSQL, Redis integration, frontend, Docker and Playwright CI coverage.
+- **Resilience testing:** Multi-process rate-limit tests, Redis failure drills and repeatable load-testing tools.
+
+### Current Development Priorities
+
+The project is not yet considered production-ready. Current engineering priorities include:
+
+- Reliable database and object-storage backups with verified restoration.
+- Durable object deletion and retention enforcement.
+- Database connection resilience and dependency-aware readiness.
+- Reliable background-job recovery and retry handling.
+- Strict object-storage configuration validation.
+- Improved upload resource controls and operational monitoring.
+
+### Development Philosophy
+
+DataLens follows an incremental engineering approach:
+
+1. Identify and document reliability or security gaps.
+2. Implement focused changes on dedicated feature branches.
+3. Add regression and integration tests.
+4. Validate changes through GitHub Actions.
+5. Review and merge changes into `develop` before considering production releases.
+
+Production deployment settings, secrets and databases are kept separate from development and testing workflows.
