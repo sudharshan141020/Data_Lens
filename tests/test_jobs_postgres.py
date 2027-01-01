@@ -12,14 +12,16 @@ import os
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pandas as pd
 import psycopg2
 import pytest
 from psycopg2 import sql
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
-from app import client_session, jobs, storage
+from app import client_session, database, jobs, storage
 from app.database import create_all, reset_engine, session_scope
 from app.models import STAGES, AnalysisJob, Dataset, JobStatus, JobType, User
 
@@ -299,3 +301,106 @@ def test_postgresql_retry_over_the_cap_keeps_the_job_failed(postgres_url, monkey
         assert session.query(AnalysisJob).filter(
             AnalysisJob.status.in_(jobs.OUTSTANDING_STATUSES)
         ).count() == 1
+
+
+# ---------------------------------------------------------------------------
+# H-5 and M-1 on real PostgreSQL 16
+# ---------------------------------------------------------------------------
+def test_postgresql_engine_applies_configured_timeouts_and_pool(postgres_url, monkeypatch):
+    monkeypatch.setenv("DATALENS_DB_CONNECT_TIMEOUT_SECONDS", "4")
+    monkeypatch.setenv("DATALENS_DB_POOL_SIZE", "2")
+    monkeypatch.setenv("DATALENS_DB_MAX_OVERFLOW", "1")
+    monkeypatch.setenv("DATALENS_DB_POOL_TIMEOUT_SECONDS", "3.5")
+    monkeypatch.setenv("DATALENS_DB_POOL_RECYCLE_SECONDS", "600")
+    monkeypatch.setenv("DATALENS_DB_STATEMENT_TIMEOUT_MS", "1234")
+    monkeypatch.setenv("DATALENS_DB_LOCK_TIMEOUT_MS", "567")
+    monkeypatch.setenv("DATALENS_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "890")
+    engine = database.make_engine(postgres_url)
+    try:
+        assert engine.pool.size() == 2
+        assert engine.pool._max_overflow == 1
+        assert engine.pool._timeout == 3.5
+        assert engine.pool._recycle == 600
+        with engine.connect() as connection:
+            rows = dict(
+                connection.execute(
+                    text(
+                        "SELECT name, setting FROM pg_settings WHERE name IN "
+                        "('statement_timeout', "
+                        "'lock_timeout', "
+                        "'idle_in_transaction_session_timeout')"
+                    )
+                ).all()
+            )
+        assert rows == {
+            "statement_timeout": "1234",
+            "lock_timeout": "567",
+            "idle_in_transaction_session_timeout": "890",
+        }
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_readiness_probe_is_healthy_then_reports_outage(postgres_url, monkeypatch):
+    ok, category = database.check_database_ready(timeout_seconds=2.0)
+    assert (ok, category) == (True, "ok")
+
+    monkeypatch.setenv(
+        "DATALENS_DB_URL",
+        "postgresql+psycopg2://datalens_ci:datalens_ci_pw@127.0.0.1:1/datalens_ci_admin",
+    )
+    monkeypatch.setenv("DATALENS_DB_CONNECT_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("DATALENS_DB_READY_TIMEOUT_SECONDS", "2")
+    reset_engine()
+    try:
+        ok, category = database.check_database_ready()
+        assert ok is False
+        assert category in {"unavailable", "timeout", "pool_exhausted"}
+    finally:
+        reset_engine()
+
+
+def test_postgresql_retry_resets_attempt_timestamp_for_stale_sweep(
+    postgres_url, tmp_path, monkeypatch
+):
+    owner = _new_owner()
+    job_id = _failed_job(owner)
+    old = jobs._now() - timedelta(hours=3)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.created_at = old
+        job.updated_at = old
+        config = dict(job.config or {})
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = old.isoformat()
+        job.config = config
+        upload_uri = config["upload_uri"]
+
+    monkeypatch.setattr(jobs, "_enqueue", lambda job_id, job_type: None)
+    monkeypatch.setattr(jobs, "_mark_published", lambda job_id: None)
+    jobs.retry_job(job_id, owner)
+
+    # The old creation and old attempt are stale, but the retry attempt is fresh.
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.QUEUED
+        assert jobs._as_utc(job.created_at) == old
+        assert jobs._attempt_queued_at(job) > jobs._now() - timedelta(minutes=1)
+        dataset_id = job.dataset_id
+    assert storage.object_exists(upload_uri)
+
+    # Age the current attempt past the queued cutoff: now it must be swept.
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        config = dict(job.config or {})
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = (
+            jobs._now() - timedelta(hours=2)
+        ).isoformat()
+        job.config = config
+    report = jobs.sweep_stale_jobs()
+    assert report["failed"] == [job_id]
+    assert report["uploads_removed"] == 1
+    with session_scope() as session:
+        assert session.get(AnalysisJob, job_id).status == JobStatus.FAILED
+        assert session.get(Dataset, dataset_id).deleted_at is not None
+    assert not storage.object_exists(upload_uri)

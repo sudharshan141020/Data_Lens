@@ -9,7 +9,7 @@ poll that returns the same analysis the inline path returns.
 """
 import json
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -921,6 +921,149 @@ def test_retrying_a_job_whose_upload_expired_is_a_conflict(queued):
         assert session.get(AnalysisJob, job_id).status == JobStatus.FAILED
 
 
+# ---------------------------------------------------------------------------
+# M-1: retry attempt timestamp vs stale sweep
+# ---------------------------------------------------------------------------
+def _old_failed_job(owner_id: str, age_hours: float = 5) -> tuple[str, str, object]:
+    """A failed job whose original created_at and old attempt are stale."""
+    job_id, uri = _failed_job(with_dataset=True, owner_id=owner_id)
+    old = jobs._now() - timedelta(hours=age_hours)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.created_at = old
+        job.updated_at = old
+        config = dict(job.config or {})
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = old.isoformat()
+        job.config = config
+    return job_id, uri, old
+
+
+def _retry_without_eager(client, job_id: str, monkeypatch, *, published: bool = True):
+    """Retry through the real endpoint but leave the row queued for inspection."""
+    monkeypatch.setattr(jobs, "_enqueue", lambda job_id, job_type: None)
+    if not published:
+        monkeypatch.setattr(jobs, "_mark_published", lambda job_id: None)
+    resp = client.post(f"/api/jobs/{job_id}/retry")
+    assert resp.status_code == 202
+    return resp
+
+
+def _attempt_stamp(job: AnalysisJob):
+    return datetime.fromisoformat(job.config[jobs.ATTEMPT_QUEUED_CONFIG_KEY])
+
+
+def test_retried_unpublished_job_is_not_swept_using_original_creation_age(queued, monkeypatch):
+    client, owner_id = _session_client()
+    job_id, uri, old_created_at = _old_failed_job(owner_id, age_hours=5)
+
+    _retry_without_eager(client, job_id, monkeypatch, published=False)
+
+    # The original creation time is older than the 60-minute queued cutoff,
+    # but the new attempt is fresh, so the sweep must leave it queued.
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.QUEUED
+        assert jobs._as_utc(job.created_at) == old_created_at
+        assert jobs.ATTEMPT_QUEUED_CONFIG_KEY in job.config
+        assert jobs.PUBLISHED_CONFIG_KEY not in job.config
+        assert jobs._attempt_queued_at(job) > jobs._now() - timedelta(minutes=1)
+        assert job.dataset_id is not None
+        assert session.get(Dataset, job.dataset_id).deleted_at is None
+    assert storage.object_exists(uri)
+
+
+def test_retried_published_job_is_not_swept_using_original_creation_age(queued, monkeypatch):
+    client, owner_id = _session_client()
+    job_id, uri, old_created_at = _old_failed_job(owner_id, age_hours=100)
+
+    _retry_without_eager(client, job_id, monkeypatch, published=True)
+
+    # Three-day published backlog window: a 100-hour created_at would have been
+    # swept before the retry timestamp fix.
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.QUEUED
+        assert jobs._as_utc(job.created_at) == old_created_at
+        assert job.config[jobs.PUBLISHED_CONFIG_KEY] is True
+        assert jobs._attempt_queued_at(job) > jobs._now() - timedelta(minutes=1)
+    assert storage.object_exists(uri)
+
+
+def test_a_genuinely_stale_retried_job_is_swept_by_new_attempt_timestamp(queued, monkeypatch):
+    client, owner_id = _session_client()
+    job_id, uri, _old_created_at = _old_failed_job(owner_id, age_hours=5)
+    _retry_without_eager(client, job_id, monkeypatch, published=False)
+
+    # Age only the current attempt past the queued cutoff; created_at stays old.
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        config = dict(job.config or {})
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = (
+            jobs._now() - timedelta(hours=2)
+        ).isoformat()
+        job.config = config
+        dataset_id = job.dataset_id
+
+    report = jobs.sweep_stale_jobs()
+
+    assert report["failed"] == [job_id]
+    assert report["uploads_removed"] == 1
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert job.status == JobStatus.FAILED
+        assert "never reached a worker" in job.error_info["message"]
+        assert job.retry_count == 1
+        assert session.get(Dataset, dataset_id).deleted_at is not None
+    assert not storage.object_exists(uri)
+
+
+def test_repeated_retries_reset_the_attempt_timestamp_each_time(queued, monkeypatch):
+    client, owner_id = _session_client()
+    job_id, uri, _old_created_at = _old_failed_job(owner_id, age_hours=5)
+    _retry_without_eager(client, job_id, monkeypatch, published=False)
+    with session_scope() as session:
+        first_stamp = _attempt_stamp(session.get(AnalysisJob, job_id))
+
+    # Simulate the first retry failing after a long attempt, then retry again.
+    old_attempt = jobs._now() - timedelta(hours=3)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        job.status = JobStatus.FAILED
+        job.error_info = {"message": "failed again", "status_code": 500}
+        job.completed_at = jobs._now()
+        config = dict(job.config or {})
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = old_attempt.isoformat()
+        job.config = config
+
+    _retry_without_eager(client, job_id, monkeypatch, published=False)
+
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        second_stamp = _attempt_stamp(job)
+        assert job.status == JobStatus.QUEUED
+        assert job.retry_count == 2
+        assert second_stamp > first_stamp
+        assert second_stamp > old_attempt + timedelta(hours=2)
+        assert jobs.ATTEMPT_QUEUED_CONFIG_KEY in job.config
+        assert jobs.PUBLISHED_CONFIG_KEY not in job.config
+
+    assert jobs.sweep_stale_jobs() == {"failed": [], "uploads_removed": 0}
+    assert storage.object_exists(uri)
+
+
+def test_legacy_queued_row_without_attempt_timestamp_still_uses_created_at(queued):
+    """Existing rows written before the attempt timestamp keep their old rules."""
+    job_id, uri = _stranded_job(age_minutes=120, with_dataset=True)
+    with session_scope() as session:
+        job = session.get(AnalysisJob, job_id)
+        assert jobs.ATTEMPT_QUEUED_CONFIG_KEY not in job.config
+
+    assert jobs.sweep_stale_jobs()["failed"] == [job_id]
+    assert not storage.object_exists(uri)
+
+
 def test_only_a_failed_job_can_be_retried(queued):
     client = TestClient(app)
     completed_id = _post(client).json()["job_id"]
@@ -1084,9 +1227,11 @@ def test_the_sweep_removes_every_upload_of_a_comparison_job(queued, monkeypatch)
         job.status = JobStatus.QUEUED
         job.started_at = None
         job.completed_at = None
-        job.created_at = jobs._now() - timedelta(minutes=120)
+        stale_stamp = jobs._now() - timedelta(minutes=120)
+        job.created_at = stale_stamp
         config = dict(job.config)
         config["published"] = True
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = stale_stamp.isoformat()
         job.config = config
 
     monkeypatch.setenv(jobs.STALE_PUBLISHED_QUEUED_ENV, "1")
@@ -1394,9 +1539,11 @@ def test_the_sweep_removes_every_upload_of_a_combined_job(queued, monkeypatch):
         job.started_at = None
         job.completed_at = None
         job.result_reference = None
-        job.created_at = jobs._now() - timedelta(minutes=120)
+        stale_stamp = jobs._now() - timedelta(minutes=120)
+        job.created_at = stale_stamp
         config = dict(job.config)
         config["published"] = True
+        config[jobs.ATTEMPT_QUEUED_CONFIG_KEY] = stale_stamp.isoformat()
         job.config = config
 
     monkeypatch.setenv(jobs.STALE_PUBLISHED_QUEUED_ENV, "1")

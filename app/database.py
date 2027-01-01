@@ -17,11 +17,91 @@ still parses instead of silently becoming a different host/port.
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+
+class DatabaseConfigurationError(ValueError):
+    """Database timeout or pool configuration is unusable. Safe to log."""
+
+
+@dataclass(frozen=True)
+class DatabaseConfig:
+    connect_timeout_seconds: int = 5
+    pool_size: int = 5
+    max_overflow: int = 10
+    pool_timeout_seconds: float = 30.0
+    pool_recycle_seconds: int = 1800
+    statement_timeout_ms: int = 30000
+    lock_timeout_ms: int = 10000
+    idle_in_transaction_timeout_ms: int = 60000
+    ready_timeout_seconds: float = 2.0
+
+
+_INT_SETTINGS = (
+    ("DATALENS_DB_CONNECT_TIMEOUT_SECONDS", "connect_timeout_seconds", 1),
+    ("DATALENS_DB_POOL_SIZE", "pool_size", 1),
+    ("DATALENS_DB_MAX_OVERFLOW", "max_overflow", 0),
+    ("DATALENS_DB_POOL_RECYCLE_SECONDS", "pool_recycle_seconds", 1),
+    ("DATALENS_DB_STATEMENT_TIMEOUT_MS", "statement_timeout_ms", 1),
+    ("DATALENS_DB_LOCK_TIMEOUT_MS", "lock_timeout_ms", 1),
+    ("DATALENS_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "idle_in_transaction_timeout_ms", 1),
+)
+_FLOAT_SETTINGS = (
+    ("DATALENS_DB_POOL_TIMEOUT_SECONDS", "pool_timeout_seconds"),
+    ("DATALENS_DB_READY_TIMEOUT_SECONDS", "ready_timeout_seconds"),
+)
+
+
+def _read_int(name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise DatabaseConfigurationError(f"{name} must be an integer.") from None
+    if value < minimum:
+        raise DatabaseConfigurationError(
+            f"{name} must be at least {minimum}."
+        )
+    return value
+
+
+def _read_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise DatabaseConfigurationError(f"{name} must be a number.") from None
+    if not (value > 0 and value < float("inf")):
+        raise DatabaseConfigurationError(f"{name} must be a positive number.")
+    return value
+
+
+def load_config() -> DatabaseConfig:
+    """Read and validate every database timeout and pool setting."""
+    values = {}
+    for env_name, field, minimum in _INT_SETTINGS:
+        default = DatabaseConfig.__dataclass_fields__[field].default
+        values[field] = _read_int(env_name, default, minimum)
+    for env_name, field in _FLOAT_SETTINGS:
+        default = DatabaseConfig.__dataclass_fields__[field].default
+        values[field] = _read_positive_float(env_name, default)
+    return DatabaseConfig(**values)
+
+
+def validate_configuration() -> None:
+    """Fail startup on an unusable timeout or pool setting."""
+    load_config()
 
 
 def _default_db_url() -> str:
@@ -74,14 +154,86 @@ def make_engine(url: str | None = None) -> Engine:
     # the worker can share it. An async driver (asyncpg) can be swapped in when
     # the API needs async DB access without changing the rest of the interface.
     engine_url = url or db_url()
+    config = load_config()
+    dialect = make_url(engine_url).get_backend_name()
     kwargs = {}
-    if str(engine_url).startswith("sqlite"):
+    if dialect == "sqlite":
         # The API runs job DB work in the threadpool (and TestClient runs sync
         # handlers in one too), so a pooled SQLite connection can be handed to a
         # different thread than the one that opened it. pysqlite forbids that by
         # default; the pool already serialises use of a single connection.
-        kwargs["connect_args"] = {"check_same_thread": False}
+        # PostgreSQL-only pool and server timeout options are not applied here.
+        kwargs["connect_args"] = {
+            "check_same_thread": False,
+            "timeout": config.connect_timeout_seconds,
+        }
+        return create_engine(engine_url, pool_pre_ping=True, echo=False, **kwargs)
+    kwargs.update(
+        pool_size=config.pool_size,
+        max_overflow=config.max_overflow,
+        pool_timeout=config.pool_timeout_seconds,
+        pool_recycle=config.pool_recycle_seconds,
+    )
+    if dialect == "postgresql":
+        # psycopg2 accepts connect_timeout in whole seconds and server-side
+        # timeouts through its startup options. These bound connection waits,
+        # runaway statements, lock waits and abandoned open transactions.
+        kwargs["connect_args"] = {
+            "connect_timeout": config.connect_timeout_seconds,
+            "options": (
+                f"-c statement_timeout={config.statement_timeout_ms} "
+                f"-c lock_timeout={config.lock_timeout_ms} "
+                f"-c idle_in_transaction_session_timeout="
+                f"{config.idle_in_transaction_timeout_ms}"
+            ),
+        }
     return create_engine(engine_url, pool_pre_ping=True, echo=False, **kwargs)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    text_value = str(getattr(exc, "orig", exc)).lower()
+    return "timeout" in text_value or "timed out" in text_value
+
+
+def check_database_ready(timeout_seconds: float | None = None) -> tuple[bool, str]:
+    """Bounded read-only readiness probe using ``SELECT 1``.
+
+    Returns ``(ready, category)`` with a fixed safe category. The probe runs
+    in a daemon thread so an exhausted pool, a slow connection or a stalled
+    server cannot block the readiness request past the configured timeout.
+    Exception text, connection strings and credentials are never returned or
+    logged. No transaction is modified and no automatic retry is performed.
+    """
+    try:
+        config = load_config()
+    except DatabaseConfigurationError:
+        return False, "configuration"
+    timeout = config.ready_timeout_seconds if timeout_seconds is None else timeout_seconds
+    outcome: dict[str, str] = {}
+    done = threading.Event()
+
+    def probe() -> None:
+        try:
+            with get_engine().connect() as connection:
+                connection.execute(text("SELECT 1")).scalar_one()
+            outcome["category"] = "ok"
+        except SATimeoutError:
+            outcome["category"] = "pool_exhausted"
+        except OperationalError as exc:
+            outcome["category"] = "timeout" if _is_timeout_error(exc) else "unavailable"
+        except DatabaseConfigurationError:
+            outcome["category"] = "configuration"
+        except Exception:  # noqa: BLE001 - translated to a fixed category
+            outcome["category"] = "unavailable"
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=probe, name="datalens-db-readiness", daemon=True)
+    thread.start()
+    if not done.wait(timeout):
+        return False, "timeout"
+    category = outcome.get("category", "unavailable")
+    return category == "ok", category
 
 
 def get_engine() -> Engine:

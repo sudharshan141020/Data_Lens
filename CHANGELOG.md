@@ -2571,3 +2571,47 @@ is local only.
 `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` (new), `README.md`,
 `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`,
 `CHANGELOG.md`.
+
+## 2027-01-01 — Phase 7: storage, database and job-lifecycle hardening
+
+**Why.** The Phase 6 audit found three high-confidence defects: a malformed
+object-storage URL could silently fall back to local disk; database connections
+had no configured timeouts/pool limits and readiness did not check the
+PostgreSQL, storage or broker dependencies required by the operating mode; and
+a retried old job could be swept as stale from its original creation time,
+deleting its upload.
+
+**What changed.**
+- `app/storage.py`: added strict configuration validation and
+  `StorageConfigurationError`. Unset/empty URL keeps local disk; valid
+  `s3://bucket[/prefix]` selects S3; malformed/unsupported URLs, invalid bucket
+  or prefix and invalid `AWS_ENDPOINT_URL_S3` fail startup. Errors never echo
+  URLs or credentials. `validate_configuration()` is called by API lifespan,
+  worker startup, migration CLI and Alembic environment. Added bounded
+  `check_storage_ready()` (writable local data directory or one S3 HeadBucket).
+- `app/database.py`: added validated connection timeout, pool size/overflow/
+  wait/recycle and PostgreSQL statement/lock/idle-in-transaction timeout
+  settings with conservative defaults; SQLite keeps only SQLite-compatible
+  options. Added bounded read-only `check_database_ready()` returning fixed
+  safe categories.
+- `app/main.py`: `GET /api/health` remains liveness only.
+  `GET /api/health/ready` now reports mode-aware database, storage, broker and
+  limiter status; optional dependencies are `not_required`; required outages
+  return `503` with safe categories only. Startup validates database and
+  storage configuration.
+- `app/jobs.py`: added `attempt_queued_at` config timestamp for new jobs and
+  transactional retry reset; stale sweep measures queued age from the current
+  attempt (published and unpublished cutoffs unchanged); `created_at` is
+  preserved and legacy rows fall back to it. No schema migration was needed.
+- `app/worker.py`, `app/migrate.py`, `migrations/env.py`: consistent startup
+  configuration validation.
+- `tests/test_storage_configuration.py`, `tests/test_database_readiness.py`
+  (new), retry/sweep regression tests in `tests/test_jobs.py`, and real
+  PostgreSQL 16 tests in `tests/test_jobs_postgres.py`.
+- Updated `.env.example`, README, PROJECT_STATUS, KNOWN_ISSUES, HANDOFF and
+  CHANGELOG. Remaining Phase 6 findings stay open; no Render, production
+  database/S3/Redis/secret, Celery, retention or deployment change was made.
+
+**Limits.** Real S3/S3-compatible provider store/read/delete was not tested.
+Readiness S3 uses a bounded HeadBucket that needs bucket head permission. This
+is not a production-readiness claim.

@@ -18,6 +18,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from celery import Celery
 
+from app import database, storage
+
+# Fail fast at worker startup on unusable database timeout/pool settings or an
+# explicitly configured but invalid object-storage URL, exactly like the API.
+database.validate_configuration()
+storage.validate_configuration()
+
 # ---------------------------------------------------------------------------
 # Configuration from environment
 # ---------------------------------------------------------------------------

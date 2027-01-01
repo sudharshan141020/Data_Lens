@@ -14,7 +14,13 @@ from alembic import context
 from sqlalchemy import event
 
 import app.models  # noqa: F401 - register the tables on Base.metadata
+from app import storage
 from app.database import Base, db_url, make_engine
+
+# Validate process configuration consistently with the API and worker before
+# opening a migration connection (database settings are also checked by
+# make_engine).
+storage.validate_configuration()
 
 config = context.config
 

@@ -77,6 +77,7 @@ from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import UnaryExpression
 
 import app.models  # noqa: F401 - register the five tables on Base.metadata
+from app import database, storage
 from app.database import Base, db_url, make_engine, redacted_db_url
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -1453,6 +1454,12 @@ def stamp(revision: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        database.validate_configuration()
+        storage.validate_configuration()
+    except (database.DatabaseConfigurationError, storage.StorageConfigurationError) as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
     parser = argparse.ArgumentParser(prog="python -m app.migrate")
     sub = parser.add_subparsers(dest="command")
 

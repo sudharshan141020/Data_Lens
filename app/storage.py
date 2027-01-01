@@ -16,6 +16,13 @@ Two backends are available, chosen per call from the environment:
   ``AWS_ACCESS_KEY_ID`` / ``AWS_SECRET_ACCESS_KEY`` / ``AWS_DEFAULT_REGION``
   (or your provider's equivalent) from the environment.
 
+Configuration fails fast. An unset or empty ``DATALENS_OBJECT_STORAGE_URL``
+selects the local backend. A non-empty value must be a valid ``s3://`` URL
+(and ``AWS_ENDPOINT_URL_S3``, when set, must be a valid http/https URL);
+anything else raises ``StorageConfigurationError`` at startup instead of
+silently falling back to local disk. Errors never include the configured URL,
+credentials or secret values.
+
 A storage URI is data: it is persisted in a database row and can come back on a
 later request. Both backends therefore treat it as untrusted input. The local
 backend resolves a path and refuses anything that lands outside
@@ -29,35 +36,192 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import uuid
 from pathlib import Path, PurePath, PurePosixPath
 from typing import BinaryIO
+from urllib.parse import urlsplit
 
 BUCKET_ENV = "DATALENS_OBJECT_STORAGE_URL"
 DATA_DIR_ENV = "DATALENS_DATA_DIR"
 DEFAULT_DATA_DIR = "/app/data"
+ENDPOINT_ENV = "AWS_ENDPOINT_URL_S3"
 LOCAL_SCHEME = "datalens://"
 S3_SCHEME = "s3://"
+
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_CONTROL_RE = re.compile(r"[\x00-\x20\x7f]")
+
+
+class StorageConfigurationError(ValueError):
+    """Storage configuration is set but unusable. Messages are safe to log."""
 
 
 def _local_backend() -> str:
     return os.environ.get(DATA_DIR_ENV, DEFAULT_DATA_DIR)
 
 
+def _parse_s3_url(value: str) -> tuple[str, str]:
+    """Validate ``s3://bucket[/prefix]`` and return ``(bucket, prefix)``.
+
+    Raises ``StorageConfigurationError`` with a fixed message that never
+    includes the configured value. Only the supported S3 scheme is accepted.
+    """
+    if not isinstance(value, str) or not value:
+        raise StorageConfigurationError(
+            f"{BUCKET_ENV} is set but is not a valid s3://bucket[/prefix] URL."
+        )
+    if _CONTROL_RE.search(value) or "@" in value or "?" in value or "#" in value:
+        raise StorageConfigurationError(
+            f"{BUCKET_ENV} is set but is not a valid s3://bucket[/prefix] URL."
+        )
+    if not value.startswith(S3_SCHEME):
+        raise StorageConfigurationError(
+            f"{BUCKET_ENV} uses an unsupported scheme; only s3:// is supported."
+        )
+    rest = value[len(S3_SCHEME):]
+    if not rest or rest.startswith("/") or "\\" in rest:
+        raise StorageConfigurationError(
+            f"{BUCKET_ENV} is set but is not a valid s3://bucket[/prefix] URL."
+        )
+    bucket, _sep, prefix = rest.partition("/")
+    if (
+        not _BUCKET_RE.match(bucket)
+        or ".." in bucket
+        or bucket.replace(".", "").isdigit()
+    ):
+        raise StorageConfigurationError(
+            f"{BUCKET_ENV} names an invalid S3 bucket."
+        )
+    raw_prefix = prefix
+    if raw_prefix.startswith("/") or "//" in raw_prefix:
+        raise StorageConfigurationError(
+            f"{BUCKET_ENV} names an invalid object prefix."
+        )
+    prefix = raw_prefix.strip("/")
+    if prefix:
+        parts = prefix.split("/")
+        if any(not part or part in {".", ".."} for part in parts):
+            raise StorageConfigurationError(
+                f"{BUCKET_ENV} names an invalid object prefix."
+            )
+    return bucket, prefix
+
+
+def _validate_endpoint(value: str | None) -> str | None:
+    """Validate the optional S3-compatible endpoint without echoing it."""
+    if value is None or not value.strip():
+        return None
+    endpoint = value.strip()
+    if _CONTROL_RE.search(endpoint):
+        raise StorageConfigurationError(
+            f"{ENDPOINT_ENV} is set but is not a valid http(s) endpoint URL."
+        )
+    try:
+        parts = urlsplit(endpoint)
+        parts.port
+    except ValueError as exc:
+        raise StorageConfigurationError(
+            f"{ENDPOINT_ENV} is set but is not a valid http(s) endpoint URL."
+        ) from None
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise StorageConfigurationError(
+            f"{ENDPOINT_ENV} is set but is not a valid http(s) endpoint URL."
+        )
+    return endpoint
+
+
 def _object_storage_url() -> str | None:
+    """The configured S3 URL, or None for the documented local backend.
+
+    A non-empty invalid value raises instead of falling back to local disk.
+    """
     value = os.environ.get(BUCKET_ENV, "").strip()
     if not value:
         return None
-    if value.startswith(S3_SCHEME):
-        return value
-    return None
+    _parse_s3_url(value)
+    return value
+
+
+def validate_configuration() -> None:
+    """Fail fast when object storage is configured but unusable.
+
+    Called at API startup, worker startup and from the migration CLI. An unset
+    or empty URL is valid and selects local disk. A valid s3:// URL selects S3
+    and its optional endpoint URL must also be valid.
+    """
+    url = _object_storage_url()
+    if url is not None:
+        _validate_endpoint(os.environ.get(ENDPOINT_ENV))
 
 
 def backend_name() -> str:
     if _object_storage_url():
         return "s3"
     return "local"
+
+
+def check_storage_ready(timeout_seconds: float = 2.0) -> tuple[bool, str]:
+    """Bounded, side-effect-free readiness check for required storage.
+
+    Returns ``(ready, category)`` with a fixed safe category. Local storage is
+    checked for an existing writable data directory. S3 performs one bounded
+    HeadBucket request against the configured bucket; it does not list objects
+    or modify anything. No URL, hostname, bucket, credential or exception text
+    is returned or logged.
+    """
+    try:
+        validate_configuration()
+    except StorageConfigurationError:
+        return False, "configuration"
+    if backend_name() == "local":
+        path = Path(_local_backend())
+        try:
+            if path.is_dir() and os.access(path, os.W_OK):
+                return True, "ok"
+        except OSError:
+            pass
+        return False, "unavailable"
+    client = None
+    try:
+        import boto3
+        from botocore.config import Config
+
+        bucket, _prefix = _s3_target()
+        endpoint = _validate_endpoint(os.environ.get(ENDPOINT_ENV))
+        client = boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+            config=Config(
+                connect_timeout=timeout_seconds,
+                read_timeout=timeout_seconds,
+                retries={"max_attempts": 1},
+            ),
+        )
+        client.head_bucket(Bucket=bucket)
+        return True, "ok"
+    except StorageConfigurationError:
+        return False, "configuration"
+    except Exception as exc:  # noqa: BLE001 - translated to a fixed category
+        text = str(exc).lower()
+        if "timed out" in text or "timeout" in text:
+            return False, "timeout"
+        return False, "unavailable"
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - best effort cleanup
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -121,10 +285,7 @@ def _s3_target() -> tuple[str, str]:
     url = _object_storage_url()
     if url is None:
         raise RuntimeError(f"{BUCKET_ENV} is not set to an s3:// URL")
-    bucket, _, prefix = url[len(S3_SCHEME):].strip("/").partition("/")
-    if not bucket:
-        raise RuntimeError(f"{BUCKET_ENV} names no bucket: {url!r}")
-    prefix = prefix.strip("/")
+    bucket, prefix = _parse_s3_url(url)
     return bucket, (prefix + "/" if prefix else "")
 
 
@@ -137,15 +298,12 @@ def _s3_parse(uri: str) -> tuple[str, str]:
     """Bucket and key named by a stored URI, refusing anything not ours."""
     bucket, _prefix = _s3_target()
     if not isinstance(uri, str) or not uri.startswith(S3_SCHEME):
-        raise ValueError(f"Not an S3 storage URI: {uri!r}")
+        raise ValueError("Not an S3 storage URI")
     uri_bucket, _, key = uri[len(S3_SCHEME):].partition("/")
     if uri_bucket != bucket:
-        raise ValueError(
-            f"Refusing storage URI for bucket {uri_bucket!r}: "
-            f"the configured bucket is {bucket!r}"
-        )
+        raise ValueError("Refusing a storage URI for a different S3 bucket")
     if not key or key.startswith("/") or ".." in PurePosixPath(key).parts:
-        raise ValueError(f"Invalid S3 object key: {uri!r}")
+        raise ValueError("Invalid S3 object key")
     return bucket, key
 
 
@@ -162,10 +320,11 @@ def _s3_client():
         import boto3  # lazy — only imported when the S3 backend is used
 
         bucket, prefix = _s3_target()
+        endpoint = _validate_endpoint(os.environ.get(ENDPOINT_ENV))
         _S3_CLIENT = {
             "client": boto3.client(
                 "s3",
-                endpoint_url=os.environ.get("AWS_ENDPOINT_URL_S3"),
+                endpoint_url=endpoint,
                 region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
             ),
             "bucket": bucket,

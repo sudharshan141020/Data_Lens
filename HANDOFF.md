@@ -1916,3 +1916,39 @@ retention, deployment or rate-limit threshold change was made.
 Remaining limits: local measurements only; no production Redis, Render or
 alerting changes; single Redis endpoint without Sentinel/Cluster/persistence;
 metrics per process; CI excludes timing-based loads and destructive drills.
+
+## Phase 7 — Storage, database and job-lifecycle hardening (2027-01-01)
+
+Branch `feat/phase7-storage-db-job-hardening` from latest `develop`
+`ad62400c8deba7fbec3db3d934ed8e21d4729f8c`. PRs #16-#19 remain merged. The
+historical baseline backend CI failure was reproduced as passing locally (all
+SQLite and real-Redis suites pass); CI on the new PR is the final check.
+
+- **H-6:** `app/storage.py` validates the URL/endpoint and fails fast in API,
+  worker, migration CLI and Alembic entry points. No silent local fallback for
+  non-empty invalid configuration. Errors never include URLs or credentials.
+  Tests: `tests/test_storage_configuration.py` (unset/empty/valid/malformed/
+  unsupported/bucket/prefix/endpoint, API/worker/migration startup, backend
+  consistency). Real S3 integration was not run; no provider bucket was used.
+- **H-5:** `app/database.py` adds validated PostgreSQL connect/pool/server
+  timeouts while preserving SQLite options. `app/main.py` readiness now checks
+  only required dependencies per mode: inline+memory needs none; database
+  share store needs PostgreSQL+storage; celery needs PostgreSQL+storage+broker;
+  Redis limiter is required only when selected. Liveness stays dependency-free.
+  Tests: `tests/test_database_readiness.py` plus real PostgreSQL checks in
+  `tests/test_jobs_postgres.py` (CI).
+- **M-1:** `app/jobs.py` stores `attempt_queued_at` in job config, resets it
+  transactionally on retry, preserves `created_at`, and uses it for queued
+  stale age (published and unpublished cutoffs unchanged). Legacy rows fall
+  back to `created_at`. Tests in `tests/test_jobs.py` and
+  `tests/test_jobs_postgres.py` cover fresh retry survival, genuinely stale
+  retry sweep, repeated retries, unpublished retry, legacy fallback and normal
+  cleanup.
+- **Docs:** `.env.example`, README, PROJECT_STATUS, KNOWN_ISSUES, HANDOFF,
+  CHANGELOG updated. Remaining Phase 6 findings remain open; this is not a
+  production-readiness claim.
+
+Remaining limits: no automated backup/restore, Render topology change, durable
+retention/outbox work, queue redesign, accounts, share-quota or upload memory
+work, frontend changes, migration concurrency lock or deployment change. Real
+S3/S3-compatible provider store/read/delete remains unverified.

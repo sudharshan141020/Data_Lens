@@ -1,6 +1,6 @@
 # DataLens — Known Issues
 
-Last reviewed: 2026-12-26
+Last reviewed: 2027-01-01
 
 This file records confirmed unresolved problems and residual limits. It is not a
 production-readiness claim.
@@ -147,3 +147,48 @@ Implemented on the feature branch and covered by tests. These limits remain:
 - A Redis restart without persistence loses counters and restores a fresh
   budget (verified in drill E). Redis remains a single endpoint with no
   Sentinel, Cluster, replication or persistence guarantee in this project.
+
+## Phase 7 hardening resolved limits (2027-01-01)
+
+- **H-6 — Storage configuration fails fast.** An unset/empty
+  `DATALENS_OBJECT_STORAGE_URL` still selects local disk. A non-empty malformed
+  or unsupported URL, invalid bucket/prefix, or invalid `AWS_ENDPOINT_URL_S3`
+  now raises `StorageConfigurationError` at API, worker and migration startup
+  instead of silently selecting local storage. Errors do not echo URLs or
+  credentials. Real S3/S3-compatible provider store/read/delete was not
+  verified; tests use mocked S3 clients plus configuration/readiness checks.
+- **H-5 — Database controls and dependency-aware readiness.** PostgreSQL has
+  validated connect, pool and server-side statement/lock/idle-in-transaction
+  timeout settings; SQLite keeps SQLite-only options. Readiness checks only
+  the dependencies required by the selected mode, uses bounded probes, returns
+  fixed safe categories, and keeps liveness independent. S3 readiness uses a
+  bounded `HeadBucket`, which requires bucket head permission and was not
+  tested against a real provider. Readiness database pool-exhaustion coverage
+  is unit-level; real PostgreSQL tests run in CI.
+- **M-1 — Retry attempt timestamp.** Queued-job staleness uses the current
+  attempt's `attempt_queued_at` config timestamp; retries reset it
+  transactionally and `created_at` is preserved. Existing rows without the key
+  fall back to `created_at`. No schema migration was required.
+
+## Remaining Phase 6 findings (not addressed in Phase 7)
+
+These are still open and are not resolved by the three fixes above:
+
+- **High:** H-1 no automated backup/restore or RPO/RTO verification; H-2 Render
+  demo topology (single process, no durable database/Redis/object storage,
+  memory-only shares); H-3 durable cleanup and metadata retention gaps
+  (anonymous rows not pruned, cleanup best-effort); H-4 queue recovery gaps
+  beyond the stale sweep (no full reconciliation or Celery retry architecture).
+- **Medium:** M-2 share-store transaction/quota race and delete-before-commit;
+  M-3 no accounts/token revocation; M-4 missing job status/date indexes and
+  `lazy="selectin"` fan-out; M-5 upload memory limits; M-6 frontend upload
+  error handling and job link lost on reload; M-7 alert delivery/monitoring
+  not configured; M-8 `xlsx` dependency advisories; M-9 migration concurrency
+  lock missing; M-10 historical baseline CI backend failure was not reproduced
+  locally (real-Redis suites pass) and must be confirmed on the new PR CI.
+- **Low:** L-1 headers/CSRF hardening; L-2 SQLite foreign-key pragma at
+  runtime; L-3 UI/backend format mismatch; L-4 CSV formula injection; L-5
+  localStorage snapshots; L-6 accessibility; L-7 unpinned Python dependencies;
+  L-8 import-time body cap; L-9 missing external/failure integration tests.
+
+Phase 7 does not make DataLens production-ready.
