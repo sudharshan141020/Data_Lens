@@ -23,6 +23,14 @@ def client():
 
 
 @pytest.fixture
+def metrics_auth(monkeypatch):
+    """Configure a test-only operator token and return its bearer header."""
+    token = "datalens-test-metrics-token-0123456789abcdef"
+    monkeypatch.setenv("DATALENS_METRICS_TOKEN", token)
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
 def rng():
     return np.random.default_rng(42)
 
@@ -121,9 +129,12 @@ def _reset_rate_limits():
     pass or fail depending on order. Each test starts with a full allowance; the
     test that checks the limit spends it deliberately."""
     from app import main as main_module
+    from app import rate_limit
 
+    rate_limit.reset_metrics()
     main_module._SHARE_CREATE_LIMITER.reset()
     main_module._SHARE_READ_LIMITER.reset()
+    main_module._COMPUTE_LIMITER.reset()
     yield
 
 

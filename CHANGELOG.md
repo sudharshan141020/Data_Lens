@@ -1756,3 +1756,939 @@ drains the rest of the body instead — so no code changed for it.
 
 **Files:** `app/rate_limit.py`, `app/main.py`, `tests/test_rate_limit.py`, `HANDOFF.md`, `PROJECT_STATUS.md`,
 `CHANGELOG.md`.
+
+## 2026-11-30 — A still-running job is no longer reported as failed by the browser
+
+**Why.** The API client stopped polling after 15 minutes and threw "The job is taking longer than expected. Please try
+again." But a queued job's real limits are elsewhere: `CELERY_TASK_TIME_LIMIT` is one hour, and a published job may
+legitimately wait behind others (the server's published-queue cutoff is 72 hours). So the browser could tell the user an
+analysis had failed while a worker was still running it — and the finished result was never shown.
+
+**What changed.**
+- `frontend/src/api.js`: the client-side deadline is gone. Polling continues until the server reports a terminal state:
+  `completed`, a genuine `failed` (a worker error, or a stale row the server-side sweep failed with its user-safe
+  message and status 504), or `cancelled`. The job row is the only authority on whether an analysis failed.
+- The wait between polls now backs off from the server's `poll_after_seconds` hint to at most 30 seconds, so a long
+  wait does not become thousands of requests.
+- No backend, API-contract or inline-mode change: a deployment without a worker still answers with the analysis and
+  never polls.
+
+**Tests.** `frontend/src/api.test.js` polls a job for 20 minutes at 30-second intervals and resolves with its real
+result instead of failing at the old 15-minute mark (47 tests in that file; full frontend suite 454 passed).
+`tests/test_jobs.py` keeps a 16-minute-old `processing` row `processing` through a sweep and a poll (54 job tests;
+full backend suite 626 passed, 11 pre-existing pandas warnings).
+
+**Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `app/static` (rebuilt), `tests/test_jobs.py`,
+`HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-11-30 — A polling hiccup is no longer reported as a failed job
+
+**Why.** The client above now waits for a job as long as the server takes, which makes individual polls worth retrying.
+Before this, any poll that did not produce a job row threw straight out of the loop: a dropped connection
+(`fetch` rejecting), an HTTP 5xx from a proxy or a restarting API, or a response body that was not the row at all (an
+HTML error page). The user saw "The analysis failed" while the job row was still `processing` and a worker was still
+running it. Long waits were rare when the browser gave up after 15 minutes; without that deadline they are ordinary.
+
+**What changed.**
+- `frontend/src/api.js`: those three failures are retried on the existing polling backoff, up to **5 consecutive**
+  times. A valid `queued`/`processing` row resets the count. After five in a row the client stops and says
+  "This job may still be running, but its status could not be checked. Reload the page to check again." — a polling
+  problem is never turned into a server-side job failure.
+- An ordinary 4xx is still reported at once from its `detail`, and a terminal `failed`/`cancelled` row still ends the
+  loop with the worker's message. There is still no client-side deadline.
+- The interval now has a floor: the server hint is used only when it is a positive finite number (missing, zero,
+  negative, string, `NaN` and `Infinity` fall back to 1 s) and is clamped to **500 ms … 30 s**. Growth is unchanged
+  (×1.5, 30 s ceiling), so a `0` or malformed hint can no longer produce a tight request loop.
+
+**Tests.** `frontend/src/api.test.js` grew from 47 to **61 tests** under fake timers: a dropped connection, a 5xx and
+an HTML body each recovering to the real result; five failures in a row producing the new message and stopping (the
+request count stops growing); a good poll resetting the count; a `0` hint and `undefined` / `-5` / `0.001` / `"1"` /
+`Infinity` / `NaN` hints each waiting at least 500 ms; the measured 10 s → 15 s → 22.5 s → 30 s schedule; and a 4xx
+reported immediately. Full frontend suite **468 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `app/static` (rebuilt), `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-11-30 — Leaving the analyzing view stops the polling, not the job
+
+**Why.** The client waits for an analysis for as long as the server needs it, which is right, but nothing stopped the
+wait when the person left the analyzing view: switching to another session, going home with Escape or the logo, or
+closing the tab left the browser polling a job nobody was looking at. On a long queue that is minutes of pointless
+requests from a page the person is no longer reading.
+
+**What changed.**
+- `frontend/src/api.js`: `pollJob` takes an optional `AbortSignal`. An already-aborted signal sends no request at all;
+  one that fires later cancels both the request in flight and the wait before the next poll. Either way the loop ends
+  with an `AbortError`, which is not a polling failure: it never counts towards the five-failure limit and never shows
+  the "may still be running" message. `analyzeFile` gains an `onJobQueued` callback that reports the job id as soon as
+  the server accepts it, and a new `resumeAnalysisJob(jobId, { signal })` keeps checking that same job later.
+- `frontend/src/components/AnalyzingView.jsx` (new): the analyzing view now owns the polling lifecycle — its unmount
+  stops the polling, and a session that carries a job id resumes checking when it is shown again.
+- `frontend/src/App.jsx`: one `AbortController` per session; an abort leaves the session exactly as it was (still
+  running) instead of turning it into an error.
+- Nothing is sent to the server to stop anything: aborting only closes this browser's own requests, and the job keeps
+  running and stays readable as before.
+
+**Not changed:** the five consecutive transient failures, the reset after a readable row, immediate 4xx handling,
+server-reported terminal states, the absence of a client deadline, the ×1.5 backoff, the 500 ms/30 s interval bounds,
+the user-safe message, and the API contract.
+
+**Tests.** `frontend/src/api.test.js` grew from 61 to **66 tests**: aborting during a request in flight, aborting
+during a pending 30-second wait (no extra request and no timer left behind), an already-aborted signal (no job request,
+job id still reported), resuming from the stored job id, and a genuine five-failure run with a signal attached still
+ending with the existing message. `AnalyzingView.test.jsx` adds **6** lifecycle tests (unmount stops polling, a job id
+resumes, a re-render does neither). `App.test.jsx` (15 → **16**) uploads to a 202 backend, presses Escape, and checks
+that the polling requests stop, with the session still shown as "Analyzing…". Full frontend suite **481 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/api.test.js`, `frontend/src/App.jsx`, `frontend/src/App.test.jsx`,
+`frontend/src/components/AnalyzingView.jsx` (new), `frontend/src/components/AnalyzingView.test.jsx` (new),
+`app/static` (rebuilt), `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-11-30 — Removing a session stops its polling too
+
+**Why.** Leaving the analyzing view stopped the polling, but a session could also disappear without its view being
+left: removing it from the sidebar while it was still queued. That run had no view left and no session to come back
+to, so it kept asking about the job until the server reported a terminal state.
+
+**What changed.** `frontend/src/App.jsx`: `handleRemove` asks for that session's polling to stop, the same call the
+analyzing view's unmount already makes. Nothing else changes — the job keeps running on the server, no cancellation
+request is sent, and every other session's polling is untouched.
+
+**Tests.** `frontend/src/App.test.jsx` (16 → **18**) adds two that drive the whole app against a queued backend that
+never finishes: removing a loading session stops its requests while the session still on screen keeps polling, and
+switching between two loading sessions polls only the one on screen and then resumes the stored job once — not
+twice — on return. Full frontend suite **483 passed**.
+
+**Files:** `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `app/static` (rebuilt), `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-01 — A queued comparison stops polling when its view is left
+
+**Why.** The abort-and-resume lifecycle was written for single-file analysis. Auditing the other three multi-file
+flows showed that only one of them can be asynchronous: `/api/compare` answers `202` with a job id in worker mode
+(its row is a normal analysis row, so the poll returns the comparison under `result`), while `/api/analyze-combined`
+and `/api/analyze-joined` always run inline and never poll. A queued comparison therefore kept asking about its job
+after the comparing view was left, with no way to pick it up again — the same gap ordinary analysis had.
+
+**What changed.** `frontend/src/api.js`: `compareFiles(fileA, fileB, { signal, onJobQueued })` accepts the same
+options as `analyzeFile` — it reports the job id as soon as the server accepts it and passes the signal to the
+existing `pollJob`. `frontend/src/App.jsx`: `handleCompare` uses the existing `trackAnalysis` / `rememberJob` pair
+instead of its own promise handling, so one `AbortController` per session, stopping on leave or removal, and
+resuming the stored job on return all come from the same helpers. No new controller map, no change to `pollJob`,
+the retry rules, the error messages or the backend. Combine and join are deliberately left alone: they have no job
+id and nothing to abort.
+
+**Tests.** `frontend/src/api.test.js` (66 → **71**): a queued comparison follows its job id to `/api/jobs/{id}` and
+returns the result, remembers the id before the first poll, sends no poll when the signal was already aborted, stops
+on a mid-poll abort without the comparison failure message, keeps "The files could not be compared." for a failed row
+with no message, and resumes through `resumeAnalysisJob` like any other job. `frontend/src/App.test.jsx` (18 → **21**):
+leaving a queued comparison stops its requests and leaves it "Analyzing…", returning resumes the same job once
+(bounded growth), and removing it while loading stops polling. All three fail with the source change reverted.
+Full frontend suite **491 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/src/api.test.js`, `frontend/src/App.test.jsx`,
+`app/static` (rebuilt), `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-14 — Combined and joined analyses run as jobs too
+
+**Why.** `/api/compare` already answered `202` with a job id in worker mode, but `/api/analyze-combined` and
+`/api/analyze-joined` still ran entirely inside the request even when `DATALENS_ANALYZE_MODE=celery`. That left two
+multi-file flows that could hold an API process for the whole analysis. The job types (`analyze_combined`,
+`analyze_joined`) already existed in the model; nothing new was needed.
+
+**What changed.** `app/jobs.py`: `enqueue_compare`'s body moved into `enqueue_multi(job_type, files)`, which stores one
+dataset per input, associates all of them with the job's owner, keeps the first input in the single `dataset_id`
+column, records every input in `config["uploads"]` in request order, commits the rows together and publishes through
+the existing `_publish` (so a refused publish still deletes every row and object). `enqueue_compare`,
+`enqueue_combined` and `enqueue_joined` are thin wrappers, so comparison behaviour is unchanged. `_enqueue` now
+dispatches `analyze_combined` and `analyze_joined` to their tasks. `app/tasks.py`: `run_combined` and `run_joined`
+follow `run_compare` exactly — claim, read every stored input, call the existing `_analyze_combined_sync` /
+`_analyze_joined_sync` (the source of truth), sanitise and complete; an `HTTPException` becomes the inline status and
+message through `jobs.fail`, anything else the generic failure message plus a re-raise. `app/main.py`: both endpoints
+keep every request-shape and size guard before storage, and add a `celery` branch that returns the existing
+`_queued_response` (`202` + `Location`); inline mode still returns the unchanged `200` payload. A missing filename now
+falls back to `upload.csv` instead of reaching `Path(None)` in the combined path.
+
+**Tests.** `tests/test_jobs.py` (43 → **69**): job-type dispatch for all five task kinds; one dataset per upload with
+the job's owner and request order; combined and joined payloads (including `source_files` and `join_info`) equal to
+the inline contract; a rejected join keeps its 400 message; an unexpected combined failure uses the generic 500;
+a duplicate message drops; publish failure removes every row and object; cancel, retention and the stale sweep each
+handle both inputs; retry republishes `analyze_combined` with the original inputs; a retry with one expired input is a
+409; and a missing filename falls back. Full backend suite **641 passed**. No frontend change.
+
+**Files:** `app/jobs.py`, `app/tasks.py`, `app/main.py`, `tests/test_jobs.py`, `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-14 — Combine and join follow their queued jobs in the browser
+
+**Why.** Phase B made `/api/analyze-combined` and `/api/analyze-joined` answer `202` with a job id in worker mode.
+The browser still treated both calls as inline-only: it had no job id to store, no polling loop to stop when the
+view was left, and no way back to a job that finished while the person was elsewhere.
+
+**What changed.** `frontend/src/api.js`: `analyzeCombined(files, { signal, onJobQueued })` and
+`analyzeJoined(a, b, { signal, onJobQueued })` now follow the existing `compareFiles` pattern. A `200` returns the
+same payload as before; a `202` reports the job id through `onJobQueued` before the first poll, then reads the same
+`/api/jobs/{id}` row through `pollJob` with the caller's signal. The combined and joined failure messages, the
+missing-result messages and the result payloads are unchanged. `frontend/src/App.jsx`: `handleCombine` and
+`handleJoin` now use the shared `trackAnalysis` / `rememberJob` lifecycle instead of their own `.then/.catch`, so a
+queued job is stored on its session, polling stops when the analyzing view is left or the session is removed,
+returning resumes the same job through `resumeAnalysis` (one run per session), and an intentional abort never
+becomes a failed session. Inline mode behaves exactly as before.
+
+**Tests.** `frontend/src/api.test.js` (71 → **81**): for each of combine and join — an inline `200` returns the
+payload with no poll, a `202` follows the job id and reports it before the first poll, an already-aborted signal
+sends no poll (the job id is still reported), a mid-poll abort stops without the flow's failure message, and a
+failed row with no message keeps "The files could not be combined." / "The files could not be joined.".
+`frontend/src/App.test.jsx` (21 → **31**): leaving either view stops its polling and leaves the session
+"Analyzing…", returning resumes the same job once, removing the loading session stops it, a repeated resume does
+not add a second poller, switching to another session leaves the combined polling stopped and the other session
+polling, and inline `200` still shows the dashboard with no job request. Full frontend suite **511 passed**.
+
+**Files:** `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/src/api.test.js`, `frontend/src/App.test.jsx`,
+`app/static` (rebuilt: `index-C-0O7LlE.js`, CSS unchanged), `CHANGELOG.md`, `HANDOFF.md`.
+
+## 2026-12-15 — Queued datasets and jobs are owned by an anonymous browser session (F-3)
+
+**Why.** In queued mode every dataset and job row belonged to one shared
+`anonymous@datalens.local` owner. Any caller could list every dataset and read, cancel, retry or download
+another caller's job by id. A UUID in the URL was a bearer secret, not an ownership check.
+
+**What changed.**
+- `app/client_session.py` (new): each browser gets an anonymous session cookie named `datalens_client` on its first
+  queued write. The cookie is `HttpOnly`, `SameSite=Lax`, host-only, `Secure` on HTTPS, and carries a random 256-bit
+  token. Only a SHA-256-derived UUID owner id is stored, never the token. The owner is a `User` row with the exact
+  `anon-<owner_id>@anonymous.invalid` address and the non-verifiable `!anonymous-session-no-login` password hash.
+- Expiry is enforced on the server from `User.created_at` with `DATALENS_CLIENT_SESSION_HOURS` (default 24).
+  Replaying an expired token does not restore access; a new queued write mints a new session. Unusable values fall back
+  to 24.
+- `DATALENS_COOKIE_SECURE` (`auto` default, `always`, `never`) and `DATALENS_TRUSTED_PROXIES` control the `Secure`
+  attribute. In `auto` mode, `X-Forwarded-Proto` counts only when the declared proxy count is met; the value appended by
+  the outermost trusted proxy (`-N` from the right) is used.
+- `app/datasets.py`, `app/jobs.py`, `app/main.py`: `GET /api/datasets`, `GET /api/datasets/{dataset_id}`,
+  `GET /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/download`, `POST /api/jobs/{job_id}/cancel` and
+  `POST /api/jobs/{job_id}/retry` are scoped to the session owner and return `404` for missing, foreign, malformed or
+  expired sessions. Cancel and retry put the owner in the write predicate. Queued creation endpoints set the cookie;
+  reads never mint one.
+- `ensure_owner()` now reuses an existing owner row only when its email is the exact anonymous session address for
+  that owner id and its password hash is the non-verifiable session marker; any other row fails closed.
+- Legacy rows under `anonymous@datalens.local` fail closed and stay inaccessible; they are not deleted. Inline mode
+  remains stateless: no cookie, no owner row, no dataset or job row.
+- `session_max_age()` was removed (no production caller); tests now check `session_expires_at()` instead.
+- Documentation updated: `.env.example`, `README.md`, `HANDOFF.md`, `PROJECT_STATUS.md`, `DECISIONS.md` (ADR-002),
+  `KNOWN_ISSUES.md` (new; no earlier copy exists in the repository history or branches), and
+  `docs/F3_OWNERSHIP_SECURITY_PLAN.md` (status and implementation details corrected).
+
+**Retention limits (no defaults changed).** Session lifetime is 24 hours, a published queued job may wait up to
+72 hours (`DATALENS_STALE_PUBLISHED_QUEUED_HOURS`), and a finished job's objects are kept for 24 hours after completion
+(`DATALENS_RETENTION_HOURS`).
+
+**Tests.** `tests/test_ownership.py` grew from 77 to **82 tests** (focused run: 82 passed, 4 warnings) with added
+checks for reuse refusal on existing non-session rows and for an anonymous-looking row with a real password hash. Full
+backend suite: **723 passed**, 29 existing pandas/`dateutil` warnings in 222.38 s. Baseline before these five tests was
+718 passed. `tests/test_jobs.py` updated for session-owned jobs.
+
+**Limits.** No server-side token revocation; anonymous `User`, dataset and job rows are not pruned (Stage 4 not
+started); an orphan anonymous `User` row can remain if a queued publish fails; CSRF protection relies on
+`SameSite=Lax`; legacy rows stay inaccessible and undeleted. Not production-ready: F-2, F-4 and F-7 remain open and
+production Celery stays disabled.
+
+**Files:** `app/client_session.py` (new), `app/datasets.py`, `app/jobs.py`, `app/main.py`, `tests/test_ownership.py`
+(new), `tests/test_jobs.py`, `.env.example`, `README.md`, `HANDOFF.md`, `CHANGELOG.md`, `PROJECT_STATUS.md`,
+`DECISIONS.md`, `KNOWN_ISSUES.md` (new), `docs/F3_OWNERSHIP_SECURITY_PLAN.md`.
+
+## 2026-12-16 — Synchronize the five-PR stack and align F-3 docs with committed state
+
+**Why.** The five-PR stack was synchronized with normal merge commits so each PR
+contains its parent changes and the Docker CI key fix. Some F-3 documentation
+still said the work was not committed or pushed, and some gates still listed F-3
+as open.
+
+**What changed.** Documentation only:
+- `HANDOFF.md`: F-3 status now records the committed, pushed PR #7 branch; the
+  active-checkout note and the earlier production-gate notes point to the
+  implemented F-3 section.
+- `PROJECT_STATUS.md`: F-3 status records the committed PR #7 branch, pending
+  review and not deployed.
+- `README.md` and `KNOWN_ISSUES.md`: production Celery is described as disabled
+  pending approval, with F-2, F-4 and F-7 still open.
+- `docs/F3_OWNERSHIP_SECURITY_PLAN.md`: status records the committed, pushed
+  PR #7 branch.
+
+Open gates remain unchanged: F-2 outstanding-job cap, F-4 object/row atomicity,
+F-7 versioned migrations, Stage 4 anonymous-owner cleanup, production Celery
+disabled pending approval, and the 24h session / 72h queued-job / 24h
+finished-job retention mismatch.
+
+**Tests.** No code changed. The integrated PR #7 branch passed 723 backend tests,
+511 frontend tests, the production static build, and Compose configuration
+validation.
+
+## 2026-12-19 — F-7 Stage 1: Alembic foundation and baseline migration
+
+**Why.** `create_all` cannot change an existing table, and the models already
+changed once after the first schema was introduced. Versioned migrations need a
+baseline, a CLI and protection against silently stamping a drifted database.
+
+**What changed.**
+- Added root `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako` and
+  `migrations/versions/0001_baseline.py`; removed the broken `app/alembic.ini`
+  stub. The baseline explicitly creates `users`, `datasets`, `analysis_jobs`,
+  `share_links` and `secret_values` with the current foreign keys, indexes,
+  unique rules, nullability, defaults and SQLite JSON / PostgreSQL JSONB
+  variant. It contains no `client_sessions` table and no legacy repair.
+- `app/migrate.py` is now an Alembic-backed CLI: `upgrade [revision]`,
+  `current`, `history`, `check`, and verified `stamp <revision>`. The URL comes
+  from `app.database.db_url()`, never from `alembic.ini`; output and errors
+  redact the password. `upgrade` refuses an existing database with no
+  `alembic_version` table; `stamp` compares the live schema with the models and
+  refuses any drift before writing. Baseline downgrade is documented as
+  destructive and is never run automatically.
+- `Dockerfile` copies `migrations/` and `alembic.ini`; Compose's `migrate`
+  service runs `upgrade head`. `requirements.txt` adds `alembic>=1.13`.
+- `create_all()` stays for existing test fixtures. No API/worker startup runs
+  migrations; production Celery stays disabled.
+- Added `tests/test_migrations.py` (SQLite only) and updated `README.md`,
+  `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md` and `DECISIONS.md`.
+
+**Existing databases.** No database was available to inspect here. History
+shows pre-`691d48f` databases lack `share_links.creator_key_hash`,
+`share_links.size_bytes`, `ix_share_links_expires_at` and `secret_values`
+(`users.is_active` already existed). Such schemas fail stamp verification and
+need a separate repair decision.
+
+**Tests.** `tests/test_migrations.py`: 17 passed. Related persistence, jobs,
+secrets, ownership and storage-security tests: 207 passed, 18 existing warnings.
+PostgreSQL migration compatibility is not verified yet.
+
+**Files:** `alembic.ini` (new), `migrations/env.py` (new),
+`migrations/script.py.mako` (new), `migrations/versions/0001_baseline.py` (new),
+`app/migrate.py`, `app/alembic.ini` (deleted), `Dockerfile`, `docker-compose.yml`,
+`requirements.txt`, `tests/test_migrations.py` (new), `README.md`,
+`KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `DECISIONS.md`,
+`CHANGELOG.md`.
+
+## 2026-12-19 — F-7 Stage 1 review fixes: drift detection and CLI error handling
+
+**Why.** Independent review found incomplete stamp drift detection and an
+uncontrolled CLI error path for malformed database URLs, plus weak failure
+tests.
+
+**What changed.**
+- `app/migrate.py`: `stamp`/`check` schema comparison now covers CHECK
+  constraints (including expressions), index predicates and partial indexes,
+  expression indexes (fail closed instead of skipping), uniqueness, column
+  order, sort direction, collation, dialect index options (including
+  PostgreSQL `postgresql_where`, `postgresql_using`, `postgresql_include`),
+  unexpected indexes and unexpected unique constraints. Reflection warnings
+  and uninspectable indexes/constraints are reported as differences.
+- `upgrade`, `current`, `check` and `stamp` now build the Alembic config and
+  engine inside controlled exception handling, redact error text (including
+  malformed credential URLs), return non-zero without Python tracebacks, and
+  dispose engines when created.
+- `tests/test_migrations.py`: added drift tests for CHECK constraints, partial,
+  expression and changed indexes, unique constraints, foreign keys (missing,
+  extra, changed delete action), type, nullability and server-default drift,
+  non-head revisions, `stamp head`, default `upgrade`, empty version table and
+  exact-state preservation on migration failure. Added subprocess tests for
+  password-bearing malformed and unreachable URLs for all four database
+  commands. Corrected the legacy fixture documentation.
+
+**Tests.** `tests/test_migrations.py`: 30 passed, 0 warnings. Related
+persistence, jobs, secrets, ownership and storage-security tests: 207 passed,
+18 existing warnings. Full backend suite: 753 passed, 29 existing warnings.
+`git diff --check` clean; SQLite autogenerate comparison shows no differences.
+PostgreSQL live migration compatibility remains unverified.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`DECISIONS.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 1: PostgreSQL drift-detection hardening
+
+**Why.** Review found that PostgreSQL index direction, NULL ordering and
+collation, foreign-key options and nested dialect options were not compared
+reliably; some code assumed ASC and binary collation.
+
+**What changed.**
+- `app/migrate.py`: index signatures now use reflected `column_sorting` for
+  ASC/DESC and NULLS FIRST/LAST, with identity checks for `.desc()`/`.asc()`.
+  PostgreSQL index-column collations are read from `pg_catalog`
+  (`indcollation`) and compared with each column's declared/default
+  collation. Dialect options recursively normalize dicts with sorted keys and
+  PostgreSQL defaults (`postgresql_using="btree"`, empty
+  `postgresql_include`, `postgresql_nulls_not_distinct=False`), preserving
+  non-default predicates, operator classes, storage parameters, tablespaces
+  and invalid-index flags. Unique constraints compare dialect options and
+  skip backing unique-constraint indexes to avoid duplicate-index failures.
+  Foreign-key reflection uses fail-closed warning handling and compares
+  constrained columns, referenced schema/table/columns, ondelete, onupdate,
+  match, deferrable and initially; default schema values are normalized.
+  Direction, collation and expression details fail closed when they cannot
+  be read reliably.
+- `tests/test_migrations.py`: added PostgreSQL-shaped reflection tests for
+  ASC/DESC, NULLS FIRST/LAST, default and non-default collations, expression
+  refusal, nested option normalization, unique-constraint options, backing
+  indexes, foreign-key option and warning drift, and a fake PostgreSQL engine
+  baseline with negative drift cases.
+- Updated docs to keep live PostgreSQL 16 compatibility explicitly unverified
+  until real PostgreSQL tests pass.
+
+**Tests.** `tests/test_migrations.py`: 39 passed, 0 warnings. No live
+PostgreSQL 16 server was run; PostgreSQL compatibility remains unverified.
+PostgreSQL-shaped tests use fake reflected data and `pg_catalog` rows, not a
+real server.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`, `README.md`,
+`PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 1: dedicated PostgreSQL 16 migration CI
+
+**Why.** PostgreSQL 16 validation needed a real server, and missing
+PostgreSQL configuration had to fail instead of skipping tests.
+
+**What changed.**
+- `.github/workflows/ci.yml`: added `migrations-postgres` job with a
+  `postgres:16` service, CI-only credentials/database, explicit health wait,
+  `DATALENS_TEST_POSTGRES_REQUIRED=1`, `tests/test_migrations_postgres.py`
+  run with JUnit output, inventory check requiring at least 10 tests and zero
+  skips/failures/errors, and artifact upload. The backend job now ignores only
+  the PostgreSQL-only module and still runs all SQLite tests.
+- `tests/test_migrations_postgres.py` (new): 11 live PostgreSQL tests using a
+  disposable database per test. They cover fresh/repeated upgrade,
+  current/history/check, JSONB columns and operations, index direction/NULL
+  ordering/collation/predicates/INCLUDE/opclass/storage options, foreign keys
+  and delete actions, verified stamp, drift rejection, transactional rollback
+  after DDL failure, password redaction for malformed/unreachable/bad-credential
+  URLs, and downgrade.
+- Updated docs with verified live PostgreSQL 16 CI results.
+
+**Tests.** PostgreSQL 16.16 CI job: 11 passed; JUnit `tests=11 failures=0
+errors=0 skipped=0`. Backend CI job: 762 passed, 29 existing warnings
+(excludes PostgreSQL-only module). `tests/test_migrations.py`: 39 passed,
+0 warnings locally. Frontend, E2E and Docker CI checks passed.
+
+**Files:** `.github/workflows/ci.yml`, `tests/test_migrations_postgres.py`
+(new), `README.md`, `PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`,
+`KNOWN_ISSUES.md`, `CHANGELOG.md`.
+
+## 2026-12-21 — F-7 Stage 2A: verified adoption and Compose startup fix
+
+**Why.** Existing Docker Compose volumes created before Alembic had tables but
+no `alembic_version` table. The migrate service refused `upgrade head`, so the
+API and worker did not start. Existing databases also needed an explicit,
+verified way to be stamped at a named revision, including `0001_baseline`
+when later revisions exist.
+
+**What changed.**
+- `app/migrate.py`: added `adopt <revision>` (and kept `stamp` as a
+  compatibility alias). Adoption replays the migration chain up to the named
+  revision, compares the complete live schema with that expected revision,
+  and stamps only on an exact match. Existing rows and objects stay untouched.
+  Unsupported replay operations fail closed.
+- `upgrade head` remains fail-closed for existing unversioned databases. The
+  opt-in `DATALENS_MIGRATE_ADOPT_REVISION` setting allows the Compose migrate
+  service to verify and adopt that revision before `upgrade head`. It is empty
+  and disabled by default and never bypasses schema verification.
+- `docker-compose.yml` and `.env.example`: exposed the opt-in setting and
+  documented explicit adoption for existing volumes. `migrate` still runs
+  `upgrade head`; API and worker never run migrations. No volume is dropped,
+  reset or overwritten.
+- Historical inspection: `79ecdf3` had `users.is_active` but lacked
+  `secret_values`, `share_links.creator_key_hash`, `share_links.size_bytes`,
+  `ix_share_links_expires_at` and `ix_share_links_creator_key_hash`;
+  `691d48f` still lacked `secret_values`; schemas from `803e2e8` onward match
+  the baseline only when verification finds no differences. Drifted schemas
+  are refused and need a separate reviewed repair plan.
+- Added `docs/DB_ADOPTION_AND_DEPLOY.md`: inventory, backup/restore checks,
+  fresh versus existing identification, adoption, drifted legacy handling,
+  migration execution, pre-deployment checks, version compatibility and
+  rollback/recovery.
+- Tests cover fresh and opt-in Compose startup, explicit adoption with data
+  preservation, repeated adoption and upgrade, drift refusal, historical
+  legacy shapes, adoption at a named revision with later revisions, and
+  password redaction on SQLite and PostgreSQL 16.
+
+**Files:** `app/migrate.py`, `docker-compose.yml`, `.env.example`,
+`docs/DB_ADOPTION_AND_DEPLOY.md` (new), `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`PROJECT_STATUS.md`, `DECISIONS.md`, `HANDOFF.md`, `KNOWN_ISSUES.md`,
+`CHANGELOG.md`.
+
+## 2026-12-25 — F-7 Stage 2A: read-only schema verify command
+
+**Why.** Operators needed to compare a live database with a named revision
+without risking a stamp or schema/data change. Adoption verifies and stamps on
+an exact match, so it cannot be used only to inspect a database.
+
+**What changed.**
+- `app/migrate.py`: added `python -m app.migrate verify <revision>`. It reuses
+the existing named-revision replay and strict `schema_differences` comparison
+used by adoption, reports exact missing/unexpected tables, columns, indexes and
+constraints, and exits 0 only on an exact match. Invalid or unreplayable
+revisions and inspection errors fail closed with a non-zero exit code and
+redacted passwords.
+- Strict read-only connection path: SQLite uses URI `mode=ro` plus
+`PRAGMA query_only=ON` on every connection; PostgreSQL uses
+`default_transaction_read_only=on`. The command confirms read-only state before
+comparing and never writes `alembic_version`, never calls `stamp`, `upgrade`,
+`downgrade` or repair, and never creates, drops or changes schema objects or
+data.
+- Tests cover SQLite and live PostgreSQL 16: exact baseline match, missing and
+unexpected tables/columns, index direction/collation/predicate drift,
+CHECK/unique/foreign-key constraint drift, invalid and unreplayable revisions,
+password redaction, read-only enforcement and fail-closed checks, existing
+data and `alembic_version` preservation, and comparison with a named revision
+when later revisions exist.
+- `.github/workflows/ci.yml`: extended the PostgreSQL 16 job inventory to
+require 25 tests and at least 9 verify tests, with zero skips/failures/errors.
+- Updated CLI documentation and examples in `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md` and `docs/LEGACY_DB_REPAIR_PLANS.md`, and
+recorded the decision in `DECISIONS.md` (ADR-005). No repair migration or SQL
+was added or executed; adoption safety rules, Compose defaults, retention,
+production Celery and Render configuration are unchanged.
+
+**Tests.** `tests/test_migrations.py`: 66 passed locally (12 new verify tests).
+PostgreSQL 16 CI job: 25 passed; JUnit `tests=25 verify_tests=9 failures=0
+errors=0 skipped=0`. Backend CI job: 789 passed, 29 warnings (excludes
+PostgreSQL-only module). Frontend, E2E and Docker CI checks passed.
+
+**Files:** `app/migrate.py`, `tests/test_migrations.py`,
+`tests/test_migrations_postgres.py`, `.github/workflows/ci.yml`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `docs/LEGACY_DB_REPAIR_PLANS.md`,
+`DECISIONS.md`, `KNOWN_ISSUES.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.
+
+## 2026-12-25 — F-7 Stage 2A: read-only legacy database verification checklist
+
+**Why.** Operators need one safe, repeatable procedure to run
+`python -m app.migrate verify 0001_baseline` on an existing database and keep
+evidence for a separate repair review.
+
+**What changed.**
+- Added `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`. It covers confirming the
+  connection target without exposing credentials, confirming a verified
+  backup, recording the engine and version, running the read-only verify
+  command, capturing exact output and exit code, classifying the result as
+  matching, known legacy drift or unexpected drift, recording evidence, and
+  confirming that the database was not stamped or changed.
+- Includes SQLite and PostgreSQL examples, safe SQLite file checks, and
+  PostgreSQL password handling through `.pgpass` or a no-echo prompt. It
+  states that `adopt`, `stamp`, `upgrade`, repair SQL and destructive commands
+  are not part of the checklist.
+- Linked the checklist from `README.md` and
+  `docs/DB_ADOPTION_AND_DEPLOY.md`. No application, migration, test, Compose or
+  CI code changed. No database was connected to, adopted or modified, and no
+  repair SQL or repair migration was created or executed.
+
+**Tests.** Documentation-only change. `git diff --check` passed. Documentation
+commit `a7650a7` CI run `51746971881`: all 5 jobs passed.
+
+**Files:** `docs/LEGACY_DB_READ_ONLY_VERIFICATION.md`, `README.md`,
+`docs/DB_ADOPTION_AND_DEPLOY.md`, `PROJECT_STATUS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.
+
+## 2026-12-25 — Audit priority fixes: compute limits, job caps and combined upload streaming
+
+**Why.** The security and availability audit found unbounded expensive compute
+endpoints, no F-2 outstanding-job cap, object-before-row writes (F-4), and a
+combined upload that read every file before checking the total byte cap.
+
+**What changed.**
+- `app/rate_limit.py`, `app/main.py`: added `TieredSlidingWindowLimiter` and
+  `ComputeRateLimitMiddleware` with a per-client and a global budget for all
+  expensive compute endpoints, spent before FastAPI reads the body. Refusals
+  are consistent `429` responses with `Retry-After` and `Cache-Control:
+  no-store`. The existing trusted-proxy-aware client key and bounded client
+  table are reused. Counters are documented as in memory per process.
+- `app/jobs.py`, `app/storage.py`, `app/client_session.py`: implemented F-4
+  rows-before-object-before-publish ordering for every queued job type, and
+  F-2 admission caps for queued plus processing jobs, globally and per owner,
+  including retries. Admission and insert/reset share one transaction guarded by
+  a PostgreSQL advisory lock (SQLite: process lock and `BEGIN IMMEDIATE`).
+  Refused writes leave no rows, objects, cookies or newly created owner rows.
+- `app/main.py`: `/api/analyze-combined` checks file count before reading and
+  enforces the per-file and cumulative limits chunk by chunk, stopping the read
+  as soon as a limit is crossed.
+- `.env.example`, `.github/workflows/ci.yml`: documented new configuration and
+  added PostgreSQL job-admission tests to the PostgreSQL 16 CI job; the SQLite
+  backend job ignores both PostgreSQL-only modules.
+- Tests: added `tests/test_compute_rate_limit.py`,
+  `tests/test_job_admission.py`, `tests/test_jobs_postgres.py` and
+  `tests/test_combined_upload_limit.py`; `tests/conftest.py` resets compute
+  counters between tests.
+- PR #14 merged while this work was in progress, so `develop` `89610d3` was
+  merged into the feature branch without rebasing or force-pushing.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES and HANDOFF with configuration,
+  transaction design, limitations and test evidence.
+
+**Tests.** On the merged tree, full backend suite: **842 passed**, 29 existing
+warnings (excludes PostgreSQL-only modules). Local PostgreSQL 16.2: **29
+passed** (`tests/test_migrations_postgres.py` 25,
+`tests/test_jobs_postgres.py` 4), including concurrent admission and retry
+races. Focused compute rate-limit, job-admission and combined-upload suites
+passed. Frontend, E2E and Docker were not run because those areas were not
+changed.
+
+**Files:** `app/rate_limit.py`, `app/main.py`, `app/jobs.py`, `app/storage.py`,
+`app/client_session.py`, `.env.example`, `.github/workflows/ci.yml`,
+`tests/conftest.py`, `tests/test_compute_rate_limit.py` (new),
+`tests/test_job_admission.py` (new), `tests/test_jobs_postgres.py` (new),
+`tests/test_combined_upload_limit.py` (new), `README.md`,
+`PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — Phase 2: distributed shared rate limiting with Redis
+
+**Why.** The PR #15 limiter kept per-client and global counters in each API
+process, so multiple API processes or instances each allowed the full budget.
+Deployments that run several API processes need shared, atomic counters without
+assuming Redis exists in production.
+
+**What changed.**
+- `app/rate_limit.py`: kept `memory` as the default backend and added
+  `RedisSlidingWindowLimiter` and `RedisTieredSlidingWindowLimiter`. Each uses
+  an atomic Lua sliding-window script with Redis server `TIME`, sorted sets,
+  per-key TTLs, an atomic global plus per-client check, and a bounded client
+  index. `DATALENS_RATE_LIMIT_BACKEND=redis` enables it;
+  `DATALENS_RATE_LIMIT_REDIS_URL` and related validation/settings are documented
+  in `.env.example`. Configuration is validated at startup and errors name the
+  setting without printing values or credentials.
+- `app/rate_limit.py`, `app/main.py`: middleware uses async limiter checks and
+  returns `503` with `Retry-After`, `Cache-Control: no-store` and a generic
+  detail when Redis fails, times out or returns an invalid reply. The share-read
+  path maps the same failure to `503`. No fallback to memory and no unlimited
+  mode. A per-process circuit breaker fails closed during the retry delay and
+  probes again automatically. Redis clients close on lifespan shutdown.
+- `requirements.txt`: listed `redis>=5.0` directly. `docker-compose.yml`: local
+  API defaults to Redis database 2 (separate from the Celery broker and result
+  backend), opt-out with `memory`. `.env.example`: documents all configuration
+  and defaults to memory. `render.yaml` and production deployment settings were
+  not changed.
+- `.github/workflows/ci.yml`: backend job runs a Redis 7 service with
+  `DATALENS_TEST_REDIS_URL=redis://localhost:6379/15` and
+  `DATALENS_TEST_REDIS_REQUIRED=1`.
+- `tests/test_distributed_rate_limit.py` (new): 26 real-Redis tests for shared
+  counters, atomic concurrency, expiry, bounded keys, trusted proxies, fail-closed
+  503 behavior, timeout and recovery, invalid/missing configuration, and two
+  real API processes sharing one Redis.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-006), HANDOFF and
+  CHANGELOG with architecture, configuration, failure behavior, limitations and
+  test commands.
+
+**Tests.** Focused real-Redis module plus existing share/compute rate-limit
+suites: **83 passed**. Full backend suite with local Redis 7.2.5:
+**868 passed**, 29 existing warnings (excludes PostgreSQL-only modules).
+PostgreSQL job tests were not affected and were not rerun. Frontend/E2E were
+not affected; Docker/Compose CLI validation was not run because Docker is not
+available in the workspace, though `docker-compose.yml`,
+`.github/workflows/ci.yml` and `render.yaml` parsed successfully with PyYAML.
+
+**Files:** `app/rate_limit.py`, `app/main.py`, `requirements.txt`,
+`docker-compose.yml`, `.env.example`, `.github/workflows/ci.yml`,
+`tests/test_distributed_rate_limit.py` (new), `README.md`, `PROJECT_STATUS.md`,
+`KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — PR #16 follow-up: atomic Redis limiter initialization
+
+**Why.** Concurrent sync and async callers could observe partial Redis
+initialization because `_sync_client` was published before script registrations
+and the error tuple were complete. A failed registration could also leave
+partially published clients behind.
+
+**What changed.** `_RedisLimiterBase._ensure_clients` now builds both clients,
+both Lua script registrations and the error tuple privately, validates them,
+then publishes one immutable `_RedisClientState` under the lock. Failed builds
+close created clients and leave no state so a retry starts fresh. Close/aclose
+clear the whole state together; read-only properties keep the old private
+attribute names without exposing partial state. Redis behavior, limits,
+fail-closed handling and memory backend are unchanged.
+
+**Tests.** Added deterministic real-Redis cold-start concurrency and
+failed-initialization retry tests using barriers/events. Focused rate-limit
+suites: **85 passed** (28 real-Redis). Full backend suite with real Redis:
+**870 passed**, 29 existing warnings. PostgreSQL tests were unaffected and not
+rerun.
+
+**Files:** `app/rate_limit.py`, `tests/test_distributed_rate_limit.py`,
+`README.md`, `PROJECT_STATUS.md`, `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — Phase 3: rate-limit observability and operational monitoring
+
+**Why.** The PR #16 Redis rate limiter had fail-closed behavior and a circuit
+breaker but no operational metrics, structured logs or separate readiness view.
+Operators could not see allowed/429/503 outcomes, Redis latency or failure types,
+circuit transitions, client-index exhaustion or initialization failures, and had
+no safe dependency-readiness signal distinct from liveness.
+
+**What changed.**
+- `app/rate_limit.py`: added a thread-safe, in-process `RateLimitMetrics` registry
+  with fixed label vocabularies and a JSON snapshot. Metrics cover request
+  outcomes by memory/Redis backend, Redis command latency histogram, Redis
+  failure categories (connection, timeout, script, protocol, redis_error),
+  initialization failures, circuit-breaker transitions (open, retry, recovery)
+  and client-index capacity exhaustion. Redis Lua scripts return a third safe
+  reason code to distinguish index exhaustion from an ordinary budget refusal;
+  the wait result and HTTP response shapes are unchanged.
+- `app/rate_limit.py`: added structured `app.rate_limit` logs for significant
+  events only (429 rejections, 503 fail-closed responses, Redis failures,
+  initialization failures, client-index exhaustion, circuit transitions).
+  Successful requests are not logged. Logs include event type, backend and safe
+  categories only; no client key, IP, header, body, path, Redis URL, credential
+  or exception text. Memory and Redis limiters now carry a fixed limiter role and
+  backend for bounded labels.
+- `app/rate_limit.py`, `app/main.py`: added `limiter_diagnostics()` and read-only
+  health routes. `GET /api/health` stays liveness only and never touches Redis.
+  `GET /api/health/ready` reports backend, Redis reachability (read-only PING),
+  circuit state, safe error category and operational status (`200`/`503`) without
+  spending budgets or mutating circuit state. `GET /api/health/metrics` returns
+  the safe metrics snapshot. `_enforce_rate_limit` counts and logs share-read
+  503s; middleware does the same for share-create and compute 503s.
+- `tests/test_rate_limit_observability.py` (new): 12 tests covering memory and
+  real Redis metrics for allowed/429/503, Redis latency, real connection/timeout/
+  script failures, circuit open/retry/recovery and recovery after a real
+  `CLIENT PAUSE`, failed initialization with retry, client-index exhaustion,
+  bounded metric cardinality, no secrets in logs/metrics/diagnostics, and health
+  and readiness during Redis outages. `tests/conftest.py` resets metrics between
+  tests.
+- No Prometheus or other monitoring dependency was added. Existing project
+  logging conventions and the existing `/api/health` contract are preserved.
+  `render.yaml`, production secrets, databases, Celery, retention settings and
+  rate-limit thresholds were not changed.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-007), HANDOFF and
+  CHANGELOG with metrics, events, health semantics, limitations and evidence.
+
+**Tests.** Focused observability plus distributed/share/compute rate-limit
+suites: **97 passed** (12 new observability + 28 distributed + 57 existing),
+using a real local Redis 7.2.5. Full backend suite with real Redis: **882
+passed**, 29 existing warnings (PostgreSQL-only modules excluded and not rerun).
+Frontend/E2E were not run because no frontend code changed; Docker was not run
+because it is unavailable in the workspace.
+
+**Files:** `app/rate_limit.py`, `app/main.py`,
+`tests/test_rate_limit_observability.py` (new), `tests/conftest.py`,
+`README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+`HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-26 — Phase 4: operational safety for rate limiting
+
+**Why.** The Phase 3 metrics endpoint was readable without authorization, and
+rate-limit configuration still silently fell back on some bad values. Operators
+also had metrics and logs but no documented alert rules or incident steps.
+
+**What changed.**
+- `app/rate_limit.py`, `app/main.py`: protected `GET /api/health/metrics` with an
+  operator bearer token from `DATALENS_METRICS_TOKEN`. The token must be 32 to
+  512 visible ASCII characters with no spaces, is validated at startup, is not
+  stored in the config object, and is compared with `hmac.compare_digest`.
+  Unset or invalid configuration returns `503`; missing, malformed, or wrong
+  authorization returns `401` with `WWW-Authenticate: Bearer`; authorized
+  responses return `200` with `Cache-Control: no-store`. Supplied tokens and
+  authorization headers are never logged. `/api/health` and
+  `/api/health/ready` stay public and do not spend budgets. Metrics reads remain
+  read-only and do not create Redis keys or change circuit state.
+- `app/rate_limit.py`: made startup validation strict for backend, Redis URL
+  shape, key prefix, maximum clients, Redis timeout/retry/Retry-After, share and
+  compute windows and thresholds, trusted proxies, and the metrics token. Bad
+  values now raise `RateLimitConfigurationError` naming the setting without
+  printing its value, URL, or credentials. Windows require at least 1 second;
+  counts and capacities are positive integers; trusted proxies is non-negative.
+  Default `memory` backend and Redis fail-closed behavior are unchanged. A valid
+  Redis URL may remain set with `memory` because local Compose keeps it for an
+  opt-out; a malformed URL is rejected.
+- `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md` (new): vendor-neutral alert rules and
+  response steps for sustained 503s, circuit opening/failure to recover, Redis
+  initialization failures, Redis command latency, client-index exhaustion, and
+  Redis connection failures. Each rule includes signal, suggested warning and
+  critical thresholds, evaluation window and recovery, likely causes,
+  investigation, safe mitigation, and owner placeholder
+  `RATE_LIMIT_OPERATIONS_OWNER_TBD`. Alert delivery is not configured or
+  active; no provider or destination was invented.
+- `tests/test_rate_limit_operational_safety.py` (new): 61 tests for authorized,
+  unauthorized, malformed and missing metrics access, constant-time comparison,
+  valid/boundary/invalid startup config, secret-free errors, subprocess startup
+  failure, and real-Redis read-only metrics access with an open circuit.
+  `tests/test_rate_limit_observability.py` now authenticates the metrics
+  endpoint; `tests/conftest.py` provides a test-only token fixture.
+- Updated `.env.example`, README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS
+  (ADR-008), HANDOFF and CHANGELOG. No Render, production Redis, secret,
+  database, Celery, retention or rate-limit threshold change was made.
+
+**Tests.** New operational-safety tests: **61 passed**. Focused suites (new +
+observability + distributed + share/compute): **158 passed** with real local
+Redis 7.2.5. Full backend suite with real Redis: **943 passed**, 29 existing
+warnings (PostgreSQL-only modules excluded and not rerun). Frontend, E2E,
+Docker and PostgreSQL-only modules were not run because no frontend, deploy,
+container or database code changed.
+
+**Files:** `app/rate_limit.py`, `app/main.py`,
+`tests/test_rate_limit_operational_safety.py` (new), `tests/conftest.py`,
+`tests/test_rate_limit_observability.py`, `.env.example`, `README.md`,
+`PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+`docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md` (new), `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2026-12-29 — Phase 5: load testing, concurrency and Redis failure drills
+
+**Why.** The Redis-backed limiter and protected endpoints had correctness tests
+but no repeatable load measurement, no concurrent multi-process budget check and
+no controlled Redis failure drills. We needed measured local baselines and
+evidence for fail-closed behavior, recovery and bounded resource use.
+
+**What changed.**
+- `scripts/load_harness.py` (new), `scripts/rate_limit_load_test.py` (new),
+  `scripts/rate_limit_failure_drills.py` (new): local-only loopback tools that
+  start dedicated Redis and uvicorn API processes with synthetic payloads.
+  Load scenarios cover normal traffic, sudden spikes, sustained concurrency,
+  many distinct clients, two API processes sharing per-client and global
+  budgets, boundary/reset, simultaneous same-client requests and mixed
+  share/compute traffic. Drills cover Redis down before/after startup, slow
+  timeout (`CLIENT PAUSE`), recovery, empty restart, ACL-denied script commands
+  and client-index exhaustion, plus three recovery cycles. Reports include RPS,
+  status rates, p50/p95/p99 latency, Redis command latency, CPU/memory and
+  metrics-consistency checks.
+- `tests/test_rate_limit_load_resilience.py` (new): 5 deterministic tests for
+  concurrent shared budgets across two real API processes, process restart with
+  Redis available, counter expiry/recovery and fail-closed startup. Runs in the
+  existing backend CI job; load and drill scripts are not collected by pytest.
+- `app/main.py`: `GET /api/share/{token}` rate-limit `429` now includes
+  `Cache-Control: no-store`, matching the other `429` and `503` paths. Found by
+  the mixed load scenario. Regression assertions added in
+  `tests/test_rate_limit.py` and `tests/test_distributed_rate_limit.py`.
+- `docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` (new): measured local baseline,
+  environment, reproduction commands, drill results, defect/fix, CI decision
+  and limitations. Updated `README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`,
+  `DECISIONS.md` (ADR-009), `HANDOFF.md`, `CHANGELOG.md`. No Render, production
+  Redis, production secret, database, Celery, retention, deployment or
+  rate-limit threshold change was made.
+
+**Tests.** New resilience tests: **5 passed** (~25 s) with real Redis 7.2.5.
+Full backend suite with real Redis: **948 passed**, 29 existing warnings
+(PostgreSQL-only modules excluded and not rerun). All 9 load scenarios passed
+and all 8 drills passed (233 checks) locally on the 2-vCPU VM; measured baseline
+is local only.
+
+**Files:** `app/main.py`, `scripts/load_harness.py` (new),
+`scripts/rate_limit_load_test.py` (new),
+`scripts/rate_limit_failure_drills.py` (new),
+`tests/test_rate_limit_load_resilience.py` (new), `tests/test_rate_limit.py`,
+`tests/test_distributed_rate_limit.py`,
+`docs/RATE_LIMIT_LOAD_AND_FAILURE_TESTS.md` (new), `README.md`,
+`PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`,
+`CHANGELOG.md`.
+
+## 2027-01-01 — Phase 7: storage, database and job-lifecycle hardening
+
+**Why.** The Phase 6 audit found three high-confidence defects: a malformed
+object-storage URL could silently fall back to local disk; database connections
+had no configured timeouts/pool limits and readiness did not check the
+PostgreSQL, storage or broker dependencies required by the operating mode; and
+a retried old job could be swept as stale from its original creation time,
+deleting its upload.
+
+**What changed.**
+- `app/storage.py`: added strict configuration validation and
+  `StorageConfigurationError`. Unset/empty URL keeps local disk; valid
+  `s3://bucket[/prefix]` selects S3; malformed/unsupported URLs, invalid bucket
+  or prefix and invalid `AWS_ENDPOINT_URL_S3` fail startup. Errors never echo
+  URLs or credentials. `validate_configuration()` is called by API lifespan,
+  worker startup, migration CLI and Alembic environment. Added bounded
+  `check_storage_ready()` (writable local data directory or one S3 HeadBucket).
+- `app/database.py`: added validated connection timeout, pool size/overflow/
+  wait/recycle and PostgreSQL statement/lock/idle-in-transaction timeout
+  settings with conservative defaults; SQLite keeps only SQLite-compatible
+  options. Added bounded read-only `check_database_ready()` returning fixed
+  safe categories.
+- `app/main.py`: `GET /api/health` remains liveness only.
+  `GET /api/health/ready` now reports mode-aware database, storage, broker and
+  limiter status; optional dependencies are `not_required`; required outages
+  return `503` with safe categories only. Startup validates database and
+  storage configuration.
+- `app/jobs.py`: added `attempt_queued_at` config timestamp for new jobs and
+  transactional retry reset; stale sweep measures queued age from the current
+  attempt (published and unpublished cutoffs unchanged); `created_at` is
+  preserved and legacy rows fall back to it. No schema migration was needed.
+- `app/worker.py`, `app/migrate.py`, `migrations/env.py`: consistent startup
+  configuration validation.
+- `tests/test_storage_configuration.py`, `tests/test_database_readiness.py`
+  (new), retry/sweep regression tests in `tests/test_jobs.py`, and real
+  PostgreSQL 16 tests in `tests/test_jobs_postgres.py`.
+- Updated `.env.example`, README, PROJECT_STATUS, KNOWN_ISSUES, HANDOFF and
+  CHANGELOG. Remaining Phase 6 findings stay open; no Render, production
+  database/S3/Redis/secret, Celery, retention or deployment change was made.
+
+**Limits.** Real S3/S3-compatible provider store/read/delete was not tested.
+Readiness S3 uses a bounded HeadBucket that needs bucket head permission. This
+is not a production-readiness claim.
+
+## 2027-01-02 — Phase 8: transactional share store and quota safety
+
+**Why.** The Phase 6 audit found M-2: database-backed share creation had no
+concurrency lock around quota checks and eviction, and object payloads were
+deleted before the database transaction committed. Reproduced on the previous
+code: two concurrent SQLite creates with `MAX_ENTRIES=1` committed 2 rows, and
+a failed commit after eviction left a committed row whose object was deleted.
+
+**What changed.**
+- `app/share_store.py`: creation, expired-row pruning, per-client/global
+eviction and insertion now share one transaction under a transaction-scoped
+PostgreSQL advisory lock (`SHARE_LOCK_KEY`, separate from job admission).
+SQLite uses a process lock plus `BEGIN IMMEDIATE`. Get/revoke dead-row cleanup
+uses the same lock. Existing quota values and oldest-expiring-first ordering
+are unchanged.
+- Deletion is post-commit: database rows are removed or revoked first and their
+object URIs are collected. Only after commit does cleanup check that no other
+non-revoked committed share references the URI, then call
+`storage.delete_object`. Failed insert/quota/rollback removes the new
+unreferenced object; ambiguous commit failure leaves the new object in place.
+Deletion or reference-check failures keep committed state intact and are best
+effort; no durable cleanup record or automatic retry is added. Repeated helper
+calls are safe and idempotent.
+- `tests/test_share_store_transactions.py` (new): rollback, insert/quota/commit
+failure, deletion ordering, deletion failure, idempotent cleanup, shared
+reference protection, expired links and SQLite concurrency races.
+- `tests/test_share_store_postgres.py` (new): real PostgreSQL 16 rollback and
+post-commit deletion tests plus separate-process global and per-client quota
+tests. `.github/workflows/ci.yml` runs the new file in the PostgreSQL 16 job.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-010), HANDOFF
+and CHANGELOG. No quota or retention default, outbox, backup/restore, queue,
+Celery, auth, frontend, Render or deployment change was made.
+
+**Limits.** Orphan objects can remain if post-commit deletion fails; there is
+no durable retry/outbox. SQLite locking is for single-process development and
+tests. Real S3 provider deletion was not tested. This is not a
+production-readiness claim.
+
+**Files:** `app/share_store.py`, `tests/test_share_store_transactions.py`
+(new), `tests/test_share_store_postgres.py` (new), `.github/workflows/ci.yml`,
+`README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+`HANDOFF.md`, `CHANGELOG.md`.
+
+## 2027-01-02 — Phase 8.1: share-store review hardening
+
+**Why.** Fresh review of the Phase 8 implementation simplified locking and
+post-commit cleanup and closed test gaps without changing behavior or scope.
+
+**What changed.**
+- `app/share_store.py`: `_locked_share_session()` yields only the session and
+  accepts an optional commit-state object; SQLite lock release is in a nested
+  `finally` so a session close error cannot leak the process lock. Post-commit
+  reference lookup is one targeted SQL query on the JSON `uri` field instead of
+  loading every non-revoked row. `get_share()` reads object storage after its
+  database session closes. Lock key, transaction scope, post-commit ordering,
+  quota values, eviction order and share formats are unchanged.
+- Tests: added deterministic SQLite tests for concurrent revocation and
+  creation, expiration cleanup concurrent with eviction, shared reference
+  survival on eviction, reference-check failure, and commit-success-then-error;
+  commit-failure tests now assert the new object is kept. Added real
+  PostgreSQL 16 tests for rollback preserving committed objects, deletion
+  failure preserving committed state, and multi-process revocation with
+  creation.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-010 hardening
+  note), HANDOFF and CHANGELOG.
+
+**Limits.** Post-commit cleanup remains best effort with no durable outbox or
+retry. The reference check runs after the quota lock is released; the API never
+reuses a stored share object URI, so concurrent API requests cannot add a new
+shared reference to a URI being deleted. SQLite locking remains single-process
+for tests/development; real S3 deletion was not tested. No quota or retention
+default, queue, Celery, auth, frontend, Render or deployment change was made.
+
+**Files:** `app/share_store.py`, `tests/test_share_store_transactions.py`,
+`tests/test_share_store_postgres.py`, `README.md`, `PROJECT_STATUS.md`,
+`KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`, `CHANGELOG.md`.

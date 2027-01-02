@@ -25,10 +25,11 @@ import ExportMenu from './components/ExportMenu';
 import FilterBar from './components/FilterBar';
 import SearchBar from './components/SearchBar';
 import SampleGallery from './components/SampleGallery';
-import { analyzeFile, analyzeCombined, analyzeJoined, compareFiles, downloadCleanedCsv, loadSampleFile, exportPdf, exportHtml, createShareLink, revokeShareLink, fetchSharedAnalysis, exportCode, PersonalDataError } from './api';
+import { analyzeFile, resumeAnalysisJob, analyzeCombined, analyzeJoined, compareFiles, downloadCleanedCsv, loadSampleFile, exportPdf, exportHtml, createShareLink, revokeShareLink, fetchSharedAnalysis, exportCode, PersonalDataError } from './api';
 import { exportAnalysisToExcel } from './exportReport';
 import { buildFindingsText } from './findingsText';
 import CompareView from './components/CompareView';
+import AnalyzingView from './components/AnalyzingView';
 import { applyFilters, recomputeAnalysis } from './filterUtils';
 import { buildSearchIndex } from './searchUtils';
 
@@ -69,6 +70,44 @@ export default function App() {
   // Deliberately memory-only -- the revoke token is the only proof this browser made
   // the link, and it is not something to leave lying around in storage.
   const [shareLinks, setShareLinks] = useState({});
+
+  // One browser-side polling run per session, by session id. Leaving a session's
+  // analyzing view stops its run (see AnalyzingView); the job keeps running on
+  // the server, and showing the session again resumes checking the stored job id.
+  const analysisRuns = useRef(new Map());
+
+  const stopAnalysisPolling = (sessionId) => {
+    const controller = analysisRuns.current.get(sessionId);
+    if (!controller) return;
+    analysisRuns.current.delete(sessionId);
+    controller.abort();
+  };
+
+  // The run that settles a session's status. An abort is expected there -- the
+  // view was left while the job kept running -- so it is not an error to show.
+  const trackAnalysis = (sessionId, run) => {
+    const controller = new AbortController();
+    analysisRuns.current.set(sessionId, controller);
+    const settle = (patch) => setSessions((prev) => prev.map((s) => (
+      s.id === sessionId ? { ...s, ...patch } : s
+    )));
+    run(controller.signal)
+      .then((data) => settle({ status: 'ready', result: data }))
+      .catch((e) => {
+        if (e?.name === 'AbortError') return; // left the view: still running, not failed
+        settle({ status: 'error', error: e.message });
+      })
+      .finally(() => {
+        if (analysisRuns.current.get(sessionId) === controller) analysisRuns.current.delete(sessionId);
+      });
+  };
+
+  // Does nothing if this session is already being polled, so the view mounting
+  // over a live run cannot end up polling the same job twice.
+  const resumeAnalysis = (sessionId, jobId) => {
+    if (analysisRuns.current.has(sessionId)) return;
+    trackAnalysis(sessionId, (signal) => resumeAnalysisJob(jobId, { signal }));
+  };
 
   useEffect(() => {
     // A share link looks like /share/<token> -- the SPA catch-all on the
@@ -152,17 +191,10 @@ export default function App() {
 
     files.forEach((file, idx) => {
       const sessionId = newSessions[idx].id;
-      analyzeFile(file)
-        .then((data) => {
-          setSessions((prev) => prev.map((s) => (
-            s.id === sessionId ? { ...s, status: 'ready', result: data } : s
-          )));
-        })
-        .catch((e) => {
-          setSessions((prev) => prev.map((s) => (
-            s.id === sessionId ? { ...s, status: 'error', error: e.message } : s
-          )));
-        });
+      const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+        s.id === sessionId ? { ...s, jobId } : s
+      )));
+      trackAnalysis(sessionId, (signal) => analyzeFile(file, undefined, { signal, onJobQueued: rememberJob }));
     });
   };
 
@@ -188,6 +220,9 @@ export default function App() {
   };
 
   const handleRemove = (id) => {
+    // A removed session has no view and can never be shown again, so leaving the
+    // analyzing view is not the only way its polling should end.
+    stopAnalysisPolling(id);
     setSessions((prev) => {
       const next = prev.filter((s) => s.id !== id);
       if (id === activeId) {
@@ -336,17 +371,14 @@ export default function App() {
     setCombineMode(false);
     setSelectedForCombine([]);
 
-    analyzeCombined(chosen.map((s) => s.sourceFile))
-      .then((data) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === combinedId ? { ...s, status: 'ready', result: data } : s
-        )));
-      })
-      .catch((e) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === combinedId ? { ...s, status: 'error', error: e.message } : s
-        )));
-      });
+    // A queued combination polls like any other analysis: leaving the combining
+    // view stops the browser-side loop, and the stored job id resumes it.
+    const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+      s.id === combinedId ? { ...s, jobId } : s
+    )));
+    trackAnalysis(combinedId, (signal) => analyzeCombined(
+      chosen.map((s) => s.sourceFile), { signal, onJobQueued: rememberJob },
+    ));
   };
 
   const handleToggleCompareMode = () => {
@@ -385,17 +417,14 @@ export default function App() {
     setCompareMode(false);
     setSelectedForCompare([]);
 
-    compareFiles(chosen[0].sourceFile, chosen[1].sourceFile)
-      .then((data) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === compareId ? { ...s, status: 'ready', result: data } : s
-        )));
-      })
-      .catch((e) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === compareId ? { ...s, status: 'error', error: e.message } : s
-        )));
-      });
+    // A queued comparison polls like any other analysis: leaving the comparing
+    // view stops the browser-side loop, and the stored job id resumes it.
+    const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+      s.id === compareId ? { ...s, jobId } : s
+    )));
+    trackAnalysis(compareId, (signal) => compareFiles(
+      chosen[0].sourceFile, chosen[1].sourceFile, { signal, onJobQueued: rememberJob },
+    ));
   };
 
   const handleToggleJoinMode = () => {
@@ -434,17 +463,14 @@ export default function App() {
     setJoinMode(false);
     setSelectedForJoin([]);
 
-    analyzeJoined(chosen[0].sourceFile, chosen[1].sourceFile)
-      .then((data) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === joinId ? { ...s, status: 'ready', result: data } : s
-        )));
-      })
-      .catch((e) => {
-        setSessions((prev) => prev.map((s) => (
-          s.id === joinId ? { ...s, status: 'error', error: e.message } : s
-        )));
-      });
+    // Same queued-job lifecycle as a combination: one controller per session,
+    // stopped when the joining view is left and resumed from the stored job id.
+    const rememberJob = (jobId) => setSessions((prev) => prev.map((s) => (
+      s.id === joinId ? { ...s, jobId } : s
+    )));
+    trackAnalysis(joinId, (signal) => analyzeJoined(
+      chosen[0].sourceFile, chosen[1].sourceFile, { signal, onJobQueued: rememberJob },
+    ));
   };
 
   const handleTrySample = (sample) => {
@@ -608,12 +634,11 @@ export default function App() {
         )}
 
         {activeSession && activeSession.status === 'loading' && (
-          <div className="session-loading">
-            <p className="upload-title">
-              {activeSession.isCombined ? 'Combining files…' : activeSession.isComparison ? 'Comparing files…' : activeSession.isJoined ? 'Finding a shared key and joining files…' : `Reading ${activeSession.fileName}…`}
-            </p>
-            <p className="dim-sub">Detecting columns, computing KPIs, ranking findings</p>
-          </div>
+          <AnalyzingView
+            session={activeSession}
+            onLeave={stopAnalysisPolling}
+            onResume={resumeAnalysis}
+          />
         )}
 
         {activeSession && activeSession.status === 'error' && (

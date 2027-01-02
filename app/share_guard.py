@@ -21,7 +21,8 @@ server re-derives what it can from the payload it actually receives:
    as numbers elsewhere (the at-risk customer list, scatter points), where no
    pattern can be checked.
 3. TEXT. Every other string in the result -- including every cell of the
-   row-level data, one value at a time -- is searched for email addresses,
+   row-level data, one value at a time, and the snapshot's own `file_name` and
+   `kpis`, which are stored and served next to the result -- is searched for email addresses,
    US-style SSNs and card numbers: high-precision patterns that cannot be
    masked by column, only acknowledged or removed. The row cells matter
    separately from the per-column scan above because that scan needs a
@@ -61,6 +62,24 @@ from app.sensitive_data import classify_header, detect_sensitive_data, _luhn_ok
 BLOCKING = {"high", "medium"}
 MAX_LEAVES = 200_000          # a defensive cap on how many strings are inspected
 
+# How many container levels a payload may have. A real result nests a handful of
+# levels (snapshot -> v2 -> result -> rows -> row); nothing legitimate comes close
+# to this. The walk over the payload is recursive, so without a cap a payload nested
+# thousands deep would reach Python's recursion limit and surface as a RecursionError
+# -- a 500 -- instead of a refusal. This is far above any real payload and far below
+# the interpreter's own limit, so the walk can never get there.
+MAX_NESTING_DEPTH = 100
+
+
+class PayloadTooDeep(ValueError):
+    """Raised when a payload nests past MAX_NESTING_DEPTH.
+
+    A ValueError so a caller that already turns one into a 4xx keeps working;
+    main.create_share_link answers it with a 400 before anything is inspected
+    or stored. The message carries a limit, never any of the payload's content.
+    """
+
+
 # Email detection is deliberately NOT one regex over the whole string. The obvious
 # pattern, [A-Za-z0-9._%+-]+@..., is quadratic on a long run of letters with no "@"
 # (every start position scans to the end before failing), which would let one hostile
@@ -88,19 +107,40 @@ def _list(v) -> list:
     return v if isinstance(v, list) else []
 
 
-def _leaves(node, path: str = "") -> Iterator[tuple]:
+def check_depth(payload, limit: int = MAX_NESTING_DEPTH) -> None:
+    """Raise PayloadTooDeep if `payload` nests deeper than `limit`.
+
+    Iterative on purpose: the check that protects against recursion must not
+    itself recurse. Walks every container once, so it is linear in the payload and
+    can run before the payload is serialised or scanned.
+    """
+    stack = [(payload, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            raise PayloadTooDeep(f"This share payload is nested more than {limit} levels deep.")
+        if isinstance(node, dict):
+            stack.extend((v, depth + 1) for v in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((item, depth + 1) for item in node)
+
+
+def _leaves(node, path: str = "", depth: int = 0) -> Iterator[tuple]:
     """(path, string) for every string in the result, skipping the parts that are
-    scanned as columns."""
+    scanned as columns. Bounded by MAX_NESTING_DEPTH so a hostile payload is a
+    refusal, not a RecursionError."""
+    if depth > MAX_NESTING_DEPTH:
+        raise PayloadTooDeep(f"This share payload is nested more than {MAX_NESTING_DEPTH} levels deep.")
     if isinstance(node, str):
         yield path, node
     elif isinstance(node, list):
         for i, item in enumerate(node):
-            yield from _leaves(item, f"{path}[{i}]")
+            yield from _leaves(item, f"{path}[{i}]", depth + 1)
     elif isinstance(node, dict):
         for k, v in node.items():
             if k in _SKIP_LEAF_KEYS and path == "":
                 continue
-            yield from _leaves(v, f"{path}.{k}" if path else str(k))
+            yield from _leaves(v, f"{path}.{k}" if path else str(k), depth + 1)
 
 
 def contains_email(text: str) -> bool:
@@ -166,26 +206,29 @@ def _row_texts(v2: dict) -> Iterator[str]:
                 yield value
 
 
-def _text_sources(v2: dict) -> Iterator[tuple]:
-    """Everything scanned by the text pass: the result's own strings, then the
-    contents of the row-level data cell by cell."""
+def _text_sources(v2: dict, metadata: Optional[dict] = None) -> Iterator[tuple]:
+    """Everything scanned by the text pass: the result's own strings, the
+    contents of the row-level data cell by cell, then the snapshot fields that are
+    stored and served alongside the result (file_name, kpis)."""
     yield from _leaves(v2)
     for text in _row_texts(v2):
         yield "filterable_data.rows", text
+    if metadata:
+        yield from _leaves(metadata)
 
 
-def _text_findings(v2: dict) -> list:
+def _text_findings(v2: dict, metadata: Optional[dict] = None) -> list:
     # MAX_LEAVES bounds how many strings are inspected, but it must not bound
     # WHICH ones. Stopping at a prefix meant a large result's later rows were
     # never looked at while the scan still reported "nothing found" -- the one
     # outcome a guard like this must not get wrong. When there are more strings
     # than the cap, every step-th one is checked instead, so the whole payload is
     # represented at the same bounded cost.
-    total = sum(1 for _ in _text_sources(v2))
+    total = sum(1 for _ in _text_sources(v2, metadata))
     step = max(1, math.ceil(total / MAX_LEAVES))
 
     hits = {}
-    for n, (_path, text) in enumerate(_text_sources(v2)):
+    for n, (_path, text) in enumerate(_text_sources(v2, metadata)):
         if n % step:
             continue
         if "email" not in hits and contains_email(text):
@@ -200,9 +243,13 @@ def _text_findings(v2: dict) -> list:
             for k, label in hits.items()]
 
 
-def scan_share_payload(v2: dict) -> list:
+def scan_share_payload(v2: dict, metadata: Optional[dict] = None) -> list:
     """Findings that would make this payload unsafe to publish, strongest first.
-    Column names and kinds only -- never a value."""
+    Column names and kinds only -- never a value.
+
+    `metadata` is the rest of the share snapshot (file_name, kpis): it is stored and
+    served with the result, so a value in it is just as public and is scanned the
+    same way."""
     if not isinstance(v2, dict):
         return []
     masked = _declared_masked(v2)
@@ -215,7 +262,7 @@ def scan_share_payload(v2: dict) -> list:
         # prefer the evidence-backed finding over a name-only one for the same column
         if prev is None or (f["source"] == "values" and prev["source"] != "values"):
             merged[f["column"]] = f
-    findings = list(merged.values()) + _text_findings(v2)
+    findings = list(merged.values()) + _text_findings(v2, metadata)
 
     order = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (order[f["confidence"]], f["column"] or ""))

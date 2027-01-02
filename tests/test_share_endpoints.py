@@ -5,6 +5,8 @@ matters as much as the payload itself: a response that a browser or proxy may
 store outlives the link, and a refusal lists column names that describe the
 caller's data.
 """
+from fastapi.testclient import TestClient
+
 from app import body_limit
 from app import main as main_module
 from app import share_cache
@@ -133,3 +135,46 @@ def test_a_link_lost_from_the_cache_is_not_reported_as_expired(client):
     lost = client.get(f"/api/share/{token}")
     assert lost.status_code == 404
     assert "no longer available" in lost.json()["detail"]
+
+
+def test_unknown_top_level_fields_are_dropped_not_stored(client):
+    """ShareRequest ignores fields it does not declare (pydantic's default), and
+    the snapshot is rebuilt from file_name/kpis/v2, so an extra field never
+    reaches either the guard or the link."""
+    created = _share(client, something_else={"note": "jane.doe@corp.example"})
+    assert created.status_code == 200
+    stored = client.get(f"/api/share/{created.json()['token']}").json()
+    assert sorted(stored) == ["file_name", "kpis", "v2"]
+    assert "jane.doe@corp.example" not in created.text
+
+
+def test_a_payload_nested_past_the_depth_limit_answers_400():
+    """share_guard's walk is recursive, so a ~22KB body nested 2,000 deep used to
+    raise RecursionError inside the guard and end the request as a bare 500. The depth
+    cap turns that into a controlled refusal, well before the body could reach any
+    recursive traversal -- and the body cap would not help here: 22KB is far under the
+    25MB limit."""
+    node = {"leaf": "ok"}
+    for _ in range(2_000):
+        node = {"child": node}
+
+    resp = TestClient(main_module.app, raise_server_exceptions=False).post(
+        "/api/share", json={"file_name": "d.csv", "kpis": {}, "v2": node}
+    )
+    assert resp.status_code == 400
+    assert "nested" in resp.json()["detail"]
+    assert "ok" not in resp.json()["detail"]           # nothing from the payload comes back
+
+
+def test_a_payload_nested_within_the_limit_still_creates_a_link():
+    """The cap must not touch a payload that is merely structured: nesting is normal
+    in a real result, only pathological depth is refused."""
+    node = {"leaf": "ok"}
+    for _ in range(20):
+        node = {"child": node}
+
+    resp = TestClient(main_module.app).post(
+        "/api/share", json={"file_name": "d.csv", "kpis": {}, "v2": node}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["share_path"] == f"/share/{resp.json()['token']}"
