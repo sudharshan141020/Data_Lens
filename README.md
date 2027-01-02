@@ -663,3 +663,79 @@ After an intentional change to the API response shape, refresh the captured fixt
 To regenerate the screenshots in this README from the running app:
 `cd frontend && DATALENS_SCREENSHOTS=1 npx playwright test e2e/screenshots.spec.js`
 (skipped otherwise, so CI never runs it).
+## Data Security and Privacy
+
+DataLens follows a privacy-first approach to dataset analysis.
+
+- **Temporary analysis:** Users can analyse datasets without creating an account.
+- **Session isolation:** Anonymous queued jobs and datasets are associated with individual browser sessions.
+- **Protected access:** Dataset and job access is restricted to the owning session.
+- **Secure database migrations:** Alembic manages schema changes with explicit verification for existing databases.
+- **Input validation:** Uploaded datasets and API requests are subject to server-side validation.
+- **Controlled persistence:** Persistent workspaces are intended to remain opt-in rather than mandatory.
+
+### Database Migration Verification
+
+Before applying database migrations, check the current schema:
+
+```bash
+python -m app.migrate check
+```
+
+For an existing unversioned database, verify compatibility before adoption:
+
+```bash
+python -m app.migrate verify 0001_baseline
+```
+
+Existing databases must not be automatically stamped or upgraded without successful schema verification.
+data manipulation up next
+## Production Readiness & Development Status
+
+DataLens is actively evolving from a privacy-first data analysis platform toward a reliable, production-oriented application.
+
+### Implemented Engineering Foundations
+
+- **Privacy and ownership:** Anonymous session ownership, protected dataset and job access, and secure share-link handling.
+- **Rate limiting:** Per-client and global request limits, with an optional distributed Redis-backed implementation.
+- **Operational visibility:** Rate-limit metrics, structured logging, protected diagnostics and readiness checks.
+- **Database migrations:** Alembic-based schema management with explicit adoption and verification for existing databases.
+- **Upload protection:** Request-size limits, streaming upload handling and file-path security controls.
+- **Testing:** Backend, PostgreSQL, Redis integration, frontend, Docker and Playwright CI coverage.
+- **Resilience testing:** Multi-process rate-limit tests, Redis failure drills and repeatable load-testing tools.
+
+### Current Development Priorities
+
+The project is not yet considered production-ready. Current engineering priorities include:
+
+- Reliable database and object-storage backups with verified restoration.
+- Durable object deletion and retention enforcement.
+- Database connection resilience and dependency-aware readiness.
+- Reliable background-job recovery and retry handling.
+- Strict object-storage configuration validation.
+- Improved upload resource controls and operational monitoring.
+
+### Development Philosophy
+
+DataLens follows an incremental engineering approach:
+
+1. Identify and document reliability or security gaps.
+2. Implement focused changes on dedicated feature branches.
+3. Add regression and integration tests.
+4. Validate changes through GitHub Actions.
+5. Review and merge changes into `develop` before considering production releases.
+
+Production deployment settings, secrets and databases are kept separate from development and testing workflows.
+
+## Contribution Workflow
+
+DataLens follows a pull-request-based development workflow:
+
+- `main` is the protected production branch.
+- `develop` is the integration branch.
+- New features and fixes should use dedicated feature branches.
+- Pull requests should target `develop`.
+- CI checks should pass before merging.
+- Direct pushes and force pushes to `main` are restricted.
+
+This keeps changes reviewable, tested, and separate from production releases.
