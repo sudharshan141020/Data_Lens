@@ -282,6 +282,69 @@ continues to run the SQLite tests and excludes both PostgreSQL-only modules.
 The live PostgreSQL 16 baseline, drift, stamping, JSONB, rollback, redaction,
 verify/adopt and job-admission concurrency tests pass in CI.
 
+## Storage, database and dependency readiness
+
+**Object storage fails fast.** An unset or empty `DATALENS_OBJECT_STORAGE_URL`
+selects the documented local filesystem backend (`DATALENS_DATA_DIR`). A
+non-empty value must be a valid `s3://bucket-name[/prefix]` URL; an unsupported
+scheme, malformed URL, invalid bucket name or invalid prefix raises
+`StorageConfigurationError` at API startup, worker startup and from the
+migration CLI instead of silently falling back to local disk. When
+`AWS_ENDPOINT_URL_S3` is set it must be a valid `http(s)` URL without
+credentials, query or fragment. Errors name only the setting and never include
+credentials, access keys, secret values or the complete configured URL.
+See `app/storage.py` and `.env.example`.
+
+**Database connection controls.** PostgreSQL engines receive a connection
+establishment timeout (`DATALENS_DB_CONNECT_TIMEOUT_SECONDS`, default 5),
+connection pool size/overflow/wait/recycle settings
+(`DATALENS_DB_POOL_SIZE=5`, `DATALENS_DB_MAX_OVERFLOW=10`,
+`DATALENS_DB_POOL_TIMEOUT_SECONDS=30`, `DATALENS_DB_POOL_RECYCLE_SECONDS=1800`)
+and server-side statement, lock and idle-in-transaction timeouts
+(`DATALENS_DB_STATEMENT_TIMEOUT_MS=30000`, `DATALENS_DB_LOCK_TIMEOUT_MS=10000`,
+`DATALENS_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000`). SQLite keeps its own
+options (`check_same_thread`, connect timeout) and is not given PostgreSQL-only
+pool or server timeout options. Every value is validated at API, worker and
+migration startup; invalid values stop the process rather than falling back.
+Readiness waits at most `DATALENS_DB_READY_TIMEOUT_SECONDS` (default 2) for a
+read-only `SELECT 1`. Database errors are reported as fixed safe categories
+without connection strings, hostnames or credentials. No automatic retries are
+added for non-idempotent operations.
+
+**Dependency-aware readiness.** `GET /api/health` stays a lightweight liveness
+check and never depends on PostgreSQL, Redis, S3 or the broker.
+`GET /api/health/ready` checks only what the selected operating mode requires
+and returns `503` with fixed safe categories when a required dependency is down:
+
+| Operating mode | Required dependencies | Optional (`not_required`) |
+|---|---|---|
+| `DATALENS_ANALYZE_MODE=inline`, `DATALENS_SHARE_STORE=memory`, rate-limit backend `memory`, no S3 URL configured | None (the stateless local/demo mode) | Database, storage, broker, Redis limiter |
+| Database share store (`DATALENS_SHARE_STORE=database`) | PostgreSQL (`SELECT 1`) and durable storage (local data directory writable, or S3 `HeadBucket` when configured) | Broker, Redis limiter unless selected |
+| Queued analysis (`DATALENS_ANALYZE_MODE=celery`) | PostgreSQL, durable storage and the Celery broker | Redis limiter unless selected |
+| Rate-limit backend `redis` | The Redis limiter (`PING` plus circuit state), in every mode | Unchanged for the other dependencies |
+
+A configured S3 URL makes durable storage a required dependency even in inline
+mode. Local durable storage is ready only when `DATALENS_DATA_DIR` exists and
+is writable. S3 readiness performs one bounded `HeadBucket` request (no object
+listing or bucket enumeration), so the configured credentials need bucket
+head/read permission. Readiness responses contain only fixed statuses and
+categories; they never expose URLs, hostnames, bucket names, credentials,
+exception text or connection details. The endpoint is side-effect free: it does
+not write data, create Redis keys or change limiter circuit state.
+
+**Job attempt timestamps and stale sweeps.** A queued job's age is measured
+from the current attempt's `attempt_queued_at` timestamp in the job `config`,
+not from the original `AnalysisJob.created_at`, which is preserved for
+historical reporting. Retrying a failed job resets `attempt_queued_at` to the
+retry time in the same transactional update as the failed-to-queued reset
+(and a refused publish restores the previous state). Published and unpublished
+queued jobs both use that current-attempt age with their existing cutoffs
+(`DATALENS_STALE_PUBLISHED_QUEUED_HOURS=72` and
+`DATALENS_STALE_QUEUED_MINUTES=60`). Genuinely abandoned retries are still
+swept, uploads of valid retries are kept, and legacy rows without the key fall
+back to `created_at`. This is an additive config key, not a schema change; no
+automatic production database upgrade is performed.
+
 ## Supported file formats
 `.csv`, `.tsv`, `.xlsx`, `.xls` — column roles (date, revenue, profit,
 category, region, customer, etc.) are auto-detected from the header names or
@@ -426,13 +489,19 @@ so measure your own.
   Successful requests are not logged; rejections, 503s, Redis failures, initialization failures,
   client-index exhaustion and circuit transitions (`event=circuit_breaker_transition
   transition=open|retry|recovery`) are logged without secrets or client identifiers.
-  `GET /api/health` remains liveness only and never touches Redis. `GET /api/health/ready` reports
-  the limiter backend, Redis reachability, circuit state and whether the limiter is operational;
-  it returns `503` when a Redis backend is unreachable or its circuit is open, and `200` for the
-  memory backend. Health endpoints are GET-only and do not spend rate-limit budgets; the readiness
-  probe runs a read-only Redis `PING` and does not create rate-limit keys. No Prometheus dependency
-  was added; this keeps the existing minimal dependency set. Metrics and health details are per
-  process and are not a production-readiness claim. Vendor-neutral alert definitions and the
+  `GET /api/health` remains liveness only and never touches PostgreSQL, Redis or object storage.
+  `GET /api/health/ready` reports the limiter backend, Redis reachability, circuit state and whether
+  the limiter is operational; it returns `503` when a Redis backend is unreachable or its circuit
+  is open, and `200` for the memory backend. It also reports the selected `mode` (`analyze` and
+  `share_store`) and per-dependency status for `database`, `storage` and `broker`. Only the
+  dependencies the selected mode requires are checked; optional dependencies report
+  `not_required` and never make the endpoint fail. See the dependency-readiness section below.
+  Health endpoints are GET-only and do not spend rate-limit budgets; the readiness probe runs a
+  read-only Redis `PING`, a read-only database `SELECT 1`, a local-directory check or one bounded
+  S3 `HeadBucket`, and a bounded broker probe only when required. It never creates rate-limit keys
+  or changes limiter circuit state. No Prometheus dependency was added; this keeps the existing
+  minimal dependency set. Metrics and health details are per process and are not a
+  production-readiness claim. Vendor-neutral alert definitions and the
   response runbook are in `docs/RATE_LIMIT_OPERATIONS_RUNBOOK.md`; no alert destination or delivery
   is configured, and no alert is actively sent.
 - **Queued-mode job caps (F-2) and ordering (F-4).** When queued mode is used, a new upload or a
@@ -515,7 +584,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 948 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit, observability and multi-process resilience tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 1,049 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit, observability and multi-process resilience tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 

@@ -677,3 +677,46 @@ databases, Celery, retention settings or rate-limit thresholds were changed.
   KNOWN_ISSUES, DECISIONS (ADR-009), HANDOFF and CHANGELOG. Results are local
   loopback measurements on a shared 2-vCPU VM; Redis remains a single endpoint
   without Sentinel/Cluster or persistence guarantees; metrics stay per process.
+
+## Phase 7 — Storage, database and job-lifecycle hardening (2027-01-01)
+
+Branch `feat/phase7-storage-db-job-hardening` from `develop`
+`ad62400c8deba7fbec3db3d934ed8e21d4729f8c`. Phase 7 addresses three confirmed
+Phase 6 audit findings only: H-6, H-5 and M-1.
+
+- **H-6 — fail-fast storage configuration.** `app/storage.py` now validates
+  `DATALENS_OBJECT_STORAGE_URL` and optional `AWS_ENDPOINT_URL_S3` through
+  `validate_configuration()`, called at API lifespan startup, worker module
+  startup, migration CLI startup and Alembic environment loading. Empty/unset
+  selects local disk; valid `s3://bucket[/prefix]` selects S3; malformed,
+  unsupported, invalid bucket/prefix and invalid endpoint values raise a safe
+  `StorageConfigurationError` that never echoes the configured URL or
+  credentials. Storage APIs and key/path containment checks are unchanged.
+- **H-5 — database connection controls and readiness.** `app/database.py` adds
+  validated configuration for PostgreSQL connect timeout, pool size/overflow/
+  wait/recycle and server statement/lock/idle-in-transaction timeouts, with
+  conservative defaults documented in `.env.example` and README. SQLite keeps
+  only its compatible options. `check_database_ready()` runs a bounded,
+  read-only `SELECT 1` and returns fixed safe categories.
+  `GET /api/health` remains liveness only; `GET /api/health/ready` now checks
+  database, durable storage, broker and Redis limiter only when the selected
+  operating mode requires them, reports optional dependencies as
+  `not_required`, returns `503` on required outages, and exposes only safe
+  fields/categories.
+- **M-1 — retry attempt timestamp.** `app/jobs.py` records
+  `attempt_queued_at` in job `config` for new jobs and resets it transactionally
+  on retry while preserving `created_at`. The stale sweep uses the current
+  attempt timestamp for queued jobs (published and unpublished with their
+  existing cutoffs); legacy rows without the key fall back to `created_at`.
+  No schema migration was required.
+- **Tests.** New `tests/test_storage_configuration.py`,
+  `tests/test_database_readiness.py`, retry/sweep regression tests in
+  `tests/test_jobs.py`, and real PostgreSQL 16 engine/readiness/retry tests in
+  `tests/test_jobs_postgres.py`. Full local backend suite, PostgreSQL CI and
+  S3 limitations are reported in the Phase 7 handoff/report; real S3 provider
+  integration remains outstanding.
+- **Scope control.** No backup/restore automation, outbox/orphan
+  reconciliation, queue redesign, authentication, share-quota redesign, upload
+  memory changes, frontend changes, Redis Sentinel/Cluster or deployment
+  changes were made. The remaining Phase 6 findings stay open in
+  `KNOWN_ISSUES.md`, and this is not a production-readiness claim.

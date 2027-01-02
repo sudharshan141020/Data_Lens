@@ -176,6 +176,13 @@ STALE_MESSAGES = {
 # _mark_published). The sweep uses it to tell backlog from a stranded row.
 PUBLISHED_CONFIG_KEY = "published"
 
+# ISO-8601 UTC timestamp of when the current queue attempt was created (a new
+# job or a retry). Staleness for a queued row is measured from this timestamp,
+# never from AnalysisJob.created_at, which keeps the original historical
+# creation time across retries. Rows written before this key existed fall back
+# to created_at, preserving their previous behavior.
+ATTEMPT_QUEUED_CONFIG_KEY = "attempt_queued_at"
+
 
 class QueueUnavailable(RuntimeError):
     """The job could not be handed to the queue; nothing was accepted.
@@ -302,6 +309,18 @@ def analyze_mode() -> str:
 
 def _now() -> datetime:
     return datetime.now(tz=UTC)
+
+
+def _attempt_queued_at(job: AnalysisJob) -> datetime | None:
+    """When the current queue attempt began, or None for a legacy row."""
+    value = dict(job.config or {}).get(ATTEMPT_QUEUED_CONFIG_KEY)
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return _as_utc(parsed)
 
 
 # ---------------------------------------------------------------------------
@@ -556,6 +575,7 @@ def enqueue_analysis(
             "filename": filename,
             "column_overrides": column_overrides,
             "upload_uri": upload_uri,
+            ATTEMPT_QUEUED_CONFIG_KEY: _now().isoformat(),
         },
     )
     writes = [(
@@ -598,7 +618,11 @@ def enqueue_multi(job_type: str, files: list[tuple[str, bytes]], owner_id: str) 
         status=JobStatus.QUEUED,
         progress=0,
         current_stage=STAGES[JobStatus.QUEUED],
-        config={"uploads": inputs, "filenames": [name for name, _raw in files]},
+        config={
+            "uploads": inputs,
+            "filenames": [name for name, _raw in files],
+            ATTEMPT_QUEUED_CONFIG_KEY: _now().isoformat(),
+        },
     )
     return _accept_job(job, datasets, writes, owner_id)
 
@@ -672,6 +696,7 @@ def _export_job(
             "filename": filename,
             "export_format": EXPORT_FORMATS[job_type],
             "uploads": inputs,
+            ATTEMPT_QUEUED_CONFIG_KEY: _now().isoformat(),
         },
     )
     return _accept_job(job, datasets, writes, owner_id)
@@ -971,6 +996,10 @@ def retry_job(job_id: str, owner_id: str) -> AnalysisJob:
         }
         config = dict(previous["config"])
         config.pop(PUBLISHED_CONFIG_KEY, None)
+        # A retry is a new queue attempt: reset the attempt timestamp in the
+        # same UPDATE as the failed -> queued reset. created_at is untouched so
+        # historical reporting still shows when the job was first created.
+        config[ATTEMPT_QUEUED_CONFIG_KEY] = now.isoformat()
         _check_admission(session, owner_id)
         changed = session.execute(
             update(AnalysisJob)
@@ -1155,11 +1184,15 @@ def sweep_stale_jobs(now: datetime | None = None) -> dict:
             published = status == JobStatus.QUEUED and bool(
                 dict(job.config or {}).get(PUBLISHED_CONFIG_KEY)
             )
-            # A queued job is judged by when it was created; a processing job by
-            # when its worker started (falling back to created_at for a row that
-            # predates claim setting started_at).
-            reference = job.started_at if status == JobStatus.PROCESSING else job.created_at
-            reference = _as_utc(reference or job.created_at or job.updated_at)
+            # A queued job is judged by the start of its current queue attempt
+            # (a retry resets that timestamp), not its original created_at. A
+            # processing job is judged by when its worker started. Legacy rows
+            # without an attempt timestamp fall back to created_at.
+            if status == JobStatus.PROCESSING:
+                reference = job.started_at or job.created_at
+            else:
+                reference = _attempt_queued_at(job) or job.created_at
+            reference = _as_utc(reference or job.updated_at)
             if reference is None or now - reference < stale_after(status, published):
                 continue
 

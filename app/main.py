@@ -14,9 +14,12 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from app import client_session, datasets
+from app import database
 from app import jobs
 from app import rate_limit
 from app import secrets as secret_store
+from app import share_store
+from app import storage
 from app.models import JobStatus, JobType
 from app.body_limit import BodySizeLimitMiddleware
 from app.column_detector import detect_columns
@@ -121,6 +124,8 @@ async def _lifespan(_app: FastAPI):
     would otherwise seal a credential under a guessable key.
     """
     secret_store.validate_configured()
+    database.validate_configuration()
+    storage.validate_configuration()
     yield
     for limiter in (_SHARE_CREATE_LIMITER, _SHARE_READ_LIMITER, _COMPUTE_LIMITER):
         aclose = getattr(limiter, "aclose", None)
@@ -1527,22 +1532,135 @@ def _limiter_status_inputs():
     }
 
 
+READY_TIMEOUT_SECONDS = 2.0
+
+
+def _dependency_not_required() -> dict:
+    return {"required": False, "status": "not_required", "error_category": None}
+
+
+def _dependency_result(required: bool, ready: bool, category: str) -> dict:
+    if not required:
+        return _dependency_not_required()
+    return {
+        "required": True,
+        "status": "ok" if ready else "unavailable",
+        "error_category": None if ready else category,
+    }
+
+
+def _check_broker_ready(timeout_seconds: float = READY_TIMEOUT_SECONDS) -> tuple[bool, str]:
+    """Bounded broker reachability check for queued mode.
+
+    Returns a fixed safe category and never includes the broker URL, host,
+    credentials or exception text.
+    """
+    url = os.environ.get("DATALENS_REDIS_URL", "redis://localhost:6379/0")
+    try:
+        scheme = url.split("://", 1)[0].lower() if "://" in url else ""
+        if scheme in {"redis", "rediss", "unix"}:
+            import redis
+
+            client = redis.Redis.from_url(
+                url,
+                socket_connect_timeout=timeout_seconds,
+                socket_timeout=timeout_seconds,
+            )
+            try:
+                client.ping()
+            finally:
+                client.close()
+            return True, "ok"
+        from kombu import Connection
+
+        connection = Connection(
+            url,
+            connect_timeout=timeout_seconds,
+            transport_options={
+                "socket_timeout": timeout_seconds,
+                "socket_connect_timeout": timeout_seconds,
+            },
+        )
+        try:
+            connection.ensure_connection(max_retries=1, timeout=timeout_seconds)
+        finally:
+            connection.release()
+        return True, "ok"
+    except Exception as exc:  # noqa: BLE001 - translated to a fixed category
+        text_value = str(exc).lower()
+        if "timeout" in text_value or "timed out" in text_value:
+            return False, "timeout"
+        return False, "unavailable"
+
+
 @app.get("/api/health/ready")
 def health_ready(response: Response):
-    """Dependency readiness for the rate limiter; separate from liveness.
+    """Dependency readiness for the configured operating mode.
 
-    `/api/health` stays a pure liveness check and never touches Redis. This
-    endpoint reports the configured limiter backend, Redis reachability, a safe
-    circuit-breaker state and whether the limiter is operational. A memory
-    backend is always ready. A Redis backend answers 503 while Redis is
-    unreachable or the circuit is open, and returns only fixed safe categories
-    (never a URL, host, port, credential or exception detail). The read-only
-    PING does not run a limiter script and does not spend a rate-limit budget.
+    `/api/health` stays a pure liveness check and never touches PostgreSQL,
+    Redis or object storage. This endpoint checks only the dependencies the
+    selected mode requires:
+
+    - inline + memory share store + memory rate limiter: no external
+      dependency is required, matching the stateless local/demo mode.
+    - database share store or celery analysis mode: PostgreSQL must answer a
+      bounded read-only `SELECT 1`.
+    - durable storage (celery analysis, database share store, or an explicitly
+      configured S3 URL): local data directory writability or one bounded S3
+      HeadBucket request must succeed.
+    - redis rate-limit backend: the existing read-only Redis PING and circuit
+      state must be healthy.
+    - celery analysis mode: the broker must answer a bounded connection probe.
+
+    Optional dependencies are reported as `not_required` and never make the
+    endpoint fail. The response contains only fixed safe categories and never
+    exposes URLs, hostnames, credentials, bucket names or exception text.
     """
     diagnostics = rate_limit.limiter_diagnostics(_limiter_status_inputs())
-    ready = bool(diagnostics.get("operational"))
+    analyze_mode = jobs.analyze_mode()
+    share_backend = share_store.backend()
+    database_required = (
+        analyze_mode == jobs.CELERY or share_backend == share_store.DATABASE
+    )
+    try:
+        remote_storage_configured = storage.backend_name() == "s3"
+    except storage.StorageConfigurationError:
+        remote_storage_configured = True
+    storage_required = database_required or remote_storage_configured
+    broker_required = analyze_mode == jobs.CELERY
+
+    if database_required:
+        db_ok, db_category = database.check_database_ready()
+    else:
+        db_ok, db_category = True, "ok"
+    if storage_required:
+        storage_ok, storage_category = storage.check_storage_ready(READY_TIMEOUT_SECONDS)
+    else:
+        storage_ok, storage_category = True, "ok"
+    if broker_required:
+        broker_ok, broker_category = _check_broker_ready()
+    else:
+        broker_ok, broker_category = True, "ok"
+
+    database_status = _dependency_result(database_required, db_ok, db_category)
+    storage_status = _dependency_result(storage_required, storage_ok, storage_category)
+    broker_status = _dependency_result(broker_required, broker_ok, broker_category)
+    limiter_ready = bool(diagnostics.get("operational"))
+    ready = (
+        limiter_ready
+        and db_ok
+        and storage_ok
+        and broker_ok
+    )
     response.status_code = 200 if ready else 503
-    return {"status": "ready" if ready else "not_ready", "limiter": diagnostics}
+    return {
+        "status": "ready" if ready else "not_ready",
+        "mode": {"analyze": analyze_mode, "share_store": share_backend},
+        "database": database_status,
+        "storage": storage_status,
+        "broker": broker_status,
+        "limiter": diagnostics,
+    }
 
 
 @app.get("/api/health/metrics")
