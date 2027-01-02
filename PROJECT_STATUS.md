@@ -759,3 +759,32 @@ M-2 only; quota and retention defaults are unchanged.
   quota default change, backup/restore, queue reconciliation, Celery,
   authentication, frontend, Redis Sentinel/Cluster or deployment change was
   made. This is not a production-readiness claim.
+
+## Phase 8.1 — Share-store review hardening (2027-01-02)
+
+Branch `feat/phase8-transactional-share-store`, same PR #21; review and
+hardening of Phase 8 with no change to quota or retention defaults.
+
+- **Locking simplification.** `_locked_share_session()` now yields only the
+  session and uses an explicit commit-state object for post-error cleanup.
+  The SQLite process lock and session close are released in nested `finally`
+  blocks, so a close failure cannot leak the process lock. PostgreSQL keeps
+  one transaction-scoped advisory lock; there is no nested lock, and cleanup
+  and object-storage work run only after the lock is released.
+- **Cleanup simplification.** `_uri_is_referenced()` is one targeted SQL query
+  on the JSON `uri` field instead of loading every non-revoked row. `get_share`
+  copies row fields in a short session and reads object storage after the
+  database session closes. Cleanup remains post-commit, best effort and
+  idempotent; the post-commit reference check is documented as a best-effort
+  guard because it runs after the lock is released.
+- **Tests.** Added deterministic SQLite tests for concurrent revocation and
+  creation, expiration cleanup concurrent with eviction, shared reference
+  survival on eviction, reference-check failure, and commit-success-then-error.
+  Strengthened commit-failure tests to assert the new object is kept. Added
+  real PostgreSQL 16 tests for rollback preserving committed objects, deletion
+  failure preserving committed state, and separate-process revocation with
+  creation.
+- **Verified.** Focused share/persistence/ownership/storage suites passed
+  locally (262 tests); full backend and real PostgreSQL 16 results are recorded
+  in the task report and CI. The remaining orphan-object limitation is
+  unchanged; no durable outbox or retry was added.

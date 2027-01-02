@@ -184,9 +184,25 @@ Implemented on the feature branch and covered by tests. These limits remain:
   rows and objects intact. Pre-commit failures remove the new unreferenced
   object; an ambiguous commit failure leaves the new object in place. A storage
   deletion failure or post-commit reference-check failure leaves committed
-  state intact but can leave an orphan object. There is no durable cleanup
+  state intact but can leave an orphan object. The post-commit shared-reference
+  check runs after the quota lock is released, so it is a best-effort guard;
+  the API creates a unique object URI per share, so no concurrent API request
+  can add a shared reference to a URI being deleted. There is no durable cleanup
   record, outbox or automatic retry, so guaranteed eventual object deletion is
   not claimed. A repeated cleanup call is safe and idempotent.
+
+### Phase 8.1 review hardening (2027-01-02)
+
+- Lock helper now yields only the session and releases the SQLite process lock
+  even if session close fails; no nested locking or storage calls under the
+  quota lock. Post-commit reference lookup is one targeted SQL query per URI
+  and `get_share` reads object storage after its database session closes.
+- Added deterministic SQLite tests for concurrent revocation and creation,
+  expiration cleanup during eviction, shared-reference survival on eviction,
+  reference-check failure, and a commit that succeeds then raises. Added real
+  PostgreSQL 16 tests for rollback preserving committed objects, storage
+  deletion failure, and multi-process revocation with creation. Cleanup
+  remains best effort; the orphan-object limit is unchanged.
 
 ## Remaining Phase 6 findings (not addressed in Phases 7-8)
 

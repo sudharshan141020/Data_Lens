@@ -130,6 +130,19 @@ def _object_files(data_dir: str) -> list:
     return sorted(item for item in path.rglob("*") if item.is_file())
 
 
+def _collect_processes(processes, results) -> list[tuple]:
+    try:
+        outcomes = [results.get(timeout=60) for _ in processes]
+    finally:
+        for process in processes:
+            process.join(timeout=30)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=10)
+    assert [process.exitcode for process in processes] == [0] * len(processes)
+    return outcomes
+
+
 def _pg_worker(
     url: str,
     data_dir: str,
@@ -190,16 +203,30 @@ def _run_processes(
     ]
     for process in processes:
         process.start()
+    return _collect_processes(processes, results)
+
+
+def _pg_revoke_worker(
+    url: str,
+    data_dir: str,
+    token: str,
+    revoke_token: str,
+    barrier,
+    results,
+) -> None:
+    """Separate process: configure its own engine and revoke one share."""
+    os.environ["DATALENS_DB_URL"] = url
+    os.environ["DATALENS_DATA_DIR"] = data_dir
+    os.environ["DATALENS_SHARE_STORE"] = "database"
+    from app import database
+
+    database.get_engine()
     try:
-        outcomes = [results.get(timeout=60) for _ in processes]
-    finally:
-        for process in processes:
-            process.join(timeout=30)
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=10)
-    assert [process.exitcode for process in processes] == [0] * len(processes)
-    return outcomes
+        barrier.wait(timeout=30)
+        outcome = share_store.revoke_share(token, revoke_token)
+        results.put(("ok", "revoke", outcome))
+    except BaseException as exc:  # noqa: BLE001 - report to the parent process
+        results.put(("error", type(exc).__name__, str(exc)))
 
 
 # ---------------------------------------------------------------------------
@@ -226,11 +253,85 @@ def test_postgresql_commit_failure_keeps_committed_row_and_object(postgres_url, 
 
     assert [row.token for row in _rows()] == [old]
     assert storage.object_exists(old_uri)
+    # The new object is left in place because the commit outcome is uncertain.
+    assert len(_object_files(str(tmp_path / "data"))) == 2
 
     new, _expires, _revoke = share_store.create_share({"v2": {"new": True}}, quota_key="b")
     assert [row.token for row in _rows()] == [new]
     assert not storage.object_exists(old_uri)
     assert storage.object_exists(_uri_of(new))
+
+
+def test_postgresql_rollback_preserves_committed_objects(postgres_url, tmp_path, monkeypatch):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 1)
+    old, _expires, _revoke = share_store.create_share({"v2": {"old": True}}, quota_key="a")
+    old_uri = _uri_of(old)
+    data_dir = str(tmp_path / "data")
+
+    def fail_room(*args, **kwargs):
+        raise RuntimeError("simulated quota failure")
+
+    monkeypatch.setattr(share_store, "_make_room", fail_room)
+    with pytest.raises(RuntimeError, match="simulated quota failure"):
+        share_store.create_share({"v2": {"new": True}}, quota_key="b")
+
+    assert [row.token for row in _rows()] == [old]
+    assert storage.object_exists(old_uri)
+    assert len(_object_files(data_dir)) == 1
+    assert share_store.get_share(old) == {"v2": {"old": True}}
+
+
+def test_postgresql_deletion_failure_keeps_committed_state(postgres_url, tmp_path, monkeypatch):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 1)
+    old, _expires, _revoke = share_store.create_share({"v2": {"old": True}}, quota_key="a")
+    old_uri = _uri_of(old)
+
+    real_delete = storage.delete_object
+
+    def fail_delete(uri):
+        if uri == old_uri:
+            raise RuntimeError("simulated storage failure")
+        return real_delete(uri)
+
+    monkeypatch.setattr(storage, "delete_object", fail_delete)
+    new, _expires, _revoke = share_store.create_share({"v2": {"new": True}}, quota_key="b")
+
+    assert [row.token for row in _rows()] == [new]
+    assert storage.object_exists(_uri_of(new))
+    assert storage.object_exists(old_uri)
+
+
+def test_postgresql_multi_process_revocation_and_creation(postgres_url, tmp_path, monkeypatch):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 1)
+    data_dir = str(tmp_path / "data")
+    old, _expires, revoke = share_store.create_share({"v2": {"old": True}}, quota_key="a")
+    old_uri = _uri_of(old)
+
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    results = context.Queue()
+    processes = [
+        context.Process(
+            target=_pg_revoke_worker,
+            args=(postgres_url, data_dir, old, revoke, barrier, results),
+        ),
+        context.Process(
+            target=_pg_worker,
+            args=(postgres_url, data_dir, "b", 1, 100, 0, barrier, results),
+        ),
+    ]
+    for process in processes:
+        process.start()
+    outcomes = _collect_processes(processes, results)
+
+    assert all(outcome[0] == "ok" for outcome in outcomes), outcomes
+    outcome = next(item[2] for item in outcomes if len(item) == 3)
+    new = next(item[1] for item in outcomes if len(item) == 2)
+    assert outcome in {"revoked", "not_found"}
+    assert [row.token for row in _rows()] == [new]
+    assert storage.object_exists(_uri_of(new))
+    assert not storage.object_exists(old_uri)
+    assert len(_object_files(data_dir)) == 1
 
 
 def test_postgresql_existing_object_is_deleted_only_after_commit(

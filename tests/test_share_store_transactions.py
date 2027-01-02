@@ -145,7 +145,36 @@ def test_commit_failure_keeps_committed_row_and_existing_object(database, monkey
     rows = _rows()
     assert [row.token for row in rows] == [old]
     assert storage.object_exists(old_uri)
+    # The new object is left in place because the commit outcome is uncertain.
+    assert len(_object_files(database)) == 2
     assert share_store.get_share(old) == {"v2": {"old": True}}
+
+
+def test_commit_success_then_error_keeps_committed_row_and_all_objects(database, monkeypatch):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 1)
+    old, _expires, _revoke = share_store.create_share({"v2": {"old": True}}, quota_key="a")
+    old_uri = _uri_of(old)
+
+    real_commit = share_store._commit_session
+
+    def commit_then_raise(session):
+        real_commit(session)
+        raise RuntimeError("simulated lost commit acknowledgement")
+
+    monkeypatch.setattr(share_store, "_commit_session", commit_then_raise)
+    with pytest.raises(RuntimeError, match="lost commit acknowledgement"):
+        share_store.create_share({"v2": {"new": True}}, quota_key="b")
+
+    rows = _rows()
+    assert len(rows) == 1
+    new = rows[0].token
+    assert new != old
+    assert storage.object_exists(_uri_of(new))
+    # The old evicted object is not deleted because the commit outcome is unknown.
+    assert storage.object_exists(old_uri)
+    assert len(_object_files(database)) == 2
+    assert share_store.get_share(new) == {"v2": {"new": True}}
+    assert share_store.get_share(old) is None
 
 
 def test_existing_object_is_deleted_only_after_commit(database, monkeypatch):
@@ -248,6 +277,44 @@ def test_object_referenced_by_another_committed_share_is_not_deleted(database, m
     assert not storage.object_exists(uri)
 
 
+def test_object_referenced_by_another_share_survives_eviction(database, monkeypatch):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 2)
+    token, _expires, _revoke = share_store.create_share(PAYLOAD, quota_key="a")
+    with session_scope() as session:
+        reference = session.query(ShareLink).filter_by(token=token).one().result_reference
+    uri = reference["uri"]
+    other = "committed-eviction-reference-token"
+    _add_share_referencing(other, reference, datetime.now(tz=UTC) + timedelta(hours=48))
+
+    # The new share evicts the older share (earliest expiry), not the longer-lived reference.
+    new, _expires, _revoke = share_store.create_share({"v2": {"new": True}}, quota_key="b")
+
+    rows = _rows()
+    assert {row.token for row in rows} == {other, new}
+    assert storage.object_exists(uri)
+    assert share_store.get_share(other) == PAYLOAD
+
+
+def test_reference_check_failure_keeps_committed_state_and_object(database, monkeypatch):
+    token, _expires, revoke = share_store.create_share(PAYLOAD, quota_key="a")
+    uri = _uri_of(token)
+
+    def fail_check(_uri):
+        raise RuntimeError("simulated reference check failure")
+
+    monkeypatch.setattr(share_store, "_uri_is_referenced", fail_check)
+    assert share_store.revoke_share(token, revoke) == "revoked"
+
+    rows = _rows()
+    assert [row.token for row in rows] == [token]
+    assert rows[0].revoked_at is not None
+    assert storage.object_exists(uri)
+
+    monkeypatch.setattr(share_store, "_uri_is_referenced", lambda _uri: False)
+    share_store._delete_objects_after_commit([uri])
+    assert not storage.object_exists(uri)
+
+
 def test_expired_share_row_and_object_are_removed(database, monkeypatch):
     monkeypatch.setattr(share_cache, "TTL_SECONDS", -1)
     token, _expires, _revoke = share_store.create_share(PAYLOAD, quota_key="a")
@@ -300,6 +367,67 @@ def test_sqlite_concurrent_creates_cannot_exceed_global_quota(database, monkeypa
     assert len(_object_files(database)) == 3
     for row in rows:
         assert storage.object_exists(row.result_reference["uri"])
+
+
+def test_sqlite_concurrent_expiration_cleanup_and_eviction_keep_objects_consistent(
+    database, monkeypatch
+):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 1)
+    expired, _expires, _revoke = share_store.create_share({"v2": {"old": True}}, quota_key="a")
+    expired_uri = _uri_of(expired)
+    with session_scope() as session:
+        row = session.query(ShareLink).filter_by(token=expired).one()
+        row.expires_at = datetime.now(tz=UTC) - timedelta(minutes=5)
+
+    barrier = threading.Barrier(2)
+
+    def read_expired():
+        barrier.wait(timeout=10)
+        return share_store.get_share(expired)
+
+    def create_new():
+        barrier.wait(timeout=10)
+        return share_store.create_share({"v2": {"new": True}}, quota_key="b")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        read = pool.submit(read_expired)
+        created = pool.submit(create_new)
+        assert read.result() is None
+        token, _expires, _revoke = created.result()
+
+    rows = _rows()
+    assert [row.token for row in rows] == [token]
+    assert storage.object_exists(_uri_of(token))
+    assert not storage.object_exists(expired_uri)
+    assert len(_object_files(database)) == 1
+
+
+def test_sqlite_concurrent_revocation_and_creation_keep_consistent_state(database, monkeypatch):
+    monkeypatch.setattr(share_cache, "MAX_ENTRIES", 1)
+    old, _expires, revoke = share_store.create_share({"v2": {"old": True}}, quota_key="a")
+    old_uri = _uri_of(old)
+    barrier = threading.Barrier(2)
+
+    def revoke_old():
+        barrier.wait(timeout=10)
+        return share_store.revoke_share(old, revoke)
+
+    def create_new():
+        barrier.wait(timeout=10)
+        return share_store.create_share({"v2": {"new": True}}, quota_key="b")[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        revoked = pool.submit(revoke_old)
+        created = pool.submit(create_new)
+        outcome = revoked.result()
+        new = created.result()
+
+    assert outcome in {"revoked", "not_found"}
+    rows = _rows()
+    assert [row.token for row in rows] == [new]
+    assert storage.object_exists(_uri_of(new))
+    assert not storage.object_exists(old_uri)
+    assert len(_object_files(database)) == 1
 
 
 def test_sqlite_rollback_restores_quota_and_objects(database, monkeypatch):

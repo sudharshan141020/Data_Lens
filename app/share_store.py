@@ -101,19 +101,29 @@ def _rollback_session(session) -> None:
     session.rollback()
 
 
+class _CommitState:
+    """Whether a share transaction reached COMMIT, for post-error cleanup."""
+
+    __slots__ = ("attempted",)
+
+    def __init__(self) -> None:
+        self.attempted = False
+
+
 @contextmanager
-def _locked_share_session():
+def _locked_share_session(state: _CommitState | None = None):
     """A share mutation transaction that holds the quota lock until commit.
 
-    PostgreSQL uses a transaction-scoped advisory lock shared by all API
+    PostgreSQL uses one transaction-scoped advisory lock shared by all API
     processes. SQLite holds a process lock and reserves the write transaction
-    with BEGIN IMMEDIATE. The state dict records whether commit was attempted,
-    so a pre-commit failure can remove a newly written unreferenced object but
-    an ambiguous commit failure does not delete anything.
+    with BEGIN IMMEDIATE (single-process development and tests only). There is
+    no nested lock and no other lock order: cleanup and object-storage work run
+    only after the lock is released. The optional state records whether commit
+    was attempted, so a pre-commit failure can remove a new unreferenced
+    object while an ambiguous commit failure leaves it in place.
     """
     session = SessionLocal()
-    sqlite_lock = None
-    state = {"commit_attempted": False}
+    sqlite_lock_held = False
     try:
         dialect = session.get_bind().dialect.name
         if dialect == "postgresql":
@@ -121,30 +131,38 @@ def _locked_share_session():
                 text("SELECT pg_advisory_xact_lock(:key)"), {"key": SHARE_LOCK_KEY}
             )
         elif dialect == "sqlite":
-            sqlite_lock = _SQLITE_SHARE_LOCK
-            sqlite_lock.acquire()
+            _SQLITE_SHARE_LOCK.acquire()
+            sqlite_lock_held = True
             session.execute(text("BEGIN IMMEDIATE"))
         else:
             raise RuntimeError(f"share store locking is not implemented for {dialect!r}")
-        yield session, state
-        state["commit_attempted"] = True
+        yield session
+        if state is not None:
+            state.attempted = True
         _commit_session(session)
     except BaseException:
         _rollback_session(session)
         raise
     finally:
-        session.close()
-        if sqlite_lock is not None:
-            sqlite_lock.release()
+        try:
+            session.close()
+        finally:
+            if sqlite_lock_held:
+                _SQLITE_SHARE_LOCK.release()
 
 
 def _uri_is_referenced(uri: str) -> bool:
-    """True when another non-revoked committed share still uses this object."""
+    """True when a committed, non-revoked share still uses this object."""
     with session_scope() as session:
-        references = session.scalars(
-            select(ShareLink.result_reference).where(ShareLink.revoked_at.is_(None))
-        ).all()
-        return any(_uri_from_reference(reference) == uri for reference in references)
+        found = session.scalar(
+            select(ShareLink.id)
+            .where(
+                ShareLink.revoked_at.is_(None),
+                ShareLink.result_reference["uri"].as_string() == uri,
+            )
+            .limit(1)
+        )
+        return found is not None
 
 
 def _delete_objects_after_commit(uris: list[str]) -> None:
@@ -239,6 +257,7 @@ def create_share(payload: dict, size: int | None = None, quota_key: str | None =
             f"({size / 1024 / 1024:.1f}MB, cache budget {share_cache.MAX_TOTAL_BYTES / 1024 / 1024:.0f}MB)."
         )
 
+    key_hash = _hash(quota_key) if quota_key else None
     revoke_token = secrets.token_urlsafe(24)
     expires_at = time.time() + share_cache.TTL_SECONDS
     token = share_cache._new_token(expires_at)
@@ -250,12 +269,11 @@ def create_share(payload: dict, size: int | None = None, quota_key: str | None =
         "sha256": hashlib.sha256(data).hexdigest(),
         "content_type": "application/json",
     }
-    key_hash = _hash(quota_key) if quota_key else None
 
     doomed: list[str] = []
-    state = {"commit_attempted": False}
+    state = _CommitState()
     try:
-        with _locked_share_session() as (session, state):
+        with _locked_share_session(state) as session:
             _prune_expired(session, doomed)
             _make_room(session, size, key_hash, doomed)
             session.add(
@@ -272,7 +290,7 @@ def create_share(payload: dict, size: int | None = None, quota_key: str | None =
             )
             session.flush()
     except BaseException:
-        if not state["commit_attempted"]:
+        if not state.attempted:
             # Rollback completed before commit was attempted, so this object is
             # not referenced by any committed row and can be removed safely.
             _delete_objects_after_commit([uri])
@@ -288,7 +306,7 @@ def create_share(payload: dict, size: int | None = None, quota_key: str | None =
 def _remove_dead_link(token: str) -> list[str]:
     """Delete a row whose link is no longer usable under the share lock."""
     doomed: list[str] = []
-    with _locked_share_session() as (session, _state):
+    with _locked_share_session() as session:
         row = session.scalar(select(ShareLink).where(ShareLink.token == token))
         if row is not None:
             _drop(session, row, doomed)
@@ -301,31 +319,26 @@ def get_share(token: str):
     if backend() != DATABASE:
         return share_cache.get_share(token)
 
-    payload = None
-    invalid = False
     with session_scope() as session:
         row = session.scalar(select(ShareLink).where(ShareLink.token == token))
         if row is None:
             return None
-        if row.revoked_at is not None or _as_utc(row.expires_at) < _now():
-            invalid = True
-        else:
-            uri = _payload_uri(row)
-            if not uri:
-                invalid = True
-            else:
-                try:
-                    data = storage.read_object(uri, (row.result_reference or {}).get("sha256"))
-                except (FileNotFoundError, ValueError):
-                    # The reference is unusable, so the link is lost, not broken.
-                    invalid = True
-                else:
-                    try:
-                        payload = json.loads(data)
-                    except json.JSONDecodeError:
-                        invalid = True
+        revoked = row.revoked_at is not None
+        expired = _as_utc(row.expires_at) < _now()
+        reference = row.result_reference if isinstance(row.result_reference, dict) else {}
+        uri = _uri_from_reference(reference)
+        sha256 = reference.get("sha256")
 
-    if invalid:
+    if revoked or expired or not uri:
+        _delete_objects_after_commit(_remove_dead_link(token))
+        return None
+
+    try:
+        data = storage.read_object(uri, sha256)
+        payload = json.loads(data)
+    except (FileNotFoundError, ValueError):
+        # The reference is unusable or its payload is corrupt: the link is lost,
+        # not broken. Remove the dead row and run best-effort object cleanup.
         _delete_objects_after_commit(_remove_dead_link(token))
         return None
     return payload
@@ -341,7 +354,7 @@ def revoke_share(token: str, revoke_token: str) -> str:
         return share_cache.revoke_share(token, revoke_token)
 
     doomed: list[str] = []
-    with _locked_share_session() as (session, _state):
+    with _locked_share_session() as session:
         row = session.scalar(select(ShareLink).where(ShareLink.token == token))
         if row is None:
             outcome = "not_found"

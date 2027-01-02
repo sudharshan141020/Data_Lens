@@ -1986,3 +1986,26 @@ Branch `feat/phase8-transactional-share-store` from merged PR #20 (`develop`
   no production S3 or database was touched. No quota/retention default,
   outbox, queue, Celery, auth, frontend, Render or deployment change was made.
   This is not a production-readiness claim.
+
+## Phase 8.1 — Share-store review hardening (2027-01-02)
+
+Same branch `feat/phase8-transactional-share-store` and PR #21; no new PR.
+
+- **Review result:** no new correctness bug found in the Phase 8 transaction
+  boundaries or post-commit ordering. Simplifications: `_locked_share_session`
+  yields only the session and takes an optional commit-state object; SQLite
+  lock release is in a nested `finally` so a session close failure cannot leak
+  it; `_uri_is_referenced` uses one targeted JSON-URI SQL query instead of
+  loading all rows; `get_share` reads object storage after its database
+  session closes.
+- **Tests added:** SQLite concurrent revocation + creation, expiration cleanup
+  with eviction, shared reference surviving eviction, reference-check failure,
+  and commit-success-then-error; strengthened commit-failure tests to assert
+  the new object is kept; PostgreSQL 16 rollback preserving committed objects,
+  deletion failure preserving committed state, and multi-process revocation +
+  creation.
+- **Limits unchanged:** post-commit cleanup is best effort with no durable
+  retry/outbox; the reference check runs after the lock is released but the API
+  never reuses a share object URI; SQLite locking is single-process; real S3
+  deletion was not tested. No quota/retention default, queue, auth, frontend,
+  Render or deployment change.

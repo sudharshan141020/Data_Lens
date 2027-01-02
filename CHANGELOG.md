@@ -2658,3 +2658,37 @@ production-readiness claim.
 (new), `tests/test_share_store_postgres.py` (new), `.github/workflows/ci.yml`,
 `README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
 `HANDOFF.md`, `CHANGELOG.md`.
+
+## 2027-01-02 — Phase 8.1: share-store review hardening
+
+**Why.** Fresh review of the Phase 8 implementation simplified locking and
+post-commit cleanup and closed test gaps without changing behavior or scope.
+
+**What changed.**
+- `app/share_store.py`: `_locked_share_session()` yields only the session and
+  accepts an optional commit-state object; SQLite lock release is in a nested
+  `finally` so a session close error cannot leak the process lock. Post-commit
+  reference lookup is one targeted SQL query on the JSON `uri` field instead of
+  loading every non-revoked row. `get_share()` reads object storage after its
+  database session closes. Lock key, transaction scope, post-commit ordering,
+  quota values, eviction order and share formats are unchanged.
+- Tests: added deterministic SQLite tests for concurrent revocation and
+  creation, expiration cleanup concurrent with eviction, shared reference
+  survival on eviction, reference-check failure, and commit-success-then-error;
+  commit-failure tests now assert the new object is kept. Added real
+  PostgreSQL 16 tests for rollback preserving committed objects, deletion
+  failure preserving committed state, and multi-process revocation with
+  creation.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-010 hardening
+  note), HANDOFF and CHANGELOG.
+
+**Limits.** Post-commit cleanup remains best effort with no durable outbox or
+retry. The reference check runs after the quota lock is released; the API never
+reuses a stored share object URI, so concurrent API requests cannot add a new
+shared reference to a URI being deleted. SQLite locking remains single-process
+for tests/development; real S3 deletion was not tested. No quota or retention
+default, queue, Celery, auth, frontend, Render or deployment change was made.
+
+**Files:** `app/share_store.py`, `tests/test_share_store_transactions.py`,
+`tests/test_share_store_postgres.py`, `README.md`, `PROJECT_STATUS.md`,
+`KNOWN_ISSUES.md`, `DECISIONS.md`, `HANDOFF.md`, `CHANGELOG.md`.

@@ -478,3 +478,13 @@ focused Phase 6 M-2 fix.
 - SQLite locking provides single-process development/test behavior; PostgreSQL
   is the multi-process target. No quota/retention default or deployment setting
   changes.
+
+### Phase 8.1 hardening note
+
+- `_locked_share_session()` yields only the session and takes an optional
+  commit-state object; the SQLite process lock and session close are released
+  in nested `finally` blocks. The post-commit reference check is one targeted
+  JSON-`uri` query per object and runs after the lock is released, which is
+  safe because the API never reuses a share object URI across shares. Object
+  reads and deletes never run while the share quota lock or a database
+  transaction is open. Cleanup remains best effort with no outbox or retry.

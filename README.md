@@ -344,10 +344,13 @@ committed rows keep their objects. A failed insert, quota step or rollback
 removes the newly written unreferenced object; if commit itself fails, its
 outcome is uncertain and the new object is left in place rather than risking
 deletion of a committed payload. Post-commit deletion checks that no other
-non-revoked committed share still references the object and is best effort:
-a storage or reference-check failure leaves committed database state intact,
-and there is no durable cleanup record or automatic retry. Calling the
-cleanup helper again is safe and idempotent. The default in-memory share
+non-revoked committed share still references the object with one targeted
+query per object; the check runs after commit without holding the quota lock,
+and it is best effort: a storage or reference-check failure leaves committed
+database state intact, and there is no durable cleanup record or automatic
+retry. Calling the cleanup helper again is safe and idempotent. Object reads
+and deletes never run while the share quota lock or a database transaction is
+open. The default in-memory share
 store is unchanged. See `app/share_store.py` and `KNOWN_ISSUES.md` for the
 remaining orphan-object limitation.
 
@@ -603,7 +606,7 @@ Three layers, from fast to realistic. All run in CI (`.github/workflows/ci.yml`)
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
-| Backend (pytest) — 1,066 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit, observability and multi-process resilience tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
+| Backend (pytest) — 1,074 tests | `python -m pytest tests/` | the analysis pipeline, API endpoints, statistics, real-Redis shared rate-limit, observability and multi-process resilience tests (when `DATALENS_TEST_REDIS_URL` is set; CI sets `DATALENS_TEST_REDIS_REQUIRED=1`), and a **contract test** that fails if `/api/analyze` drops or retypes a field the frontend relies on |
 | Frontend (Vitest) — 443 tests | `cd frontend && npm test` | pure logic (filtering, query builder, snapshots, masking, API client), every panel rendered in jsdom, the whole `<App />` driven from a *real* captured backend response, and a source scan that fails on JS unicode escapes written in JSX text (they render literally and build clean) |
 | End to end (Playwright) — 13 tests | `cd frontend && npm run test:e2e` | a real browser against the real server: upload, dashboard, query builder, Present, navigation; the hypothesis test; **downloading the exported Python script and running it**; the personal-data guard, including that a masked share request contains no real customer ids, and that the share API itself refuses personal data from a caller that skips the UI; the driver and robustness panels, and that after filtering through the real filter bar they show **the same answer as uploading the pre-filtered file**; and a WCAG contrast check of the warning in both themes. Any uncaught exception or console error fails a test |
 
