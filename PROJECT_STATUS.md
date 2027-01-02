@@ -720,3 +720,71 @@ Phase 6 audit findings only: H-6, H-5 and M-1.
   memory changes, frontend changes, Redis Sentinel/Cluster or deployment
   changes were made. The remaining Phase 6 findings stay open in
   `KNOWN_ISSUES.md`, and this is not a production-readiness claim.
+
+## Phase 8 — Transactional share store and quota safety (2027-01-02)
+
+Branch `feat/phase8-transactional-share-store` from merged PR #20 (`develop`
+`7c790493cabd5b7271542dfc636863a6deb1839b`). This addresses Phase 6 finding
+M-2 only; quota and retention defaults are unchanged.
+
+- **Root cause reproduced.** On the previous code, two concurrent SQLite
+  creates with `MAX_ENTRIES=1` both committed (2 rows), and a create that
+  evicted an old row and then failed commit left the old committed row pointing
+  at an already-deleted object.
+- **Atomic quota and eviction.** `app/share_store.py` now runs share creation,
+  expired-row pruning, per-client and global eviction, and insertion under one
+  transaction. PostgreSQL locks with `pg_advisory_xact_lock` under a separate
+  share lock key so separate API processes serialize the quota decision;
+  SQLite uses a process lock and `BEGIN IMMEDIATE`. The existing per-client
+  first, then global oldest-expiring-first policy is preserved.
+- **Post-commit object deletion.** Database work records object URIs for
+  deletion and commits first. Physical `delete_object` calls happen only after
+  commit, with a check that no other non-revoked committed share references the
+  same URI. Rollback deletes no existing object. Revocation, expired-link
+  cleanup and unusable-reference cleanup use the same ordering.
+- **Failure behavior.** A pre-commit insert/quota/rollback failure removes the
+  new unreferenced object and leaves committed rows and objects unchanged. An
+  ambiguous commit failure leaves the new object in place instead of risking a
+  committed payload's deletion. Storage deletion failures keep committed state
+  intact and are best effort; there is no durable cleanup record or automatic
+  retry, and repeated helper calls are safe/idempotent.
+- **Tests.** New `tests/test_share_store_transactions.py` covers rollback,
+  insert/quota/commit failures, deletion ordering, deletion failure,
+  idempotent cleanup, shared-reference protection, expired links and SQLite
+  concurrency. New `tests/test_share_store_postgres.py` runs real PostgreSQL 16
+  rollback/deletion checks and separate-process quota tests; CI now includes
+  that file in the PostgreSQL 16 job. Existing share, ownership, storage and
+  endpoint suites remain in place.
+- **Scope control.** No share-store redesign, durable outbox, retention or
+  quota default change, backup/restore, queue reconciliation, Celery,
+  authentication, frontend, Redis Sentinel/Cluster or deployment change was
+  made. This is not a production-readiness claim.
+
+## Phase 8.1 — Share-store review hardening (2027-01-02)
+
+Branch `feat/phase8-transactional-share-store`, same PR #21; review and
+hardening of Phase 8 with no change to quota or retention defaults.
+
+- **Locking simplification.** `_locked_share_session()` now yields only the
+  session and uses an explicit commit-state object for post-error cleanup.
+  The SQLite process lock and session close are released in nested `finally`
+  blocks, so a close failure cannot leak the process lock. PostgreSQL keeps
+  one transaction-scoped advisory lock; there is no nested lock, and cleanup
+  and object-storage work run only after the lock is released.
+- **Cleanup simplification.** `_uri_is_referenced()` is one targeted SQL query
+  on the JSON `uri` field instead of loading every non-revoked row. `get_share`
+  copies row fields in a short session and reads object storage after the
+  database session closes. Cleanup remains post-commit, best effort and
+  idempotent; the post-commit reference check is documented as a best-effort
+  guard because it runs after the lock is released.
+- **Tests.** Added deterministic SQLite tests for concurrent revocation and
+  creation, expiration cleanup concurrent with eviction, shared reference
+  survival on eviction, reference-check failure, and commit-success-then-error.
+  Strengthened commit-failure tests to assert the new object is kept. Added
+  real PostgreSQL 16 tests for rollback preserving committed objects, deletion
+  failure preserving committed state, and separate-process revocation with
+  creation.
+- **Verified.** Focused share/persistence/ownership/storage suites passed
+  locally (262 tests); full backend and real PostgreSQL 16 results are recorded
+  in the task report and CI. The remaining orphan-object limitation is
+  unchanged; no durable outbox or retry was added.
