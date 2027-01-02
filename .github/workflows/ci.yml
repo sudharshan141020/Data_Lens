@@ -34,7 +34,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest tests/ -q --ignore=tests/test_migrations_postgres.py --ignore=tests/test_jobs_postgres.py
+      - run: python -m pytest tests/ -q --ignore=tests/test_migrations_postgres.py --ignore=tests/test_jobs_postgres.py --ignore=tests/test_share_store_postgres.py
 
   migrations-postgres:
     name: PostgreSQL 16 migration and job tests
