@@ -419,3 +419,16 @@ DataLens follows an incremental engineering approach:
 5. Review and merge changes into `develop` before considering production releases.
 
 Production deployment settings, secrets and databases are kept separate from development and testing workflows.
+
+## Contribution Workflow
+
+DataLens follows a pull-request-based development workflow:
+
+- `main` is the protected production branch.
+- `develop` is the integration branch.
+- New features and fixes should use dedicated feature branches.
+- Pull requests should target `develop`.
+- CI checks should pass before merging.
+- Direct pushes and force pushes to `main` are restricted.
+
+This keeps changes reviewable, tested, and separate from production releases.
