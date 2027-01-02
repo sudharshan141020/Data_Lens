@@ -440,3 +440,41 @@ provides a real Redis 7 service.
 - Failure drills cover stopped Redis, client pause, empty restart, ACL-denied
   commands and client-index exhaustion; Sentinel, Cluster, replication and
   multi-host network faults remain out of scope.
+
+## ADR-010: Share quota locking and post-commit object deletion
+
+### Context
+
+Database-backed share creation checked quotas and evicted rows without a lock,
+so concurrent API requests could both consume the same slot. Eviction and
+revocation also deleted stored objects before the database transaction
+committed; a rollback could leave a committed row pointing at a missing object.
+A durable cleanup outbox would be a larger architectural change outside the
+focused Phase 6 M-2 fix.
+
+### Decision
+
+1. Serialize share creation, expired-row pruning, per-client/global eviction,
+   dead-row cleanup and revocation with one transaction-scoped PostgreSQL
+   advisory lock (`SHARE_LOCK_KEY`, separate from job admission). SQLite uses a
+   process lock plus `BEGIN IMMEDIATE` for tests and single-process development.
+   Quota values and eviction ordering are unchanged.
+2. Commit database row changes first. Collect affected object URIs and delete
+   them only after a successful commit. Before deletion, skip any URI still
+   referenced by another non-revoked committed share.
+3. Treat deletion as best effort: catch storage and reference-check failures so
+   committed database state stays valid. Do not add a durable outbox or claim
+   guaranteed eventual deletion in this phase. Repeated cleanup calls are
+   idempotent. A pre-commit failure removes the new unreferenced object; an
+   ambiguous commit failure leaves the new object in place.
+
+### Consequences
+
+- Concurrent API processes cannot exceed the configured share quota, and a
+  rolled-back transaction cannot delete an object still referenced by a
+  committed share.
+- A storage deletion failure can leave an orphan object with no automatic
+  retry. A durable cleanup record or reconciliation job remains future work.
+- SQLite locking provides single-process development/test behavior; PostgreSQL
+  is the multi-process target. No quota/retention default or deployment setting
+  changes.

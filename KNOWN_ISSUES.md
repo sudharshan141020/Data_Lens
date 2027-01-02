@@ -1,6 +1,6 @@
 # DataLens — Known Issues
 
-Last reviewed: 2027-01-01
+Last reviewed: 2027-01-02
 
 This file records confirmed unresolved problems and residual limits. It is not a
 production-readiness claim.
@@ -170,17 +170,34 @@ Implemented on the feature branch and covered by tests. These limits remain:
   transactionally and `created_at` is preserved. Existing rows without the key
   fall back to `created_at`. No schema migration was required.
 
-## Remaining Phase 6 findings (not addressed in Phase 7)
+## Phase 8 resolved limits (2027-01-02)
 
-These are still open and are not resolved by the three fixes above:
+- **M-2 — Share transaction and quota race.** Database-backed share creation,
+  eviction and dead-row cleanup now run under one transaction with a
+  transaction-scoped PostgreSQL advisory lock (separate key from job admission)
+  or a SQLite process lock plus `BEGIN IMMEDIATE`. Concurrent API processes
+  cannot both consume the same quota slot, and existing quota values and
+  eviction order are unchanged.
+- **Delete-before-commit fixed; cleanup remains best effort.** Object deletion
+  runs only after the database transaction commits and skips objects still
+  referenced by another non-revoked committed share. Rollback leaves committed
+  rows and objects intact. Pre-commit failures remove the new unreferenced
+  object; an ambiguous commit failure leaves the new object in place. A storage
+  deletion failure or post-commit reference-check failure leaves committed
+  state intact but can leave an orphan object. There is no durable cleanup
+  record, outbox or automatic retry, so guaranteed eventual object deletion is
+  not claimed. A repeated cleanup call is safe and idempotent.
+
+## Remaining Phase 6 findings (not addressed in Phases 7-8)
+
+These are still open and are not resolved by the fixes above:
 
 - **High:** H-1 no automated backup/restore or RPO/RTO verification; H-2 Render
   demo topology (single process, no durable database/Redis/object storage,
   memory-only shares); H-3 durable cleanup and metadata retention gaps
   (anonymous rows not pruned, cleanup best-effort); H-4 queue recovery gaps
   beyond the stale sweep (no full reconciliation or Celery retry architecture).
-- **Medium:** M-2 share-store transaction/quota race and delete-before-commit;
-  M-3 no accounts/token revocation; M-4 missing job status/date indexes and
+- **Medium:** M-3 no accounts/token revocation; M-4 missing job status/date indexes and
   `lazy="selectin"` fan-out; M-5 upload memory limits; M-6 frontend upload
   error handling and job link lost on reload; M-7 alert delivery/monitoring
   not configured; M-8 `xlsx` dependency advisories; M-9 migration concurrency
@@ -191,4 +208,4 @@ These are still open and are not resolved by the three fixes above:
   localStorage snapshots; L-6 accessibility; L-7 unpinned Python dependencies;
   L-8 import-time body cap; L-9 missing external/failure integration tests.
 
-Phase 7 does not make DataLens production-ready.
+Phases 7 and 8 do not make DataLens production-ready.

@@ -1952,3 +1952,37 @@ Remaining limits: no automated backup/restore, Render topology change, durable
 retention/outbox work, queue redesign, accounts, share-quota or upload memory
 work, frontend changes, migration concurrency lock or deployment change. Real
 S3/S3-compatible provider store/read/delete remains unverified.
+
+## Phase 8 — Transactional share store and quota safety (2027-01-02)
+
+Branch `feat/phase8-transactional-share-store` from merged PR #20 (`develop`
+`7c790493cabd5b7271542dfc636863a6deb1839b`). Scope is Phase 6 finding M-2 only.
+
+- **Reproduced failures before the fix:** two concurrent SQLite creates with
+  `MAX_ENTRIES=1` committed 2 rows; a create that evicted a row and then failed
+  commit left the old committed row pointing at a deleted object.
+- **Design:** `app/share_store.py` serializes share creation/prune/eviction/
+  insert with one transaction-scoped PostgreSQL advisory lock
+  (`SHARE_LOCK_KEY`, separate from job admission). SQLite keeps a process lock
+  plus `BEGIN IMMEDIATE`. Existing per-client then global oldest-expiring-first
+  quota semantics are unchanged. Get/revoke cleanup mutations use the same
+  lock. Database rows are changed first and object URIs are collected; physical
+  deletion runs only after commit. Deletion checks that no other non-revoked
+  committed share references the URI. Failed insert/quota/rollback removes the
+  new unreferenced object; ambiguous commit failure leaves the new object in
+  place. Deletion/reference-check failures are swallowed, committed state stays
+  intact, and there is no durable cleanup record or automatic retry; repeated
+  helper calls are safe/idempotent.
+- **Tests:** `tests/test_share_store_transactions.py` (new, SQLite unit and
+  concurrency tests for rollback, deletion order/failure, shared references,
+  expired links and quota races), `tests/test_share_store_postgres.py` (new,
+  real PostgreSQL 16 rollback/deletion and separate-process quota tests).
+  `.github/workflows/ci.yml` now runs the new PostgreSQL test file in the
+  PostgreSQL 16 job. Existing share endpoint/cache/persistence tests remain
+  passing.
+- **Limits:** cleanup is best effort; an orphan object can remain after a
+  deletion failure with no automatic retry. SQLite locking is for
+  single-process development/tests. Real S3 provider deletion was not tested;
+  no production S3 or database was touched. No quota/retention default,
+  outbox, queue, Celery, auth, frontend, Render or deployment change was made.
+  This is not a production-readiness claim.

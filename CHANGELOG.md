@@ -2615,3 +2615,46 @@ deleting its upload.
 **Limits.** Real S3/S3-compatible provider store/read/delete was not tested.
 Readiness S3 uses a bounded HeadBucket that needs bucket head permission. This
 is not a production-readiness claim.
+
+## 2027-01-02 — Phase 8: transactional share store and quota safety
+
+**Why.** The Phase 6 audit found M-2: database-backed share creation had no
+concurrency lock around quota checks and eviction, and object payloads were
+deleted before the database transaction committed. Reproduced on the previous
+code: two concurrent SQLite creates with `MAX_ENTRIES=1` committed 2 rows, and
+a failed commit after eviction left a committed row whose object was deleted.
+
+**What changed.**
+- `app/share_store.py`: creation, expired-row pruning, per-client/global
+eviction and insertion now share one transaction under a transaction-scoped
+PostgreSQL advisory lock (`SHARE_LOCK_KEY`, separate from job admission).
+SQLite uses a process lock plus `BEGIN IMMEDIATE`. Get/revoke dead-row cleanup
+uses the same lock. Existing quota values and oldest-expiring-first ordering
+are unchanged.
+- Deletion is post-commit: database rows are removed or revoked first and their
+object URIs are collected. Only after commit does cleanup check that no other
+non-revoked committed share references the URI, then call
+`storage.delete_object`. Failed insert/quota/rollback removes the new
+unreferenced object; ambiguous commit failure leaves the new object in place.
+Deletion or reference-check failures keep committed state intact and are best
+effort; no durable cleanup record or automatic retry is added. Repeated helper
+calls are safe and idempotent.
+- `tests/test_share_store_transactions.py` (new): rollback, insert/quota/commit
+failure, deletion ordering, deletion failure, idempotent cleanup, shared
+reference protection, expired links and SQLite concurrency races.
+- `tests/test_share_store_postgres.py` (new): real PostgreSQL 16 rollback and
+post-commit deletion tests plus separate-process global and per-client quota
+tests. `.github/workflows/ci.yml` runs the new file in the PostgreSQL 16 job.
+- Updated README, PROJECT_STATUS, KNOWN_ISSUES, DECISIONS (ADR-010), HANDOFF
+and CHANGELOG. No quota or retention default, outbox, backup/restore, queue,
+Celery, auth, frontend, Render or deployment change was made.
+
+**Limits.** Orphan objects can remain if post-commit deletion fails; there is
+no durable retry/outbox. SQLite locking is for single-process development and
+tests. Real S3 provider deletion was not tested. This is not a
+production-readiness claim.
+
+**Files:** `app/share_store.py`, `tests/test_share_store_transactions.py`
+(new), `tests/test_share_store_postgres.py` (new), `.github/workflows/ci.yml`,
+`README.md`, `PROJECT_STATUS.md`, `KNOWN_ISSUES.md`, `DECISIONS.md`,
+`HANDOFF.md`, `CHANGELOG.md`.
